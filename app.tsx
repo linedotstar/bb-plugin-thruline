@@ -281,22 +281,40 @@ function SubtaskItem({ subtask }: { subtask: Subtask }) {
   );
 }
 
-function ApproveButton({ number, projectId, act }: { number: number; projectId: string; act: Act }) {
+// With `subtask`, approves that sub-issue of issue `number` only.
+function ApproveButton({ number, projectId, act, repo, subtask }: {
+  number: number;
+  projectId: string;
+  act: Act;
+  repo?: string;
+  subtask?: number;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const [approving, setApproving] = useState(false);
   const approve = async () => {
     setApproving(true);
-    await act(() => rpc.call("approve", { projectId, number }));
+    await act(() =>
+      subtask === undefined
+        ? rpc.call("approve", { projectId, number })
+        : rpc.call("approveSubtask", { repo: repo!, parent: number, number: subtask }),
+    );
     setApproving(false);
   };
+  const label = subtask === undefined ? "Approve design" : `Approve #${subtask}`;
   return (
     <Button size="sm" disabled={approving} onClick={() => void approve()}>
-      {approving ? "Approving…" : "Approve design"}
+      {approving ? "Approving…" : label}
     </Button>
   );
 }
 
-function NeedItem({ need, row, projectId, act }: { need: Need; row: IssueRow; projectId: string; act: Act }) {
+function NeedItem({ need, row, projectId, repo, act }: {
+  need: Need;
+  row: IssueRow;
+  projectId: string;
+  repo: string;
+  act: Act;
+}) {
   const navigate = useBbNavigate();
   const { action } = need;
   return (
@@ -308,7 +326,7 @@ function NeedItem({ need, row, projectId, act }: { need: Need; row: IssueRow; pr
         <p className="text-xs text-muted-foreground">{need.reason}</p>
       </div>
       {action.kind === "approve" ? (
-        <ApproveButton number={need.number} projectId={projectId} act={act} />
+        <ApproveButton number={need.number} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />
       ) : action.kind === "thread" ? (
         <Button size="sm" variant="outline" onClick={() => navigate.toThread(action.threadId)}>
           Open thread
@@ -406,7 +424,7 @@ function IssueItem({
       {!single ? (
         <ul className="space-y-2">
           {row.subtasks.map((subtask) => (
-            <SubtaskItem key={subtask.name} subtask={subtask} />
+            <SubtaskItem key={subtask.number} subtask={subtask} />
           ))}
         </ul>
       ) : null}
@@ -645,6 +663,7 @@ function ListPage({ subPath }: { subPath: string }) {
                   need={need}
                   row={queue.find((row) => row.number === need.number)!}
                   projectId={selected!}
+                  repo={board.repo}
                   act={act}
                 />
               ))}

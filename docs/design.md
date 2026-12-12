@@ -29,7 +29,8 @@ Code moves the cards. Agents do the work and report results.
 | Thread | Job | Starts when |
 | --- | --- | --- |
 | Design | The conversation you were already having; writes the design into the issue | You start talking |
-| Build | Implements in its own worktree and opens a PR with `Closes #123` | You approve the design |
+| Lead | Drives the issue to done, however many pull requests; writes no code | You approve the design |
+| Build | Implements one subtask (or the whole issue) in its own worktree and opens a PR with `Closes #123` | The Lead asks for it |
 | Review | A fresh thread that checks the PR against the design | The PR opens or gets a new commit |
 | Helpers | Research or side tasks, linked to the same card | A thread needs one |
 

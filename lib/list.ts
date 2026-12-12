@@ -13,6 +13,8 @@ export interface ListThread {
 
 /** A piece of work that needs its own pull request. */
 export interface Subtask {
+  /** The sub-issue's number, or the issue's own when it has none. */
+  number: number;
   name: string;
   stage: Stage;
   /** Place in the build queue, 1 being next; null when not waiting to be built. */
@@ -20,6 +22,8 @@ export interface Subtask {
   threads: ListThread[];
   pr: PullRequest | null;
   blocker: string | null;
+  /** Why nothing is happening yet, when the user has nothing to do about it. */
+  waiting: string | null;
 }
 
 export interface IssueRow {
@@ -30,44 +34,54 @@ export interface IssueRow {
   queued: number | null;
   /** Threads that belong to the whole issue rather than to one subtask. */
   threads: ListThread[];
+  /** Why the issue itself needs the user, apart from its subtasks. */
+  blocker: string | null;
   subtasks: Subtask[];
 }
 
-interface CardData extends Omit<Subtask, "name"> {
-  number: number;
+interface CardData extends Omit<Subtask, "name" | "waiting"> {
   title: string;
   url: string;
+  subtasks?: Subtask[];
 }
 
-/** An issue has one build today, so it has one subtask that owns all its threads. */
-export function rowOf({ number, title, url, ...work }: CardData): IssueRow {
-  const { stage, queued } = work;
-  return { number, title, url, stage, queued, threads: [], subtasks: [{ name: title, ...work }] };
+/** An issue without sub-issues to show has one subtask that owns all its threads. */
+export function rowOf({ title, url, subtasks = [], ...work }: CardData): IssueRow {
+  const { number, stage, queued, threads, blocker } = work;
+  const row = { number, title, url, stage, queued };
+  return subtasks.length > 0
+    ? { ...row, threads, blocker, subtasks }
+    : { ...row, threads: [], blocker: null, subtasks: [{ name: title, waiting: null, ...work }] };
 }
 
-export const subtaskStatus = (subtask: Subtask): Status =>
-  cardStatus(subtask.stage, subtask.threads, subtask.pr, subtask.blocker, subtask.queued);
+export function subtaskStatus(subtask: Subtask): Status {
+  const { stage, threads, pr, blocker, queued, waiting } = subtask;
+  const quiet = !blocker && !pr && threads.every((thread) => thread.state === "idle");
+  return waiting && quiet ? { label: waiting, tone: "quiet" } : cardStatus(stage, threads, pr, blocker, queued);
+}
 
 const URGENCY: Tone[] = ["you", "bad", "active", "quiet"];
 
 /** The most urgent state among an issue's subtasks and its own threads. */
 export function rowStatus(row: IssueRow): Status {
   const statuses = row.subtasks.map(subtaskStatus);
-  if (row.threads.some((thread) => thread.state !== "idle")) {
-    statuses.push(cardStatus(row.stage, row.threads));
+  if (row.blocker || row.threads.some((thread) => thread.state !== "idle")) {
+    statuses.push(cardStatus(row.stage, row.threads, null, row.blocker));
   }
   return statuses.sort((a, b) => URGENCY.indexOf(a.tone) - URGENCY.indexOf(b.tone))[0]!;
 }
 
 /** "1 of 3 merged"; an issue with one subtask has nothing to count. */
+// A closed sub-issue counts even when its pull request is too old to be listed.
 export function progress(row: IssueRow): string | null {
   if (row.subtasks.length < 2) return null;
-  const merged = row.subtasks.filter((subtask) => subtask.pr?.state === "merged").length;
+  const merged = row.subtasks.filter((subtask) => subtask.pr?.state === "merged" || subtask.stage === "done").length;
   return `${merged} of ${row.subtasks.length} merged`;
 }
 
 export type Action =
-  | { kind: "approve" }
+  // `subtask` is set to approve one sub-issue rather than the issue's design.
+  | { kind: "approve"; subtask?: number }
   | { kind: "pr"; url: string }
   | { kind: "thread"; threadId: string }
   // Nothing else to open, such as when the Build thread is gone.
@@ -91,12 +105,13 @@ function threadNeed(threads: ListThread[]): Pick<Need, "action" | "reason"> | nu
   return null;
 }
 
-function subtaskNeed(subtask: Subtask): Pick<Need, "action" | "reason"> | null {
+function subtaskNeed(subtask: Subtask, issue: number): Pick<Need, "action" | "reason"> | null {
   const { stage, queued, threads, pr, blocker } = subtask;
   if (stage === "done") return null;
   const waiting = threadNeed(threads);
   if (waiting) return waiting;
-  if (stage === "ready" && queued === null) return { action: { kind: "approve" }, reason: "Design is ready" };
+  const approve: Action = subtask.number === issue ? { kind: "approve" } : { kind: "approve", subtask: subtask.number };
+  if (stage === "ready" && queued === null) return { action: approve, reason: "Design is ready" };
 
   const open = pr && pr.state !== "merged" ? pr : null;
   const openPr: Action | null = open ? { kind: "pr", url: open.url } : null;
@@ -109,7 +124,10 @@ function subtaskNeed(subtask: Subtask): Pick<Need, "action" | "reason"> | null {
     if (open && openPr && /^Fork PR|blocking reviews$/.test(blocker)) {
       return { action: openPr, reason: `PR #${open.number}: ${blocker}` };
     }
-    return { action: openThread(blocker.startsWith("Review") ? "review" : "build"), reason: blocker };
+    if (/^Design (change|check)/.test(blocker)) return { action: approve, reason: blocker };
+    const role = blocker.startsWith("Review") ? "review" : blocker.startsWith("Design") ? "design"
+      : /^Lead|^Question/.test(blocker) ? "lead" : "build";
+    return { action: openThread(role), reason: blocker };
   }
   // Outside Your review, a working thread is still dealing with the pull request.
   if (open && openPr && (stage === "review" || !threads.some((thread) => thread.state === "working"))) {
@@ -121,15 +139,26 @@ function subtaskNeed(subtask: Subtask): Pick<Need, "action" | "reason"> | null {
   return null;
 }
 
+/** What the issue itself needs, apart from its subtasks. */
+function issueNeed(row: IssueRow): Pick<Need, "action" | "reason"> | null {
+  if (!row.blocker) return null;
+  const lead = row.threads.find((thread) => thread.role === "lead");
+  // A sub-issue closed without being done is settled on GitHub.
+  const action: Action = lead && !row.blocker.startsWith("#")
+    ? { kind: "thread", threadId: lead.threadId }
+    : { kind: "issue" };
+  return { action, reason: row.blocker };
+}
+
 /** Everything waiting on the user, in the order of the rows given. */
 export function needsYou(rows: IssueRow[]): Need[] {
   return rows.flatMap((row) => {
     if (row.stage === "done") return [];
-    const own = threadNeed(row.threads);
+    const own = threadNeed(row.threads) ?? issueNeed(row);
     return [
       ...(own ? [{ number: row.number, name: row.title, ...own }] : []),
       ...row.subtasks.flatMap((subtask) => {
-        const need = subtaskNeed(subtask);
+        const need = subtaskNeed(subtask, row.number);
         const name = row.subtasks.length > 1 ? `${row.title} › ${subtask.name}` : row.title;
         return need ? [{ number: row.number, name, ...need }] : [];
       }),

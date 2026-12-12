@@ -1,12 +1,15 @@
-// The automatic part of Thruline: approve, queue, build, review and send findings back.
-// GitHub labels own the stage; the tables here only record what was already
-// started or acted on, so a repeated trigger or a restart does nothing twice.
+// The automatic part of Thruline: approve, queue, start the Lead, build, review
+// and send findings back. GitHub owns the stage and the subtasks; the tables here
+// only record what was already started or acted on, so a repeated trigger or a
+// restart does nothing twice. A unit of work is one sub-issue, or an issue that
+// has none, and each has its own Build thread, reviews and pull request.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { stageOf, type OpenStage, type PullRequest, type ThreadState } from "./board";
+import { stageOf, type IssueData, type OpenStage, type PullRequest, type ThreadState } from "./board";
 import type { github } from "./github";
 import type { createQueue, Approval } from "./queue";
+import { createLead } from "./lead";
 import {
-  attachedReviewRules, buildRules, designRules, findingsMessage, reviewRules,
+  attachedReviewRules, buildRules, designRules, findingsMessage, leadRules, reviewRules,
   type IssueRef,
 } from "./roles";
 
@@ -21,9 +24,11 @@ interface BuildRow {
   issue: number;
   thread_id: string;
   project_id: string;
-  // "spawned" until the card has reached Building.
+  // "started" while it still has to be told to build: attached by hand, or approved again.
   state: "spawned" | "started";
   since: number;
+  /** The issue this unit is a sub-issue of, or null. */
+  parent: number | null;
 }
 
 interface ReviewRow {
@@ -77,6 +82,42 @@ export const MIGRATIONS = [
     project_id TEXT NOT NULL,
     PRIMARY KEY (repo, issue)
   )`,
+  `ALTER TABLE builds ADD COLUMN parent INTEGER`,
+  `CREATE TABLE leads (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    notified INTEGER,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (repo, issue)
+  )`,
+  // Which sub-issues were approved and how far their designs are. GitHub holds the list.
+  `CREATE TABLE subtasks (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    parent INTEGER NOT NULL,
+    approved INTEGER NOT NULL DEFAULT 0,
+    design TEXT,
+    design_thread TEXT,
+    since INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (repo, issue)
+  )`,
+  `CREATE TABLE questions (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    parent INTEGER NOT NULL,
+    escalated TEXT,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (repo, issue, thread_id)
+  )`,
+  `CREATE TABLE outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    text TEXT NOT NULL
+  )`,
 ];
 
 interface FlowDeps {
@@ -91,6 +132,7 @@ interface FlowDeps {
   buildLimit(): Promise<number>;
   builder(): Promise<{ providerId: string; model: string }>;
   reviewer(): Promise<{ providerId: string; model: string }>;
+  leader(): Promise<{ providerId: string; model: string }>;
 }
 
 export interface LiveThread {
@@ -98,13 +140,56 @@ export interface LiveThread {
   updatedAt: number;
 }
 
+type Spawned = { role: "lead" | "design" | "build" | "review"; repo: string; issue: number; sha?: string };
+
+/** What the Lead's side (lib/lead.ts) needs from here. */
+export interface FlowContext extends Pick<FlowDeps, "bb" | "gh" | "db" | "changed" | "allThreads"> {
+  serial<T>(repo: string, number: number | "queue", work: () => Promise<T>): Promise<T>;
+  buildRow(repo: string, number: number): BuildRow | undefined;
+  reviewRow(repo: string, number: number, sha: string): ReviewRow | undefined;
+  spawn(
+    projectId: string,
+    title: string,
+    prompt: string,
+    metadata: Spawned,
+    execution?: { providerId?: string; model?: string },
+  ): Promise<string>;
+  leadExecution(): Promise<{ providerId?: string; model?: string }>;
+  send(threadId: string, text: string): Promise<unknown>;
+  linkThread(threadId: string, projectId: string, repo: string, number: number, role: Spawned["role"]): void;
+  startBuild(repo: string, work: Work, parent: number | null, projectId: string): Promise<boolean>;
+  stalled(thread: LiveThread, since: number): boolean;
+  blocker(
+    repo: string,
+    number: number,
+    stage: string,
+    pr: PullRequest | undefined,
+    live: ReadonlyMap<string, LiveThread>,
+  ): string | null;
+}
+
+/** The issue or sub-issue a thread is started for. Its title only names the thread. */
+export interface Work {
+  number: number;
+  title: string;
+}
+
+const execution = ({ providerId, model }: { providerId: string; model: string }) => ({
+  ...(providerId && { providerId }),
+  ...(model && { model }),
+});
+
+const stalled = (thread: LiveThread, since: number) =>
+  thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
+
 export function createFlow({
-  bb, gh, db, projects, allThreads, changed, queue, buildLimit, builder, reviewer,
+  bb, gh, db, projects, allThreads, changed, queue, buildLimit, builder, reviewer, leader,
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
   const chains = new Map<string, Promise<unknown>>();
   const keyOf = (repo: string, number: number) => `${repo}#${number}`;
+  const leadKey = (repo: string, number: number) => `${keyOf(repo, number)}:lead`;
 
   /** Runs one piece of work at a time for a card, or for a repository's queue. */
   function serial<T>(repo: string, number: number | "queue", work: () => Promise<T>): Promise<T> {
@@ -139,7 +224,7 @@ export function createFlow({
     return (await allThreads()).some((thread) => thread.id === row.thread_id) ? row : null;
   }
 
-  function linkThread(threadId: string, projectId: string, repo: string, number: number, role: "build" | "review") {
+  function linkThread(threadId: string, projectId: string, repo: string, number: number, role: Spawned["role"]) {
     db.prepare(
       `INSERT INTO threads (thread_id, project_id, repo, issue, tracked, updated_at, role) VALUES (?, ?, ?, ?, 1, ?, ?)
        ON CONFLICT(thread_id) DO UPDATE SET repo = excluded.repo, issue = excluded.issue, tracked = 1,
@@ -147,13 +232,18 @@ export function createFlow({
     ).run(threadId, projectId, repo, number, Date.now(), role);
   }
 
-  function saveBuild(repo: string, number: number, threadId: string, projectId: string, state: BuildRow["state"]) {
+  function saveBuild(
+    repo: string,
+    number: number,
+    parent: number | null,
+    threadId: string,
+    projectId: string,
+    state: BuildRow["state"],
+  ) {
     db.prepare(
-      "INSERT OR REPLACE INTO builds (repo, issue, thread_id, project_id, state, since) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run(repo, number, threadId, projectId, state, Date.now());
+      "INSERT OR REPLACE INTO builds (repo, issue, parent, thread_id, project_id, state, since) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(repo, number, parent, threadId, projectId, state, Date.now());
   }
-
-  type Spawned = { role: "build" | "review"; repo: string; issue: number; sha?: string };
 
   /**
    * The thread already started for this, if the server stopped before recording
@@ -165,8 +255,8 @@ export function createFlow({
     for (let offset = 0; ; offset += limit) {
       const page = await bb.sdk.threads.list({ originPluginId: bb.pluginId, limit, offset });
       for (const thread of page) {
-        // An archived Build thread is replaced; a commit is never reviewed twice.
-        if (wanted.role === "build" && thread.archivedAt !== null) continue;
+        // An archived thread is replaced, except that a commit is never reviewed twice.
+        if (wanted.role !== "review" && thread.archivedAt !== null) continue;
         // bb returns the metadata object itself.
         const found = (await bb.sdk.threads.getPluginMetadata({ threadId: thread.id })) as Partial<Spawned>;
         if (
@@ -223,12 +313,49 @@ export function createFlow({
 
   /** Records a hand-attached Build thread as the card's one Build thread. */
   function adoptBuild(repo: string, number: number, threadId: string, projectId: string) {
-    saveBuild(repo, number, threadId, projectId, "started");
+    saveBuild(repo, number, null, threadId, projectId, "started");
   }
+
+  /** Gives a unit its Build thread, or tells an attached one to build. False when that was already done. */
+  async function startBuild(repo: string, work: Work, parent: number | null, projectId: string): Promise<boolean> {
+    const { number, title } = work;
+    const ref = { repo, number, parent };
+    const build = await liveBuild(repo, number);
+    if (!build) {
+      const threadId = await spawn(
+        projectId,
+        `Build #${number}: ${title}`,
+        buildRules(ref),
+        { role: "build", repo, issue: number },
+        execution(await builder()),
+      );
+      db.transaction(() => {
+        linkThread(threadId, projectId, repo, number, "build");
+        saveBuild(repo, number, parent, threadId, projectId, "spawned");
+      })();
+    } else if (build.state === "started") {
+      await send(build.thread_id, `The design is approved.\n${buildRules(ref)}`);
+      // Told already, so a retry does not tell it again.
+      saveBuild(repo, number, parent, build.thread_id, build.project_id, "spawned");
+    } else {
+      return false;
+    }
+    resetRounds(repo, number);
+    errors.delete(keyOf(repo, number));
+    changed();
+    return true;
+  }
+
+  const lead = createLead({
+    bb, gh, db, changed, allThreads, serial, buildRow, reviewRow, spawn, send, linkThread, startBuild, stalled,
+    blocker: (...args) => blocker(...args),
+    leadExecution: async () => execution(await leader()),
+  });
 
   async function ready(repo: string, number: number): Promise<void> {
     await serial(repo, number, async () => {
       const issue = await gh.view(repo, number);
+      if (issue.parent !== null) throw new Error(`#${number} is a sub-issue of #${issue.parent}.`);
       const stage = stageOf(issue);
       if (stage === "ready") return;
       if (stage !== "talking") throw new Error(`#${number} is not in Talking.`);
@@ -239,41 +366,45 @@ export function createFlow({
     });
   }
 
-  /** Starts the build of an approved card. Runs inside the card's chain. */
-  async function start({ issue: number, project_id }: Approval, repo: string, title: string): Promise<void> {
+  /** Starts the Lead of an approved card. Runs inside the card's chain. */
+  async function start({ issue: number, project_id }: Approval, repo: string, issue: IssueData): Promise<void> {
     const ref = { repo, number };
-    let build = await liveBuild(repo, number);
-    if (!build) {
-      const { providerId, model } = await builder();
+    let current = await lead.liveLead(repo, number);
+    if (current?.state !== "spawned") {
+      // Approved again, or a new Lead: existing Build threads have to be told to build again.
+      db.prepare("UPDATE builds SET state = 'started' WHERE repo = ? AND (issue = ? OR parent = ?)").run(repo, number, number);
+    }
+    const next = lead.wanted(repo, issue);
+    if (!current) {
       const threadId = await spawn(
         project_id,
-        `Build #${number}: ${title}`,
-        buildRules(ref),
-        { role: "build", repo, issue: number },
-        { ...(providerId && { providerId }), ...(model && { model }) },
+        `Lead #${number}: ${issue.title}`,
+        leadRules(ref, next),
+        { role: "lead", repo, issue: number },
+        execution(await leader()),
       );
       db.transaction(() => {
-        linkThread(threadId, project_id, repo, number, "build");
-        saveBuild(repo, number, threadId, project_id, "spawned");
+        linkThread(threadId, project_id, repo, number, "lead");
+        lead.saveLead(repo, number, { thread_id: threadId, project_id, state: "spawned", notified: next });
       })();
-      build = buildRow(repo, number)!;
-    } else if (build.state === "started") {
-      // An attached thread, or a card moved back to Ready: the same thread builds it.
-      await send(build.thread_id, `The design is approved.\n${buildRules(ref)}`);
+      current = lead.leadRow(repo, number)!;
+    } else if (current.state === "started") {
+      await send(current.thread_id, `The design is approved.\n${leadRules(ref, next)}`);
       // Told already, so a retry does not tell it again.
-      saveBuild(repo, number, build.thread_id, build.project_id, "spawned");
+      lead.saveLead(repo, number, { ...current, state: "spawned", notified: next });
+      current = lead.leadRow(repo, number)!;
     }
     resetRounds(repo, number);
     await gh.setStage(repo, number, "building");
-    saveBuild(repo, number, build.thread_id, build.project_id, "started");
+    lead.saveLead(repo, number, { ...current, state: "started" });
     queue.unapprove(repo, number);
     errors.delete(keyOf(repo, number));
     changed();
   }
 
   /**
-   * Starts approved builds from the top of the queue while a build slot is free.
-   * A build holds its slot while its card is in Building and its thread exists.
+   * Starts approved issues from the top of the queue while a build slot is free.
+   * An issue holds its slot while it is in Building and its Lead or a Build thread exists.
    * A build that cannot start is retried before anything below it starts.
    */
   function startQueued(repo: string): Promise<{ number: number; error: unknown } | null> {
@@ -282,25 +413,30 @@ export function createFlow({
       const limit = await buildLimit();
       const [open, threads] = await Promise.all([gh.list(repo, "open", 200), allThreads()]);
       const alive = new Set(threads.map((thread) => thread.id));
+      const working = db.prepare(
+        `SELECT thread_id FROM leads WHERE repo = ? AND issue = ?
+         UNION ALL SELECT thread_id FROM builds WHERE repo = ? AND (issue = ? OR parent = ?)`,
+      );
       let running = open.filter((issue) => {
-        const build = stageOf(issue) === "building" ? buildRow(repo, issue.number) : undefined;
-        return build !== undefined && alive.has(build.thread_id);
+        if (stageOf(issue) !== "building") return false;
+        const threadIds = working.all(repo, issue.number, repo, issue.number, issue.number) as Array<{ thread_id: string }>;
+        return threadIds.some((row) => alive.has(row.thread_id));
       }).length;
       // A thread started just before a failure is already working, so it goes first.
-      const halfStarted = ({ issue }: Approval) => buildRow(repo, issue)?.state === "spawned";
+      const halfStarted = ({ issue }: Approval) => lead.leadRow(repo, issue)?.state === "spawned";
       const approvals = queue.approved(repo).sort((a, b) => Number(halfStarted(b)) - Number(halfStarted(a)));
       for (const approval of approvals) {
         const number = approval.issue;
         try {
           await serial(repo, number, async () => {
             const issue = await gh.view(repo, number);
-            // Closed, or moved out of Ready since it was approved.
-            if (stageOf(issue) !== "ready") {
+            // Closed, moved out of Ready or made a sub-issue since it was approved.
+            if (stageOf(issue) !== "ready" || issue.parent !== null) {
               queue.unapprove(repo, number);
               errors.delete(keyOf(repo, number));
               changed();
             } else if (running < limit || halfStarted(approval)) {
-              await start(approval, repo, issue.title);
+              await start(approval, repo, issue);
               running++;
             }
           });
@@ -319,14 +455,16 @@ export function createFlow({
   const startNext = (repo: string) =>
     startQueued(repo).catch((error) => bb.log.warn(`queue of ${repo} not started: ${String(error)}`));
 
-  /** Approving queues the card. Returns its Build thread once that has been started. */
+  /** Approving queues the card. Returns its Lead thread once that has been started. */
   async function approve(projectId: string, repo: string, number: number): Promise<{ threadId: string | null }> {
     await serial(repo, number, async () => {
       const issue = await gh.view(repo, number);
       const stage = stageOf(issue);
       // A second click arrives after the first one has moved the card.
-      if (stage === "building" && (await liveBuild(repo, number))) return;
+      if (stage === "building" && ((await lead.liveLead(repo, number)) || (await liveBuild(repo, number)))) return;
       if (stage !== "ready") throw new Error(`#${number} is not in Ready.`);
+      if (issue.parent !== null) throw new Error(`#${number} is a sub-issue of #${issue.parent}. Approve that one.`);
+      lead.approveSubtasks(repo, issue);
       queue.approve(repo, number, projectId);
       errors.delete(keyOf(repo, number));
       changed();
@@ -334,7 +472,15 @@ export function createFlow({
     const failure = await startQueued(repo);
     if (failure?.number === number) throw failure.error;
     const waiting = queue.approved(repo).some((approval) => approval.issue === number);
-    return { threadId: waiting ? null : buildRow(repo, number)?.thread_id ?? null };
+    return { threadId: waiting ? null : lead.leadRow(repo, number)?.thread_id ?? null };
+  }
+
+  /** Approves one subtask: added since the approval, or with a changed design. */
+  async function approveSubtask(repo: string, parent: number, number: number): Promise<void> {
+    await lead.approveSubtask(repo, parent, number);
+    await serial(repo, parent, async () => lead.tick(repo, await gh.view(repo, parent)))
+      .then(() => lead.flush())
+      .catch((error) => bb.log.warn(`${keyOf(repo, parent)} not advanced yet: ${String(error)}`));
   }
 
   /** Moves a card by hand. Leaving Ready takes it out of the queue. */
@@ -351,8 +497,10 @@ export function createFlow({
   async function apply(review: ReviewRow, pr: PullRequest | undefined): Promise<void> {
     const { repo, issue: number, sha } = review;
     if (reviewRow(repo, number, sha)?.applied_at !== null) return;
+    const parent = buildRow(repo, number)?.parent ?? null;
     const issue = await gh.view(repo, number);
-    const stage = stageOf(issue);
+    // A subtask has no stage label: its issue's says whether it is still being worked.
+    const stage = stageOf(parent === null ? issue : await gh.view(repo, parent));
     const done = (counted: boolean) => {
       db.prepare("UPDATE reviews SET applied_at = ?, counted = ? WHERE repo = ? AND issue = ? AND sha = ?").run(
         Date.now(), counted ? 1 : 0, repo, number, sha,
@@ -360,13 +508,14 @@ export function createFlow({
       changed();
     };
     // A newer commit gets its own review, and a card moved elsewhere is left alone.
-    if (pr?.head !== sha || (stage !== "building" && stage !== "review")) return done(false);
+    const dropped = parent !== null && issue.state !== "OPEN";
+    if (pr?.head !== sha || dropped || (stage !== "building" && stage !== "review")) return done(false);
     if (review.verdict === "pass") {
-      if (stage === "building") await gh.setStage(repo, number, "review");
+      if (parent === null && stage === "building") await gh.setStage(repo, number, "review");
       resetRounds(repo, number);
       return done(false);
     }
-    if (stage === "review") await gh.setStage(repo, number, "building");
+    if (parent === null && stage === "review") await gh.setStage(repo, number, "building");
     const build = await liveBuild(repo, number);
     if (build && sendBacks(repo, number) < MAX_SEND_BACKS) {
       await send(build.thread_id, findingsMessage({ repo, number }, pr));
@@ -404,14 +553,13 @@ export function createFlow({
   }
 
   async function startReview(build: BuildRow, pr: PullRequest): Promise<void> {
-    const { repo, issue: number } = build;
-    const { providerId, model } = await reviewer();
+    const { repo, issue: number, parent } = build;
     const threadId = await spawn(
       build.project_id,
       `Review #${number}: ${pr.head.slice(0, 7)}`,
-      reviewRules({ repo, number }, pr),
+      reviewRules({ repo, number, parent }, pr),
       { role: "review", repo, issue: number, sha: pr.head },
-      { ...(providerId && { providerId }), ...(model && { model }) },
+      execution(await reviewer()),
     );
     db.transaction(() => {
       linkThread(threadId, build.project_id, repo, number, "review");
@@ -423,25 +571,23 @@ export function createFlow({
   }
 
   /** One card: apply any waiting verdict, otherwise review a commit that has not been reviewed. */
-  async function advance(
-    repo: string,
-    number: number,
-    issue: Awaited<ReturnType<typeof gh.view>> | undefined,
-    pr: PullRequest | undefined,
-  ): Promise<void> {
+  async function advance(repo: string, number: number, open: IssueData[], pr: PullRequest | undefined): Promise<void> {
     const waiting = db
       .prepare("SELECT * FROM reviews WHERE repo = ? AND issue = ? AND verdict IS NOT NULL AND applied_at IS NULL")
       .all(repo, number) as ReviewRow[];
     for (const review of waiting) await apply(review, pr);
-    if (waiting.length > 0 || !issue) return;
-    const stage = stageOf(issue);
     const build = buildRow(repo, number);
+    const find = (wanted: number) => open.find((candidate) => candidate.number === wanted);
+    const issue = find(number);
+    const owner = build?.parent ? find(build.parent) : issue;
+    if (waiting.length > 0 || !build || !issue || !owner) return;
+    const stage = stageOf(owner);
     // Pull requests from forks are never handed to an agent automatically.
-    if (!build || (stage !== "building" && stage !== "review") || !pr || pr.state === "merged" || pr.fork) return;
+    if ((stage !== "building" && stage !== "review") || !pr || pr.state === "merged" || pr.fork) return;
     const review = reviewRow(repo, number, pr.head);
     if (!review) await startReview(build, pr);
     // Only a commit without blocking findings belongs in Your review.
-    if (stage === "review" && !review?.verdict) {
+    if (build.parent === null && stage === "review" && !review?.verdict) {
       await gh.setStage(repo, number, "building");
       changed();
     }
@@ -449,26 +595,34 @@ export function createFlow({
 
   /** The background check: GitHub has no events for plugins. */
   async function check(): Promise<void> {
+    await lead.flush();
     const builds = db.prepare("SELECT * FROM builds").all() as BuildRow[];
-    const repos = new Set([...builds.map((build) => build.repo), ...queue.approvedRepos()]);
+    const leads = db.prepare("SELECT repo, issue FROM leads").all() as Array<{ repo: string; issue: number }>;
+    const repos = new Set([...[...builds, ...leads].map((row) => row.repo), ...queue.approvedRepos()]);
     if (repos.size === 0) return;
     const known = new Set((await projects()).map((project) => project.repo));
     for (const repo of repos) {
       if (!known.has(repo)) continue;
       try {
         const [open, prs] = await Promise.all([gh.list(repo, "open", 200), gh.pullRequests(repo)]);
-        for (const { issue: number } of builds.filter((build) => build.repo === repo)) {
-          const key = keyOf(repo, number);
+        const attempt = async (key: string, number: number, work: () => Promise<void>) => {
           try {
-            const issue = open.find((candidate) => candidate.number === number);
-            await serial(repo, number, () => advance(repo, number, issue, prs.get(number)));
+            await serial(repo, number, work);
             if (errors.delete(key)) changed();
           } catch (error) {
             bb.log.warn(`check of ${key} failed: ${String(error)}`);
             errors.set(key, "Automation failed, retrying");
             changed();
           }
+        };
+        for (const { issue: number } of builds.filter((build) => build.repo === repo)) {
+          await attempt(keyOf(repo, number), number, () => advance(repo, number, open, prs.get(number)));
         }
+        for (const { issue: number } of leads.filter((row) => row.repo === repo)) {
+          const issue = open.find((candidate) => candidate.number === number);
+          if (issue) await attempt(leadKey(repo, number), number, () => lead.tick(repo, issue));
+        }
+        await lead.flush();
         // After the cards have moved, so freed slots are filled at once.
         await startQueued(repo);
       } catch (error) {
@@ -495,8 +649,6 @@ export function createFlow({
       if (!builder) return "Build thread is gone";
       if (rounds > MAX_SEND_BACKS) return `${rounds} blocking reviews`;
     }
-    const stalled = (thread: LiveThread, since: number) =>
-      thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
     // Forks are skipped by the automatic review, so the user has to look.
     if (pr && pr.state !== "merged" && pr.fork) return "Fork PR, not reviewed";
     const review = pr && pr.state !== "merged" ? reviewRow(repo, number, pr.head) : undefined;
@@ -512,5 +664,23 @@ export function createFlow({
     return error;
   }
 
-  return { ready, approve, move, startNext, verdict, check, blocker, sendRole, adoptBuild, liveBuild, serial };
+  /** Why the card needs the user: its own work, its Lead or a failed check. */
+  function cardBlocker(
+    repo: string,
+    issue: IssueData,
+    stage: string,
+    pr: PullRequest | undefined,
+    live: ReadonlyMap<string, LiveThread>,
+  ): string | null {
+    // A split issue's work is shown on its subtasks.
+    const work = issue.subIssues.length > 0
+      ? errors.get(keyOf(repo, issue.number)) ?? null
+      : blocker(repo, issue.number, stage, pr, live);
+    return work ?? lead.blocker(repo, issue, live) ?? errors.get(leadKey(repo, issue.number)) ?? null;
+  }
+
+  return {
+    ready, approve, approveSubtask, move, startNext, verdict, check, cardBlocker, sendRole, adoptBuild, liveBuild, serial,
+    lead,
+  };
 }
