@@ -1,0 +1,281 @@
+// Thruline backend. GitHub issue labels own each card's stage; the plugin
+// database only remembers which threads are tracked and what they link to.
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { OPEN_STAGES, isOnBoard, repoFromRemote, stageOf, threadNote, type IssueData } from "./lib/board";
+import { execGh, github, type RunGh } from "./lib/github";
+
+const CHANGED = "changed";
+
+const threadRef = z.object({ threadId: z.string(), title: z.string(), busy: z.boolean() });
+const card = z.object({
+  number: z.number(),
+  title: z.string(),
+  url: z.string(),
+  stage: z.enum([...OPEN_STAGES, "done"]),
+  threads: z.array(threadRef),
+});
+export type Card = z.infer<typeof card>;
+export type ThreadRef = z.infer<typeof threadRef>;
+
+const repoName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
+const issueNumber = z.number().int().positive();
+const ok = z.object({ ok: z.literal(true) });
+
+export const rpcContract = defineRpcContract({
+  projects: {
+    input: z.null(),
+    output: z.object({ projects: z.array(z.object({ id: z.string(), name: z.string(), repo: z.string() })) }),
+  },
+  // boardId is the project whose board shows the thread; null when every board does.
+  tracked: {
+    input: z.null(),
+    output: z.object({ threads: z.array(z.object({ threadId: z.string(), boardId: z.string().nullable() })) }),
+  },
+  board: {
+    input: z.object({ projectId: z.string() }),
+    output: z.object({
+      repo: z.string(),
+      cards: z.array(card),
+      // Tracked threads with no issue yet.
+      inbox: z.array(threadRef),
+      // Open issues that are not on the board, offered when attaching.
+      offBoard: z.array(z.object({ number: z.number(), title: z.string() })),
+      // Recent threads that are not tracked.
+      recent: z.array(threadRef),
+    }),
+  },
+  track: { input: z.object({ threadId: z.string() }), output: ok },
+  dismiss: { input: z.object({ threadId: z.string() }), output: ok },
+  promote: {
+    // projectId picks the repository for a thread whose own project has none.
+    input: z.object({
+      threadId: z.string(),
+      projectId: z.string(),
+      title: z.string().trim().min(1).max(200),
+      body: z.string().max(20_000),
+    }),
+    output: z.object({ number: z.number() }),
+  },
+  attach: { input: z.object({ threadId: z.string(), projectId: z.string(), number: issueNumber }), output: ok },
+  move: {
+    input: z.object({ repo: repoName, number: issueNumber, stage: z.enum(OPEN_STAGES) }),
+    output: ok,
+  },
+});
+
+interface Row {
+  thread_id: string;
+  project_id: string;
+  repo: string | null;
+  issue: number | null;
+}
+
+export function createThruline(runGh: RunGh) {
+  return function thruline(bb: BbPluginApi) {
+    const gh = github(runGh);
+    const db = bb.storage.database();
+    bb.storage.migrate(db, [
+      `CREATE TABLE threads (
+        thread_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        repo TEXT,
+        issue INTEGER,
+        tracked INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+    ]);
+
+    const changed = () => bb.realtime.publish(CHANGED, {});
+    const trackedRows = () =>
+      db.prepare("SELECT * FROM threads WHERE tracked = 1 ORDER BY updated_at DESC").all() as Row[];
+    const rowFor = (threadId: string) =>
+      db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId) as Row | undefined;
+
+    async function projects() {
+      const all = await bb.sdk.projects.list();
+      return all.flatMap((project) => {
+        const repo = repoFromRemote(project.gitRemoteUrl);
+        return repo ? [{ id: project.id, name: project.name, repo }] : [];
+      });
+    }
+
+    async function repoFor(projectId: string): Promise<string | null> {
+      return (await projects()).find((project) => project.id === projectId)?.repo ?? null;
+    }
+
+    async function track(threadId: string): Promise<void> {
+      const thread = await bb.sdk.threads.get({ threadId });
+      const repo = await repoFor(thread.projectId);
+      db.prepare(
+        `INSERT INTO threads (thread_id, project_id, repo, issue, tracked, updated_at)
+         VALUES (?, ?, ?, NULL, 1, ?)
+         ON CONFLICT(thread_id) DO UPDATE SET tracked = 1, repo = COALESCE(threads.repo, excluded.repo),
+           updated_at = excluded.updated_at`,
+      ).run(threadId, thread.projectId, repo, Date.now());
+      changed();
+    }
+
+    /** The tracked, not-yet-linked row for a thread, with its repository. */
+    async function inboxRow(threadId: string, projectId: string): Promise<Row & { repo: string }> {
+      const row = rowFor(threadId);
+      if (!row) throw new Error("Track this thread first.");
+      const repo = row.repo ?? (await repoFor(row.project_id)) ?? (await repoFor(projectId));
+      if (!repo) throw new Error("That project has no GitHub repository.");
+      return { ...row, repo };
+    }
+
+    function link(threadId: string, repo: string, number: number): void {
+      db.prepare("UPDATE threads SET repo = ?, issue = ?, tracked = 1, updated_at = ? WHERE thread_id = ?").run(
+        repo, number, Date.now(), threadId,
+      );
+      changed();
+    }
+
+    // One GitHub write per thread at a time, so a double click cannot create two issues.
+    const busy = new Set<string>();
+    async function once<T>(key: string, work: () => Promise<T>): Promise<T> {
+      if (busy.has(key)) throw new Error("Still working on this thread.");
+      busy.add(key);
+      try {
+        return await work();
+      } finally {
+        busy.delete(key);
+      }
+    }
+
+    async function allThreads() {
+      const limit = 200;
+      const found = [];
+      for (let offset = 0; ; offset += limit) {
+        const page = await bb.sdk.threads.list({ archived: false, limit, offset });
+        found.push(...page);
+        if (page.length < limit) return found;
+      }
+    }
+
+    async function board(projectId: string) {
+      const all = await projects();
+      const project = all.find((candidate) => candidate.id === projectId);
+      if (!project) throw new Error("That project has no GitHub repository.");
+      const [open, closed, threads] = await Promise.all([
+        gh.list(project.repo, "open", 200),
+        gh.list(project.repo, "closed", 30),
+        allThreads(),
+      ]);
+      const live = new Map(
+        threads.map((thread) => [
+          thread.id,
+          {
+            thread,
+            ref: {
+              threadId: thread.id,
+              title: thread.title ?? thread.titleFallback ?? "Untitled thread",
+              busy: thread.status === "active",
+            },
+          },
+        ]),
+      );
+      const rows = trackedRows();
+      const linked = (issue: IssueData) =>
+        rows.flatMap((row) => {
+          const found = row.repo === project.repo && row.issue === issue.number ? live.get(row.thread_id) : undefined;
+          return found ? [found.ref] : [];
+        });
+      const cards = [...open, ...closed].flatMap((issue) => {
+        const stage = stageOf(issue);
+        return stage ? [{ number: issue.number, title: issue.title, url: issue.url, stage, threads: linked(issue) }] : [];
+      });
+      // A thread with no repository has nowhere else to appear, so every board shows it.
+      const inbox = rows.flatMap((row) => {
+        const found = row.issue === null && (row.repo === project.repo || row.repo === null)
+          ? live.get(row.thread_id)
+          : undefined;
+        return found ? [found.ref] : [];
+      });
+      const trackedIds = new Set(rows.map((row) => row.thread_id));
+      const recent = [...live.values()]
+        .filter(({ thread }) =>
+          // Like the inbox, include threads whose project has no board of its own.
+          (thread.projectId === projectId || !all.some((other) => other.id === thread.projectId)) &&
+          !trackedIds.has(thread.id) &&
+          !thread.parentThreadId &&
+          !thread.originPluginId &&
+          thread.visibility !== "hidden")
+        .sort((a, b) => b.thread.updatedAt - a.thread.updatedAt)
+        .slice(0, 50)
+        .map(({ ref }) => ref);
+      const offBoard = open.filter((issue) => !isOnBoard(issue)).map(({ number, title }) => ({ number, title }));
+      return { repo: project.repo, cards, inbox, offBoard, recent };
+    }
+
+    bb.rpc.register(rpcContract, {
+      async projects() {
+        return { projects: await projects() };
+      },
+      async tracked() {
+        const all = await projects();
+        return {
+          threads: trackedRows().map((row) => ({
+            threadId: row.thread_id,
+            boardId: all.find((project) => project.repo === row.repo)?.id ?? null,
+          })),
+        };
+      },
+      board({ projectId }) {
+        return board(projectId);
+      },
+      async track({ threadId }) {
+        await track(threadId);
+        return { ok: true as const };
+      },
+      dismiss({ threadId }) {
+        db.prepare("UPDATE threads SET tracked = 0, updated_at = ? WHERE thread_id = ?").run(Date.now(), threadId);
+        changed();
+        return { ok: true as const };
+      },
+      promote({ threadId, projectId, title, body }) {
+        return once(threadId, async () => {
+          const row = await inboxRow(threadId, projectId);
+          if (row.issue !== null) return { number: row.issue };
+          const text = [body.trim(), threadNote(threadId)].filter(Boolean).join("\n\n");
+          const number = await gh.create(row.repo, title, text);
+          link(threadId, row.repo, number);
+          return { number };
+        });
+      },
+      attach({ threadId, projectId, number }) {
+        return once(threadId, async () => {
+          const row = await inboxRow(threadId, projectId);
+          if (row.issue === number) return { ok: true as const };
+          if (row.issue !== null) throw new Error(`This thread is already linked to #${row.issue}.`);
+          const issue = await gh.view(row.repo, number);
+          if (issue.state !== "OPEN") throw new Error(`#${number} is closed.`);
+          if (!isOnBoard(issue)) await gh.setStage(row.repo, number, "talking");
+          await gh.comment(row.repo, number, threadNote(threadId));
+          link(threadId, row.repo, number);
+          return { ok: true as const };
+        });
+      },
+      async move({ repo, number, stage }) {
+        if (!(await projects()).some((project) => project.repo === repo)) {
+          throw new Error("That repository does not belong to a bb project.");
+        }
+        await gh.setStage(repo, number, stage);
+        changed();
+        return { ok: true as const };
+      },
+    });
+
+    for (const event of ["thread.active", "thread.idle", "thread.failed", "thread.archived", "thread.unarchived"] as const) {
+      bb.events.on(event, ({ thread }) => {
+        if (rowFor(thread.id)) changed();
+      });
+    }
+    bb.events.on("thread.deleted", ({ thread }) => {
+      if (db.prepare("DELETE FROM threads WHERE thread_id = ?").run(thread.id).changes > 0) changed();
+    });
+  };
+}
+
+export default createThruline(execGh);
