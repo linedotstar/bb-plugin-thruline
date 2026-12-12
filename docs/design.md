@@ -1,0 +1,76 @@
+# Lightweight kanban flow for bb
+
+## Goal
+
+One person can take a feature from a loose conversation to a reviewed pull request, stepping in only to approve the design, clear real blockers and review the PR.
+
+It is a bb plugin for solo work. It should feel lighter than a ticket system.
+
+Not included: team ownership and permissions, sprints or estimates, auto-merge and auto-deploy, and trackers other than GitHub.
+
+## Lanes
+
+| Lane | What is there | Needs you |
+| --- | --- | --- |
+| Talking | Tracked threads and designs in progress | No |
+| Ready | Written design | Approve it |
+| Building | Build, agent review and fixes | Only blockers |
+| Your review | PR ready | Review and QA |
+| Done | Merged | No |
+
+A small fix can go from Talking straight to Building. Changes you ask for in Your review send the card back to Building.
+
+Each card shows what is happening, such as building, agent review or waiting. A separate "needs you" flag appears only for design approval, a blocker or your final review.
+
+## Threads, state and auto mode
+
+Code moves the cards. Agents do the work and report results.
+
+| Thread | Job | Starts when |
+| --- | --- | --- |
+| Design | The conversation you were already having; writes the design into the issue | You start talking |
+| Build | Implements in its own worktree and opens a PR with `Closes #123` | You approve the design |
+| Review | A fresh thread that checks the PR against the design | The PR opens or gets a new commit |
+| Helpers | Research or side tasks, linked to the same card | A thread needs one |
+
+### What lives where
+
+- **GitHub issue:** the lasting record of the design, decisions, thread links and PR link. Its stage label is the authoritative stage of a card.
+- **bb plugin storage:** tracked threads that have no issue yet, current activity and a history of each card's moves.
+
+### Tracking a thread
+
+A **Track** button on a thread puts it in Talking. From there you can promote it to a new issue, attach it to an existing one or dismiss it. Untracked threads stay off the board but remain in a searchable recent list. Helper threads follow their card.
+
+### After you approve a design
+
+- The plugin starts the build, then the review, and sends blocking findings back to the builder.
+- Each review covers one commit. The PR reaches Your review only after its latest commit has no blocking findings.
+- After two review rounds with blocking findings, the card asks for you.
+- A stalled, failed or unavailable thread also flags the card.
+- You set a usage threshold as a share of your subscription limit, so helpers and reviews count too. Past it, no new builds start. Running work finishes and can go over.
+- A paused card says why and when it can resume.
+- A small fix can go straight from Talking to Building when you choose that. The issue text serves as its design.
+
+### Recovery
+
+- On startup, the plugin compares its records with GitHub and bb, and repairs or flags any mismatch.
+- A repeated event cannot start a second build, or a second review of the same commit.
+- When GitHub or a provider limits requests, the plugin waits and retries. It finds new issue and PR changes by checking GitHub every minute or two.
+
+Nothing merges without you.
+
+## Build order
+
+1. Feasibility check (done).
+2. Board and tracking: lanes from GitHub labels, the Track button, promote and dismiss. Use it for a week.
+3. Approve button, build thread and review thread, with the recovery rules tested against restarts and repeated events.
+4. Usage threshold and stall flags.
+
+**Later:** a banner on each tracked thread with a short summary of its card and the actions that fit its stage, such as Approve design or Open PR.
+
+## Open questions
+
+- Where does local or staging QA happen? The draft assumes it is part of Your review.
+- Is release a separate step after merge? The draft ends the card at merge.
+- Should side discussions about an existing issue be saved back to it automatically, or only when you ask? Saving on request is recommended.
