@@ -32,13 +32,16 @@ const toIssue = (raw: RawIssue): IssueData => ({
   labels: raw.labels.map((label) => label.name),
 });
 
-const PR_FIELDS = "number,url,state,isDraft,reviewDecision,statusCheckRollup,closingIssuesReferences";
+const PR_FIELDS = "number,url,state,isDraft,reviewDecision,statusCheckRollup,closingIssuesReferences,headRefOid,baseRefOid,isCrossRepository";
 
 interface RawPullRequest {
   number: number;
   url: string;
   state: "OPEN" | "CLOSED" | "MERGED";
   isDraft: boolean;
+  headRefOid: string;
+  baseRefOid: string;
+  isCrossRepository: boolean;
   reviewDecision: string | null;
   // Check runs carry status and conclusion; commit statuses carry state.
   statusCheckRollup: Array<{ status?: string; conclusion?: string; state?: string }> | null;
@@ -117,6 +120,9 @@ export function github(run: RunGh) {
           state: raw.state === "MERGED" ? "merged" : raw.isDraft ? "draft" : "open",
           checks: checksOf(raw),
           changesRequested: raw.reviewDecision === "CHANGES_REQUESTED",
+          head: raw.headRefOid,
+          baseSha: raw.baseRefOid,
+          fork: raw.isCrossRepository,
         });
       }
     }
