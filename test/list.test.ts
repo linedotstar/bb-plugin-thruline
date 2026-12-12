@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "../lib/board";
-import { needsYou, progress, rowOf, rowStatus, type IssueRow, type Subtask } from "../lib/list";
+import { needsYou, progress, rowOf, rowStatus, subtaskStatus, type IssueRow, type Subtask } from "../lib/list";
 
 const pr = (patch: Partial<PullRequest> = {}): PullRequest => ({
   number: 9, url: "pr-url", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false, ...patch,
@@ -9,9 +9,9 @@ const thread = (state: "waiting" | "failed" | "working" | "idle", role: "design"
   threadId: `thr_${role}`, title: role, state, role,
 });
 const work = (patch: Partial<Subtask> = {}): Subtask => ({
-  name: "Part", stage: "building", queued: null, threads: [], pr: null, blocker: null, ...patch,
+  number: 1, name: "Part", stage: "building", queued: null, threads: [], pr: null, blocker: null, waiting: null, ...patch,
 });
-const row = (patch: Partial<Subtask> = {}) => rowOf({ number: 1, title: "Dark mode", url: "u", ...work(patch) });
+const row = (patch: Partial<Subtask> = {}) => rowOf({ title: "Dark mode", url: "u", ...work(patch) });
 const need = (patch: Partial<Subtask>) => needsYou([row(patch)]).map(({ action, reason }) => ({ action, reason }));
 
 describe("needs you", () => {
@@ -48,9 +48,9 @@ describe("subtasks", () => {
   const split: IssueRow = {
     ...row(),
     subtasks: [
-      work({ name: "Schema", stage: "done", pr: pr({ state: "merged" }) }),
-      work({ name: "Screen", stage: "review", pr: pr({ number: 10 }) }),
-      work({ name: "Docs", threads: [thread("working")] }),
+      work({ number: 2, name: "Schema", stage: "done", pr: pr({ state: "merged" }) }),
+      work({ number: 3, name: "Screen", stage: "review", pr: pr({ number: 10 }) }),
+      work({ number: 4, name: "Docs", threads: [thread("working")] }),
     ],
   };
 
@@ -58,6 +58,26 @@ describe("subtasks", () => {
     expect(progress(split)).toBe("1 of 3 merged");
     expect(rowStatus(split).label).toBe("Needs your review");
     expect(progress(row())).toBeNull();
+  });
+
+  it("approves a subtask added later, or a changed design, on its own", () => {
+    const added = { ...split, subtasks: [work({ number: 5, name: "Extra", stage: "ready" })] };
+    expect(needsYou([added])).toMatchObject([{ action: { kind: "approve", subtask: 5 } }]);
+    const changed = { ...split, subtasks: [work({ number: 5, stage: "talking", blocker: "Design change needs your approval" })] };
+    expect(needsYou([changed])).toMatchObject([{ action: { kind: "approve", subtask: 5 } }]);
+  });
+
+  it("shows why a subtask has not started, without asking for anything", () => {
+    const waiting = work({ number: 5, waiting: "Waits on #4" });
+    expect(subtaskStatus(waiting)).toEqual({ label: "Waits on #4", tone: "quiet" });
+    expect(needsYou([{ ...split, subtasks: [waiting] }])).toEqual([]);
+  });
+
+  it("opens the Lead for what concerns the whole issue", () => {
+    const lead = { threadId: "thr_lead", title: "Lead", state: "idle" as const, role: "lead" as const };
+    const stuck = { ...split, threads: [lead], blocker: "Lead stalled", subtasks: [] };
+    expect(needsYou([stuck])).toMatchObject([{ action: { kind: "thread", threadId: "thr_lead" }, reason: "Lead stalled" }]);
+    expect(rowStatus(stuck).label).toBe("Lead stalled");
   });
 
   it("names the subtask that needs you", () => {

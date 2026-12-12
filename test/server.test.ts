@@ -2,6 +2,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { describe, expect, it } from "vitest";
 import { cardStatus, repoFromRemote, stageOf, type IssueData, type PullRequest } from "../lib/board";
 import { createThruline } from "../server";
+import { graphql } from "./graphql";
 
 interface FakeIssue {
   number: number;
@@ -15,14 +16,6 @@ interface FakeIssue {
 /** An in-memory stand-in for the `gh` commands the plugin runs. */
 function fakeGh(issues: FakeIssue[] = [], prs: object[] = []) {
   const calls: string[][] = [];
-  const json = (issue: FakeIssue) => ({
-    number: issue.number,
-    title: issue.title,
-    url: `https://github.com/me/app/issues/${issue.number}`,
-    state: issue.state,
-    stateReason: null,
-    labels: issue.labels.map((name) => ({ name })),
-  });
   const flag = (args: string[], name: string) =>
     args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
   const values = (args: string[], name: string) => args.flatMap((arg, i) => (arg === name ? [args[i + 1]!] : []));
@@ -32,10 +25,7 @@ function fakeGh(issues: FakeIssue[] = [], prs: object[] = []) {
     const issue = issues.find((candidate) => candidate.number === Number(id));
     if (area === "label") return "";
     if (area === "pr") return JSON.stringify(prs);
-    if (verb === "list") {
-      const state = values(args, "--state")[0]!.toUpperCase();
-      return JSON.stringify(issues.filter((candidate) => candidate.state === state).map(json));
-    }
+    if (area === "api") return graphql(args, issues);
     if (verb === "create") {
       const number = issues.length + 1;
       issues.push({
@@ -48,7 +38,6 @@ function fakeGh(issues: FakeIssue[] = [], prs: object[] = []) {
       });
       return `https://github.com/me/app/issues/${number}\n`;
     }
-    if (verb === "view") return JSON.stringify(json(issue!));
     if (verb === "edit") {
       const removed = values(args, "--remove-label");
       issue!.labels = [...issue!.labels.filter((l) => !removed.includes(l)), ...values(args, "--add-label")];
@@ -97,7 +86,7 @@ const open = (number: number, labels: string[] = []): FakeIssue => ({
 
 describe("card logic", () => {
   const issue = (patch: Partial<IssueData>): IssueData => ({
-    number: 1, title: "t", url: "u", state: "OPEN", stateReason: "", labels: [], ...patch,
+    number: 1, title: "t", url: "u", state: "OPEN", stateReason: "", labels: [], parent: null, subIssues: [], ...patch,
   });
 
   it("places issues by label and state", () => {

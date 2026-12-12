@@ -16,9 +16,11 @@ export const stageLabel = (stage: OpenStage): string => `thruline:${stage}`;
 
 export const LINK_ROLES = ["design", "build", "review"] as const;
 export type LinkRole = (typeof LINK_ROLES)[number];
-/** Helpers are never linked by hand: they are the child threads of a linked thread. */
-export type Role = LinkRole | "helper";
-export const ROLE_TITLES: Record<Role, string> = { design: "Design", build: "Build", review: "Review", helper: "Helper" };
+/** The plugin starts the Lead. Helpers are the child threads of a linked thread. Neither is linked by hand. */
+export type Role = LinkRole | "lead" | "helper";
+export const ROLE_TITLES: Record<Role, string> = {
+  lead: "Lead", design: "Design", build: "Build", review: "Review", helper: "Helper",
+};
 
 export type ThreadState = "waiting" | "failed" | "working" | "idle";
 
@@ -83,9 +85,26 @@ export interface IssueData {
   state: "OPEN" | "CLOSED";
   stateReason: string;
   labels: string[];
+  /** The issue of this repository it is a sub-issue of, when that one is on the board. */
+  parent: number | null;
+  /** In the order GitHub keeps them. */
+  subIssues: SubIssue[];
 }
 
-export const isOnBoard = (issue: IssueData): boolean =>
+/** A subtask: one sub-issue, worked in one pull request. */
+export interface SubIssue {
+  number: number;
+  title: string;
+  url: string;
+  state: "OPEN" | "CLOSED";
+  stateReason: string;
+  /** False when it lives in another repository, where nothing can be built for it. */
+  local: boolean;
+  /** What "blocked by" still waits on, such as "#12". */
+  waitsOn: string[];
+}
+
+export const isOnBoard = (issue: Pick<IssueData, "labels">): boolean =>
   issue.labels.some((label) => label.startsWith("thruline:"));
 
 /** The stage an issue is in, or null when it is not on the board. */

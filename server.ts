@@ -1,11 +1,11 @@
-// Thruline backend. GitHub issue labels own each card's stage; the plugin
-// database remembers which threads are tracked, what they link to and what the
-// automation in lib/flow.ts has already done.
+// Thruline backend. GitHub issue labels own each card's stage and sub-issues are
+// its subtasks; the plugin database remembers which threads are tracked, what they
+// link to and what the automation in lib/flow.ts has already done.
 import { PluginCliError, cliCommand, defineCli, defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   LINK_ROLES, OPEN_STAGES, isOnBoard, repoFromRemote, stageOf, threadNote, threadState,
-  type IssueData, type LinkRole,
+  type IssueData, type LinkRole, type Role,
 } from "./lib/board";
 import { MIGRATIONS, createFlow } from "./lib/flow";
 import { createQueue } from "./lib/queue";
@@ -18,7 +18,7 @@ const threadRef = z.object({
   title: z.string(),
   state: z.enum(["waiting", "failed", "working", "idle"]),
 });
-const cardThread = threadRef.extend({ role: z.enum([...LINK_ROLES, "helper"]) });
+const cardThread = threadRef.extend({ role: z.enum([...LINK_ROLES, "lead", "helper"]) });
 const pullRequest = z.object({
   number: z.number(),
   url: z.string(),
@@ -28,6 +28,17 @@ const pullRequest = z.object({
   head: z.string(),
   baseSha: z.string(),
   fork: z.boolean(),
+});
+const subtask = z.object({
+  number: z.number(),
+  name: z.string(),
+  stage: z.enum([...OPEN_STAGES, "done"]),
+  queued: z.number().nullable(),
+  threads: z.array(cardThread),
+  pr: pullRequest.nullable(),
+  blocker: z.string().nullable(),
+  // Why nothing is happening yet, when the user has nothing to do about it.
+  waiting: z.string().nullable(),
 });
 const card = z.object({
   number: z.number(),
@@ -40,6 +51,8 @@ const card = z.object({
   blocker: z.string().nullable(),
   // Place in the build queue, 1 being next.
   queued: z.number().nullable(),
+  // Sub-issues, once the design is approved. Empty when there are none to show.
+  subtasks: z.array(subtask),
 });
 export type Card = z.infer<typeof card>;
 export type ThreadRef = z.infer<typeof threadRef>;
@@ -96,6 +109,11 @@ export const rpcContract = defineRpcContract({
     // Null while the build waits in the queue for a slot.
     output: z.object({ threadId: z.string().nullable() }),
   },
+  // A sub-issue added since the design was approved, or with a changed design.
+  approveSubtask: {
+    input: z.object({ repo: repoName, parent: issueNumber, number: issueNumber }),
+    output: ok,
+  },
   // Gives an issue the priority of the target.
   reorder: {
     input: z.object({ repo: repoName, number: issueNumber, target: issueNumber }),
@@ -112,7 +130,7 @@ interface Row {
   project_id: string;
   repo: string | null;
   issue: number | null;
-  role: LinkRole;
+  role: LinkRole | "lead";
 }
 
 export function createThruline(runGh: RunGh) {
@@ -159,6 +177,18 @@ export function createThruline(runGh: RunGh) {
       reviewModel: {
         type: "string",
         label: "Review model",
+        description: "Leave empty for the provider's default.",
+        default: "",
+      },
+      leadProvider: {
+        type: "string",
+        label: "Lead provider",
+        description: "Provider id for Lead and subtask Design threads (see `bb provider list`).",
+        default: "claude-code",
+      },
+      leadModel: {
+        type: "string",
+        label: "Lead model",
         description: "Leave empty for the provider's default.",
         default: "",
       },
@@ -253,6 +283,10 @@ export function createThruline(runGh: RunGh) {
         const { reviewProvider, reviewModel } = await settings.get();
         return { providerId: reviewProvider.trim(), model: reviewModel.trim() };
       },
+      async leader() {
+        const { leadProvider, leadModel } = await settings.get();
+        return { providerId: leadProvider.trim(), model: leadModel.trim() };
+      },
     });
     bb.background.schedule("check", "* * * * *", () => flow.check());
 
@@ -297,26 +331,44 @@ export function createThruline(runGh: RunGh) {
         }
         return found;
       };
-      const linked = (issue: IssueData) => {
+      const linked = (number: number) => {
         const direct = rows.flatMap((row) => {
-          const found = row.repo === project.repo && row.issue === issue.number ? live.get(row.thread_id) : undefined;
-          return found ? [{ ...found.ref, role: row.role }] : [];
+          const found = row.repo === project.repo && row.issue === number ? live.get(row.thread_id) : undefined;
+          return found ? [{ ...found.ref, role: row.role as Role }] : [];
         });
         return [...direct, ...helpers(new Set(direct.map((thread) => thread.threadId)))];
       };
-      queue.rank(project.repo, open.filter(isOnBoard).map((issue) => issue.number));
+      // Sub-issues are rows under their issue, never issues of their own.
+      const top = (issues: IssueData[]) => issues.filter((issue) => issue.parent === null);
+      const issues = top(open);
+      queue.rank(project.repo, issues.filter(isOnBoard).map((issue) => issue.number));
       const rank = new Map(queue.order(project.repo).map((number, index) => [number, index]));
-      const ready = new Set(open.filter((issue) => stageOf(issue) === "ready").map((issue) => issue.number));
+      const ready = new Set(issues.filter((issue) => stageOf(issue) === "ready").map((issue) => issue.number));
       const waiting = queue.approved(project.repo).map((approval) => approval.issue).filter((number) => ready.has(number));
-      const ordered = [...open].sort((a, b) => (rank.get(a.number) ?? 0) - (rank.get(b.number) ?? 0));
-      const cards = [...ordered, ...closed].flatMap((issue) => {
+      const ordered = [...issues].sort((a, b) => (rank.get(a.number) ?? 0) - (rank.get(b.number) ?? 0));
+      /** The issue's sub-issues, once there is an approval for them to show. */
+      const subtasksOf = (issue: IssueData) => {
+        const approved = flow.lead.leadRow(project.repo, issue.number) !== undefined;
+        if (!approved) return [];
+        return issue.subIssues.map((sub) => {
+          const pr = prs.get(sub.number);
+          return {
+            ...flow.lead.subtaskState(project.repo, issue.number, sub, pr, live),
+            queued: null,
+            threads: linked(sub.number),
+            pr: pr ?? null,
+          };
+        });
+      };
+      const cards = [...ordered, ...top(closed)].flatMap((issue) => {
         const stage = stageOf(issue);
         const { number, title, url } = issue;
         if (!stage) return [];
         const pr = prs.get(number);
-        const blocker = flow.blocker(project.repo, number, stage, pr, live);
+        const blocker = flow.cardBlocker(project.repo, issue, stage, pr, live);
         const queued = waiting.includes(number) ? waiting.indexOf(number) + 1 : null;
-        return [{ number, title, url, stage, threads: linked(issue), pr: pr ?? null, blocker, queued }];
+        const subtasks = subtasksOf(issue);
+        return [{ number, title, url, stage, threads: linked(number), pr: pr ?? null, blocker, queued, subtasks }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
       const inbox = rows.flatMap((row) => {
@@ -336,7 +388,7 @@ export function createThruline(runGh: RunGh) {
         .sort((a, b) => b.thread.updatedAt - a.thread.updatedAt)
         .slice(0, 50)
         .map(({ ref }) => ref);
-      const offBoard = open.filter((issue) => !isOnBoard(issue)).map(({ number, title }) => ({ number, title }));
+      const offBoard = issues.filter((issue) => !isOnBoard(issue)).map(({ number, title }) => ({ number, title }));
       const elsewhere = all.flatMap((other) => {
         if (other.repo === project.repo) return [];
         const count = rows.filter((row) => row.repo === other.repo && live.has(row.thread_id)).length;
@@ -396,6 +448,10 @@ export function createThruline(runGh: RunGh) {
           return flow.serial(row.repo, number, async () => {
             const issue = await gh.view(row.repo, number);
             if (issue.state !== "OPEN") throw new Error(`#${number} is closed.`);
+            if (issue.parent !== null) throw new Error(`#${number} is a sub-issue of #${issue.parent}. Attach to that one.`);
+            if (role !== "design" && issue.subIssues.length > 0) {
+              throw new Error(`#${number} has sub-issues, which get their own ${role} threads.`);
+            }
             if (role === "build" && (await flow.liveBuild(row.repo, number))) {
               throw new Error(`#${number} already has a Build thread.`);
             }
@@ -414,6 +470,11 @@ export function createThruline(runGh: RunGh) {
         if (!repo) throw new Error("That project has no GitHub repository.");
         return flow.approve(projectId, repo, number);
       },
+      async approveSubtask({ repo, parent, number }) {
+        await requireProject(repo);
+        await flow.approveSubtask(repo, parent, number);
+        return { ok: true as const };
+      },
       async move({ repo, number, stage }) {
         await requireProject(repo);
         await flow.move(repo, number, stage);
@@ -429,6 +490,23 @@ export function createThruline(runGh: RunGh) {
       },
     });
 
+    /** The subtasks of an issue as the Lead sees them. */
+    async function status(repo: string, number: number): Promise<string> {
+      const [issue, prs, threads] = await Promise.all([gh.view(repo, number), gh.pullRequests(repo), allThreads()]);
+      const live = new Map(threads.map((t) => [t.id, { state: threadState(t), updatedAt: t.updatedAt }]));
+      if (issue.subIssues.length === 0) return `#${number} has no sub-issues: it is built as one pull request.`;
+      return issue.subIssues
+        .map((sub) => {
+          const pr = prs.get(sub.number);
+          const { stage, blocker, waiting } = flow.lead.subtaskState(repo, number, sub, pr, live);
+          const says = stage === "done" ? "closed"
+            : stage === "ready" ? "waits for the user's approval"
+            : blocker ?? waiting ?? { talking: "being designed", building: "being built", review: "PR ready for the user" }[stage];
+          return `#${sub.number} ${says}${pr ? ` (PR #${pr.number} ${pr.state})` : ""}`;
+        })
+        .join("\n");
+    }
+
     /** The repository an agent's command is about: its thread's, else its project's. */
     async function callerRepo(ctx: { threadId?: string; projectId?: string }): Promise<string> {
       const repo = (ctx.threadId ? rowFor(ctx.threadId)?.repo : null) ??
@@ -442,9 +520,25 @@ export function createThruline(runGh: RunGh) {
       return parsed.data;
     };
     const positionals = [{ name: "issue", description: "GitHub issue number", required: true }] as const;
+    const textPositionals = [...positionals, { name: "text", description: "The text, in quotes", required: true }] as const;
     const failed = (error: unknown): never => {
       throw new PluginCliError(error instanceof Error ? error.message : String(error));
     };
+    const thread = (ctx: { threadId?: string }): string => {
+      if (!ctx.threadId) throw new PluginCliError("Run this from a thread.");
+      return ctx.threadId;
+    };
+    const reply = async (work: Promise<string>) => ({ exitCode: 0, stdout: await work.catch(failed) });
+    /** A command that passes an issue number and a text from the calling thread. */
+    const textCommand = (summary: string, send: (threadId: string, number: number, text: string) => Promise<string>) =>
+      cliCommand({
+        summary,
+        positionals: textPositionals,
+        async run(input, ctx) {
+          const number = issueArgument(input.positionals.issue);
+          return reply(send(thread(ctx), number, input.positionals.text));
+        },
+      });
 
     bb.cli.register(
       defineCli({
@@ -452,14 +546,60 @@ export function createThruline(runGh: RunGh) {
         summary: "Report progress on a Thruline issue",
         commands: {
           ready: cliCommand({
-            summary: "Move a card to Ready once its design is written in the issue",
+            summary: "Report that a design is written in the issue or sub-issue",
             positionals,
             async run(input, ctx) {
               const number = issueArgument(input.positionals.issue);
-              await flow.ready(await callerRepo(ctx), number).catch(failed);
+              const repo = await callerRepo(ctx);
+              const subtask = ctx.threadId
+                ? await flow.lead.designReady(ctx.threadId, repo, number).catch(failed)
+                : null;
+              if (subtask) return { exitCode: 0, stdout: subtask };
+              await flow.ready(repo, number).catch(failed);
               return { exitCode: 0, stdout: `#${number} is in Ready, waiting for approval.` };
             },
           }),
+          status: cliCommand({
+            summary: "List an issue's subtasks in order",
+            positionals,
+            async run(input, ctx) {
+              const number = issueArgument(input.positionals.issue);
+              const repo = await callerRepo(ctx);
+              return reply(status(repo, number));
+            },
+          }),
+          start: cliCommand({
+            summary: "Start a subtask, from the Lead thread",
+            positionals,
+            options: { design: { type: "boolean", description: "Give it a detailed design first" } },
+            async run(input, ctx) {
+              const number = issueArgument(input.positionals.issue);
+              return reply(flow.lead.request(thread(ctx), number, Boolean(input.options.design)));
+            },
+          }),
+          check: cliCommand({
+            summary: "Report on a subtask's design, from the issue's Design thread",
+            positionals,
+            options: {
+              pass: { type: "boolean", description: "It fits the approved design" },
+              revise: { type: "string", description: "What its Design thread has to fix" },
+              "changes-design": { type: "boolean", description: "It changes the approved design" },
+            },
+            async run(input, ctx) {
+              const number = issueArgument(input.positionals.issue);
+              const { pass, revise, "changes-design": changes } = input.options;
+              if ([pass, revise, changes].filter(Boolean).length !== 1) {
+                throw new PluginCliError("Give exactly one of --pass, --revise or --changes-design.");
+              }
+              const check = revise
+                ? { result: "revise" as const, reason: revise }
+                : { result: pass ? ("pass" as const) : ("changes-design" as const) };
+              return reply(flow.lead.designChecked(thread(ctx), number, check));
+            },
+          }),
+          question: textCommand("Ask the Lead, from a subtask's thread", flow.lead.question),
+          answer: textCommand("Answer a subtask's question, from the Lead thread", flow.lead.answer),
+          escalate: textCommand("Pass a question on to the user, from the Lead thread", flow.lead.escalate),
           verdict: cliCommand({
             summary: "Report a review result, from the review thread",
             positionals,
@@ -475,10 +615,7 @@ export function createThruline(runGh: RunGh) {
                 throw new PluginCliError("Give --commit and exactly one of --pass or --blocking.");
               }
               const number = issueArgument(input.positionals.issue);
-              const message = await flow
-                .verdict(ctx.threadId, number, commit, pass ? "pass" : "blocking")
-                .catch(failed);
-              return { exitCode: 0, stdout: message };
+              return reply(flow.verdict(ctx.threadId, number, commit, pass ? "pass" : "blocking"));
             },
           }),
         },

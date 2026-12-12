@@ -9,11 +9,11 @@ The design is in [docs/design.md](docs/design.md).
 - A **Thruline** page with one list per project: Queue, Inbox and Done (below).
 - Turn a tracked thread into a new issue, attach it to an open one, or dismiss it.
 - Each row shows its stage and what is happening, such as waiting on you, working or checks failing.
-  Expanding it shows each thread, labelled by role (Design, Build, Review or Helper) with what it is
+  Expanding it shows each thread, labelled by role (Lead, Design, Build, Review or Helper) with what it is
   doing. You pick the role when attaching a thread; child threads are helpers.
 - Change an issue's stage from its expanded row. Closing an issue moves it to Done.
 
-- Design, build and review run as separate threads (below).
+- A Lead thread drives each approved issue, and each pull request has its own Build and Review threads (below).
 
 ## The list
 
@@ -26,20 +26,34 @@ The design is in [docs/design.md](docs/design.md).
 The order is stored in the plugin database. It does not show on GitHub and is lost if the plugin's
 data is deleted.
 
-Approving a design queues the issue. The highest queued issue starts when a build slot is free. A
-build holds its slot while its issue is in Building and its Build thread exists, including while it
-waits on you. **Builds at a time** (default 1) is a plugin setting, counted per repository. If a
-build cannot start, it is retried before anything below it; move it down to let the others start.
+Approving a design queues the issue. The highest queued issue starts when a build slot is free. An
+issue holds its slot while it is in Building and its Lead or a Build thread exists, including while
+it waits on you. **Builds at a time** (default 1) is a plugin setting, counted per repository. If an
+issue cannot start, it is retried before anything below it; move it down to let the others start.
 
-The list can show several subtasks under an issue, but Thruline does not split issues yet, so each
-issue has one.
+## Subtasks
+
+An issue that needs more than one pull request is split into GitHub sub-issues. Thruline reads the
+list, its order and its "blocked by" links from GitHub and keeps no copy. Sub-issues show as rows
+under their issue once its design is approved, never as issues of their own.
+
+- Approving an issue approves the sub-issues it has then. One added later has its own Approve button.
+- Subtasks are worked one at a time, in GitHub's order, passing over blocked or unapproved ones. The
+  next one starts after the current one is closed, normally by merging its pull request.
+- A subtask's status comes from its threads and pull request. Sub-issues get no stage labels, and
+  their issue stays in Building until it is closed.
+- Thruline closes the issue once every sub-issue is completed. One closed as not planned keeps the
+  issue open and is flagged; remove it from the issue.
+- An issue with no sub-issues is built as one pull request, which closes it.
 
 ## Thread roles
 
 | Role | Thread | Told to |
 | --- | --- | --- |
-| Design | The conversation you promote or attach | Discuss, read code, write the design into the issue, run `bb thruline ready <issue>` |
-| Build | New thread in its own worktree | Implement the approved design and open a PR with `Closes #N` |
+| Design | The conversation you promote or attach | Discuss, read code, write the design into the issue, split it into sub-issues, run `bb thruline ready <issue>`, check subtask designs |
+| Lead | New thread in its own worktree, one per issue | Start subtasks, answer their questions, write no code |
+| Subtask design | New thread, when the Lead asks | Write the detailed design into the sub-issue, run `bb thruline ready <sub-issue>` |
+| Build | New thread in its own worktree, one per pull request | Implement the approved design and open a PR with `Closes #N` |
 | Review | New thread in its own worktree, Codex by default | Review one commit, post findings on the PR, report a verdict |
 | Helper | Child of any of these | Research and side tasks |
 
@@ -49,33 +63,49 @@ and cannot change their role or verdict. That lowers the risk of prompt injectio
 enforce anything: read the pull request yourself before merging.
 
 1. Promoting or attaching a thread sends it the rules for its role.
-2. **Approve design** on a Ready issue queues it. When a build slot is free, its Build thread starts
-   and the issue moves to Building. An attached Build thread is used instead of starting another.
-3. A check every minute starts a Review thread for each new commit on the pull request.
-4. The review thread runs `bb thruline verdict <issue> --commit <sha> --pass` (or `--blocking`).
-   A clean commit moves the card to Your review.
-5. Blocking findings go back to the Build thread twice in a row. The third time, the card asks for you.
+2. **Approve design** on a Ready issue queues it. When a build slot is free, its Lead starts and the
+   issue moves to Building.
+3. The Lead runs `bb thruline start <number>` to have the plugin start a Build thread, or
+   `start <number> --design` for a subtask that needs more detail. An attached Build thread is used
+   instead of starting another. Repeating a request starts nothing twice.
+4. The issue's Design thread checks a subtask design with `bb thruline check <number>`: `--pass`
+   starts the build, `--revise` sends it back and `--changes-design` asks you. You are also asked if
+   the check cannot happen.
+5. A check every minute starts a Review thread for each new commit on the pull request.
+6. The review thread runs `bb thruline verdict <number> --commit <sha> --pass` (or `--blocking`).
+   A clean commit is ready for you; an issue without sub-issues moves to Your review.
+7. Blocking findings go back to the Build thread twice in a row. The third time, the card asks for you.
    A clean commit or approving again restarts the count.
 
-A card also asks for you when its Build or Review thread fails or is gone, or is stalled: idle for
-10 minutes while a pull request, a fix or a verdict is due from it.
+A subtask thread asks the Lead with `bb thruline question`. The Lead replies with
+`bb thruline answer`, or `bb thruline escalate` to put the question in front of you. The plugin
+messages the Lead only when there is something for it to decide: a subtask that can start or a
+question.
+
+A card also asks for you when its Lead, Design, Build or Review thread fails or is gone, or is
+stalled: idle for 10 minutes while something is due from it.
 
 Automatic reviews cover cards in Building or Your review that have a Build thread. They skip pull
 requests from forks, and the card asks for you instead. GitHub only links `Closes #N` on pull requests against the default branch.
 
-The review provider and model are plugin settings.
+Providers and models for Build, Review and Lead threads are plugin settings; subtask Design threads
+use the Lead's.
 
 ## How it stores things
 
-An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`).
+An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`), and its
+subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved builds still waiting, which threads are
-tracked, which issue each one belongs to, and which builds and reviews were already started, so a restart or a double click does not start them again.
+tracked, which issue each one belongs to, which sub-issues were approved, open questions and unsent
+messages, and which threads were already started, so a restart or a double click does not start them
+again.
 
 ## Not verified
 
 Thread roles are covered by tests against a fake bb and a fake `gh`, and have not been run live:
 
-- Starting worktree threads through `bb.sdk.threads.spawn`, and the Approve design button in the app.
+- Starting worktree threads through `bb.sdk.threads.spawn`, and the Approve buttons in the app.
+- Sub-issues on a live repository. The GraphQL queries were run against GitHub on an issue without any.
 - The list page itself, including drag to reorder: only its logic is covered by tests.
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.
 - That agents follow their role instructions.

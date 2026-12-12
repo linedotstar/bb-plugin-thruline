@@ -281,23 +281,41 @@ function SubtaskItem({ subtask }: { subtask: Subtask }) {
   );
 }
 
-function ApproveButton({ number, projectId, act }: { number: number; projectId: string; act: Act }) {
+// With `subtask`, approves that sub-issue of issue `number` only.
+function ApproveButton({ number, projectId, act, repo, subtask }: {
+  number: number;
+  projectId: string;
+  act: Act;
+  repo?: string;
+  subtask?: number;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const [approving, setApproving] = useState(false);
   const approve = async () => {
     setApproving(true);
-    await act(() => rpc.call("approve", { projectId, number }));
+    await act(() =>
+      subtask === undefined
+        ? rpc.call("approve", { projectId, number })
+        : rpc.call("approveSubtask", { repo: repo!, parent: number, number: subtask }),
+    );
     setApproving(false);
   };
+  const label = subtask === undefined ? "Approve design" : `Approve #${subtask}`;
   return (
     <Button size="sm" disabled={approving} onClick={() => void approve()}>
-      {approving ? "Approving…" : "Approve design"}
+      {approving ? "Approving…" : label}
     </Button>
   );
 }
 
 // Why a row is waiting on you, and what to do about it.
-function NeedLine({ need, row, projectId, act }: { need: Need; row: IssueRow; projectId: string; act: Act }) {
+function NeedLine({ need, row, projectId, repo, act }: {
+  need: Need;
+  row: IssueRow;
+  projectId: string;
+  repo: string;
+  act: Act;
+}) {
   const navigate = useBbNavigate();
   const { action } = need;
   return (
@@ -307,7 +325,7 @@ function NeedLine({ need, row, projectId, act }: { need: Need; row: IssueRow; pr
         {need.reason}
       </p>
       {action.kind === "approve" ? (
-        <ApproveButton number={need.number} projectId={projectId} act={act} />
+        <ApproveButton number={need.number} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />
       ) : action.kind === "thread" ? (
         <Button size="sm" variant="outline" onClick={() => navigate.toThread(action.threadId)}>
           Open thread
@@ -333,12 +351,14 @@ interface Ordering {
 function IssueItem({
   row,
   projectId,
+  repo,
   act,
   ordering,
   onStage,
 }: {
   row: IssueRow;
   projectId: string;
+  repo: string;
   act: Act;
   ordering?: Ordering;
   onStage?: (stage: OpenStage) => void;
@@ -406,15 +426,23 @@ function IssueItem({
       </div>
       {needs.length > 0 ? (
         <ul aria-label={`#${row.number} is waiting on you`} className="space-y-1">
-          {needs.map((need) => (
-            <NeedLine key={`${need.name} ${need.reason}`} need={need} row={row} projectId={projectId} act={act} />
+          {needs.map((need, index) => (
+            // Two subtasks can share a title and a reason.
+            <NeedLine
+              key={`${index} ${need.name} ${need.reason}`}
+              need={need}
+              row={row}
+              projectId={projectId}
+              repo={repo}
+              act={act}
+            />
           ))}
         </ul>
       ) : null}
       {!single ? (
         <ul className="space-y-2">
           {row.subtasks.map((subtask) => (
-            <SubtaskItem key={subtask.name} subtask={subtask} />
+            <SubtaskItem key={subtask.number} subtask={subtask} />
           ))}
         </ul>
       ) : null}
@@ -656,6 +684,7 @@ function ListPage({ subPath }: { subPath: string }) {
                   key={row.number}
                   row={row}
                   projectId={selected!}
+                  repo={board.repo}
                   act={act}
                   ordering={{
                     previous: queue[index - 1]?.number,
@@ -683,7 +712,7 @@ function ListPage({ subPath }: { subPath: string }) {
             </summary>
             <ul className="mt-2 space-y-2">
               {done.map((row) => (
-                <IssueItem key={row.number} row={row} projectId={selected!} act={act} />
+                <IssueItem key={row.number} row={row} projectId={selected!} repo={board.repo} act={act} />
               ))}
             </ul>
           </details>
