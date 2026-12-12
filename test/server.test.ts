@@ -1,6 +1,6 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
-import { repoFromRemote, stageOf, type IssueData } from "../lib/board";
+import { cardStatus, repoFromRemote, stageOf, type IssueData, type PullRequest } from "../lib/board";
 import { createThruline } from "../server";
 
 interface FakeIssue {
@@ -13,7 +13,7 @@ interface FakeIssue {
 }
 
 /** An in-memory stand-in for the `gh` commands the plugin runs. */
-function fakeGh(issues: FakeIssue[] = []) {
+function fakeGh(issues: FakeIssue[] = [], prs: object[] = []) {
   const calls: string[][] = [];
   const json = (issue: FakeIssue) => ({
     number: issue.number,
@@ -31,6 +31,7 @@ function fakeGh(issues: FakeIssue[] = []) {
     const [area, verb, id] = args;
     const issue = issues.find((candidate) => candidate.number === Number(id));
     if (area === "label") return "";
+    if (area === "pr") return JSON.stringify(prs);
     if (verb === "list") {
       const state = values(args, "--state")[0]!.toUpperCase();
       return JSON.stringify(issues.filter((candidate) => candidate.state === state).map(json));
@@ -65,12 +66,13 @@ function fakeGh(issues: FakeIssue[] = []) {
 const project = { id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git" };
 const second = { id: "proj_2", name: "site", gitRemoteUrl: "https://github.com/me/site.git" };
 
-async function setup(issues: FakeIssue[] = []) {
-  const gh = fakeGh(issues);
+async function setup(issues: FakeIssue[] = [], prs: object[] = [], extra: ReturnType<typeof makeThreadResponse>[] = []) {
+  const gh = fakeGh(issues, prs);
   const threads = [
     makeThreadResponse({ id: "thr_1", projectId: "proj_1", title: "Dark mode" }),
     makeThreadResponse({ id: "thr_2", projectId: "proj_1", title: "Helper", parentThreadId: "thr_1" }),
     makeThreadResponse({ id: "thr_3", projectId: "proj_personal", title: "Loose idea" }),
+    ...extra,
   ];
   const { bb, harness } = createFakePluginHost({
     pluginId: "thruline",
@@ -153,17 +155,17 @@ describe("promote and attach", () => {
     expect(gh.issues[0]!.body).toContain("bb thread: thr_1");
     const result = await board();
     expect(result.inbox).toEqual([]);
-    expect(result.cards[0]).toMatchObject({ stage: "talking", threads: [{ threadId: "thr_1" }] });
+    expect(result.cards[0]).toMatchObject({ stage: "talking", threads: [{ threadId: "thr_1", role: "design" }, { threadId: "thr_2", role: "helper" }] });
   });
 
   it("attaches to an existing issue, adding it to the board", async () => {
     const { gh, call, board } = await setup([open(1)]);
     await call("track", { threadId: "thr_1" });
     expect((await board()).offBoard).toEqual([{ number: 1, title: "Issue 1" }]);
-    await call("attach", { threadId: "thr_1", projectId: "proj_1", number: 1 });
+    await call("attach", { threadId: "thr_1", projectId: "proj_1", number: 1, role: "design" });
     expect(gh.issues[0]!.labels).toEqual(["thruline:talking"]);
     expect(gh.issues[0]!.comments[0]).toContain("thr_1");
-    expect((await board()).cards[0].threads).toHaveLength(1);
+    expect((await board()).cards[0].threads).toMatchObject([{ threadId: "thr_1" }, { threadId: "thr_2" }]);
   });
 
   it("promotes a thread from a project without a repository into the board's repository", async () => {
@@ -194,5 +196,49 @@ describe("moving cards", () => {
     const { gh, call } = await setup();
     await expect(call("move", { repo: "someone/else", number: 1, stage: "ready" })).rejects.toThrow("does not belong");
     expect(gh.calls).toEqual([]);
+  });
+});
+
+describe("card status and chips", () => {
+  const pr: PullRequest = { number: 9, url: "u", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false };
+
+  it("puts the most pressing thing first", () => {
+    const label = (...args: Parameters<typeof cardStatus>) => cardStatus(...args).label;
+    expect(label("building", [{ state: "working" }, { state: "waiting" }])).toBe("Waiting on you");
+    expect(label("building", [{ state: "working" }, { state: "failed" }])).toBe("Thread failed");
+    expect(label("review", [{ state: "working" }], { ...pr, checks: "failing" })).toBe("Working");
+    expect(label("review", [], { ...pr, checks: "failing" })).toBe("Checks failing");
+    expect(label("review", [], { ...pr, changesRequested: true })).toBe("Changes requested");
+    expect(label("review", [], { ...pr, state: "draft" })).toBe("Draft PR");
+    expect(label("review", [], pr)).toBe("Needs your review");
+    expect(label("ready", [])).toBe("Approve design");
+    expect(label("done", [{ state: "failed" }], { ...pr, state: "merged" })).toBe("Merged");
+  });
+
+  it("shows each thread's role, helpers included, and the pull request that closes the issue", async () => {
+    const raw = (number: number, state: string, repo = "me/app") => ({
+      number,
+      url: `https://github.com/me/app/pull/${number}`,
+      state,
+      isDraft: false,
+      headRefOid: "a".repeat(40),
+      baseRefOid: "b".repeat(40),
+      isCrossRepository: false,
+      reviewDecision: "",
+      statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
+      closingIssuesReferences: [{ number: 1, url: `https://github.com/${repo}/issues/1` }],
+    });
+    const prs = [raw(5, "MERGED"), raw(4, "OPEN"), raw(6, "CLOSED"), raw(7, "OPEN", "me/other")];
+    const grandchild = makeThreadResponse({ id: "thr_4", projectId: "proj_1", parentThreadId: "thr_2", status: "error" });
+    const { call, board } = await setup([open(1)], prs, [grandchild]);
+    await call("track", { threadId: "thr_1" });
+    await call("attach", { threadId: "thr_1", projectId: "proj_1", number: 1, role: "build" });
+    const [card] = (await board()).cards;
+    expect(card.pr).toMatchObject({ number: 4, state: "open", checks: "failing" });
+    expect(card.threads).toMatchObject([
+      { threadId: "thr_1", role: "build" },
+      { threadId: "thr_2", role: "helper" },
+      { threadId: "thr_4", role: "helper", state: "failed" },
+    ]);
   });
 });

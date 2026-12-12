@@ -14,6 +14,64 @@ export const LANES: ReadonlyArray<{ stage: Stage; title: string }> = [
 
 export const stageLabel = (stage: OpenStage): string => `thruline:${stage}`;
 
+export const LINK_ROLES = ["design", "build", "review"] as const;
+export type LinkRole = (typeof LINK_ROLES)[number];
+/** Helpers are never linked by hand: they are the child threads of a linked thread. */
+export type Role = LinkRole | "helper";
+export const ROLE_TITLES: Record<Role, string> = { design: "Design", build: "Build", review: "Review", helper: "Helper" };
+
+export type ThreadState = "waiting" | "failed" | "working" | "idle";
+
+export function threadState(thread: { status: string; hasPendingInteraction?: boolean }): ThreadState {
+  if (thread.hasPendingInteraction) return "waiting";
+  if (thread.status === "error") return "failed";
+  return ["starting", "active", "stopping"].includes(thread.status) ? "working" : "idle";
+}
+
+export interface PullRequest {
+  number: number;
+  url: string;
+  state: "draft" | "open" | "merged";
+  checks: "failing" | "pending" | "ok";
+  changesRequested: boolean;
+  /** Commit at the tip of the branch. */
+  head: string;
+  baseSha: string;
+  fork: boolean;
+}
+
+/** "you" needs the user, "bad" is broken, "active" is running, "quiet" is neither. */
+export type Tone = "you" | "bad" | "active" | "quiet";
+export interface Status {
+  label: string;
+  tone: Tone;
+}
+
+/** The one thing most worth saying about a card. Earlier checks win. */
+export function cardStatus(
+  stage: Stage,
+  threads: ReadonlyArray<{ state: ThreadState }>,
+  pr: PullRequest | null = null,
+  blocker: string | null = null,
+): Status {
+  const any = (state: ThreadState) => threads.some((thread) => thread.state === state);
+  const open = pr && pr.state !== "merged" ? pr : null;
+  if (stage === "done") return { label: pr?.state === "merged" ? "Merged" : "Closed", tone: "quiet" };
+  if (any("waiting")) return { label: "Waiting on you", tone: "you" };
+  if (any("failed")) return { label: "Thread failed", tone: "you" };
+  if (any("working")) return { label: "Working", tone: "active" };
+  if (blocker) return { label: blocker, tone: "you" };
+  if (open?.checks === "failing") return { label: "Checks failing", tone: "bad" };
+  if (open?.changesRequested) return { label: "Changes requested", tone: "bad" };
+  if (open?.checks === "pending") return { label: "Checks running", tone: "active" };
+  if (pr?.state === "merged") return { label: "PR merged", tone: "quiet" };
+  if (stage === "ready") return { label: "Approve design", tone: "you" };
+  if (stage === "review") {
+    return open?.state === "draft" ? { label: "Draft PR", tone: "quiet" } : { label: "Needs your review", tone: "you" };
+  }
+  return { label: "Idle", tone: "quiet" };
+}
+
 export interface IssueData {
   number: number;
   title: string;
