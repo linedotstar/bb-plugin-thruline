@@ -6,15 +6,34 @@ The design is in [docs/design.md](docs/design.md).
 ## What works today
 
 - **Track** button in a thread's header. Tracked threads appear in Talking.
-- A **Thruline** board with five lanes: Talking, Ready, Building, Your review, Done.
+- A **Thruline** page with one list per project: Needs you, Queue, Inbox and Done (below).
 - Turn a tracked thread into a new issue, attach it to an open one, or dismiss it.
-- Drag issue cards between lanes. Closing an issue moves it to Done.
-- Each card says what is happening, such as waiting on you, working or checks failing.
-- Chips link to the issue, the pull request that closes it and each thread, labelled by role
-  (Design, Build, Review or Helper). You pick the role when attaching a thread; child threads are helpers.
-- A searchable list of recent untracked threads.
+- Each row shows its stage and what is happening, such as waiting on you, working or checks failing.
+  Expanding it shows each thread, labelled by role (Design, Build, Review or Helper) with what it is
+  doing. You pick the role when attaching a thread; child threads are helpers.
+- Change an issue's stage from its expanded row. Closing an issue moves it to Done.
 
 - Design, build and review run as separate threads (below).
+
+## The list
+
+1. **Needs you**: everything waiting on you, with its action (Approve design, Open PR, Open thread)
+   and the reason.
+2. **Queue**: open issues in priority order. Drag a row, or use its arrows, to reorder. New issues go
+   to the bottom.
+3. **Inbox**: tracked threads with no issue, then recent untracked threads.
+4. **Done**: closed issues, collapsed.
+
+The order is stored in the plugin database. It does not show on GitHub and is lost if the plugin's
+data is deleted.
+
+Approving a design queues the issue. The highest queued issue starts when a build slot is free. A
+build holds its slot while its issue is in Building and its Build thread exists, including while it
+waits on you. **Builds at a time** (default 1) is a plugin setting, counted per repository. If a
+build cannot start, it is retried before anything below it; move it down to let the others start.
+
+The list can show several subtasks under an issue, but Thruline does not split issues yet, so each
+issue has one.
 
 ## Thread roles
 
@@ -31,8 +50,8 @@ and cannot change their role or verdict. That lowers the risk of prompt injectio
 enforce anything: read the pull request yourself before merging.
 
 1. Promoting or attaching a thread sends it the rules for its role.
-2. **Approve design** on a Ready card starts the Build thread and moves the card to Building.
-   An attached Build thread is used instead of starting another.
+2. **Approve design** on a Ready issue queues it. When a build slot is free, its Build thread starts
+   and the issue moves to Building. An attached Build thread is used instead of starting another.
 3. A check every minute starts a Review thread for each new commit on the pull request.
 4. The review thread runs `bb thruline verdict <issue> --commit <sha> --pass` (or `--blocking`).
    A clean commit moves the card to Your review.
@@ -49,15 +68,16 @@ The review provider and model are plugin settings.
 
 ## How it stores things
 
-A card's lane is its GitHub label (`thruline:talking`, `ready`, `building` or `review`).
-The plugin database records which threads are tracked, which issue each one belongs to, and which
-builds and reviews were already started, so a restart or a double click does not start them again.
+An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`).
+The plugin database records the priority order, the approved builds still waiting, which threads are
+tracked, which issue each one belongs to, and which builds and reviews were already started, so a restart or a double click does not start them again.
 
 ## Not verified
 
 Thread roles are covered by tests against a fake bb and a fake `gh`, and have not been run live:
 
 - Starting worktree threads through `bb.sdk.threads.spawn`, and the Approve design button in the app.
+- The list page itself, including drag to reorder: only its logic is covered by tests.
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.
 - That agents follow their role instructions.
 - The every-minute schedule on a running server, and recovery after a real restart.

@@ -1,9 +1,10 @@
-// The automatic part of the board: approve, build, review and send findings back.
+// The automatic part of Thruline: approve, queue, build, review and send findings back.
 // GitHub labels own the stage; the tables here only record what was already
 // started or acted on, so a repeated trigger or a restart does nothing twice.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { stageOf, type PullRequest, type ThreadState } from "./board";
+import { stageOf, type OpenStage, type PullRequest, type ThreadState } from "./board";
 import type { github } from "./github";
+import type { createQueue, Approval } from "./queue";
 import {
   attachedReviewRules, buildRules, designRules, findingsMessage, reviewRules,
   type IssueRef,
@@ -63,6 +64,19 @@ export const MIGRATIONS = [
    SELECT repo, issue, thread_id, project_id, 'started', updated_at FROM threads
    WHERE tracked = 1 AND role = 'build' AND repo IS NOT NULL AND issue IS NOT NULL
    ORDER BY updated_at DESC`,
+  `CREATE TABLE priorities (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (repo, issue)
+  )`,
+  // Designs the user approved whose build has not started yet.
+  `CREATE TABLE approvals (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    PRIMARY KEY (repo, issue)
+  )`,
 ];
 
 interface FlowDeps {
@@ -72,6 +86,9 @@ interface FlowDeps {
   projects(): Promise<Array<{ id: string; repo: string; hostId?: string }>>;
   allThreads(): Promise<Array<{ id: string }>>;
   changed(): void;
+  queue: ReturnType<typeof createQueue>;
+  /** How many builds may run at once in one repository. */
+  buildLimit(): Promise<number>;
   builder(): Promise<{ providerId: string; model: string }>;
   reviewer(): Promise<{ providerId: string; model: string }>;
 }
@@ -81,15 +98,17 @@ export interface LiveThread {
   updatedAt: number;
 }
 
-export function createFlow({ bb, gh, db, projects, allThreads, changed, builder, reviewer }: FlowDeps) {
+export function createFlow({
+  bb, gh, db, projects, allThreads, changed, queue, buildLimit, builder, reviewer,
+}: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
   const chains = new Map<string, Promise<unknown>>();
   const keyOf = (repo: string, number: number) => `${repo}#${number}`;
 
-  /** Runs one piece of work at a time for a card. */
-  function serial<T>(repo: string, number: number, work: () => Promise<T>): Promise<T> {
-    const key = keyOf(repo, number);
+  /** Runs one piece of work at a time for a card, or for a repository's queue. */
+  function serial<T>(repo: string, number: number | "queue", work: () => Promise<T>): Promise<T> {
+    const key = `${repo}#${number}`;
     const next = (chains.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
     chains.set(key, next);
     void next
@@ -213,45 +232,119 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, builder,
       const stage = stageOf(issue);
       if (stage === "ready") return;
       if (stage !== "talking") throw new Error(`#${number} is not in Talking.`);
+      // An approval from an earlier design does not carry over to this one.
+      queue.unapprove(repo, number);
       await gh.setStage(repo, number, "ready");
       changed();
     });
   }
 
-  function approve(projectId: string, repo: string, number: number): Promise<{ threadId: string }> {
-    return serial(repo, number, async () => {
+  /** Starts the build of an approved card. Runs inside the card's chain. */
+  async function start({ issue: number, project_id }: Approval, repo: string, title: string): Promise<void> {
+    const ref = { repo, number };
+    let build = await liveBuild(repo, number);
+    if (!build) {
+      const { providerId, model } = await builder();
+      const threadId = await spawn(
+        project_id,
+        `Build #${number}: ${title}`,
+        buildRules(ref),
+        { role: "build", repo, issue: number },
+        { ...(providerId && { providerId }), ...(model && { model }) },
+      );
+      db.transaction(() => {
+        linkThread(threadId, project_id, repo, number, "build");
+        saveBuild(repo, number, threadId, project_id, "spawned");
+      })();
+      build = buildRow(repo, number)!;
+    } else if (build.state === "started") {
+      // An attached thread, or a card moved back to Ready: the same thread builds it.
+      await send(build.thread_id, `The design is approved.\n${buildRules(ref)}`);
+      // Told already, so a retry does not tell it again.
+      saveBuild(repo, number, build.thread_id, build.project_id, "spawned");
+    }
+    resetRounds(repo, number);
+    await gh.setStage(repo, number, "building");
+    saveBuild(repo, number, build.thread_id, build.project_id, "started");
+    queue.unapprove(repo, number);
+    errors.delete(keyOf(repo, number));
+    changed();
+  }
+
+  /**
+   * Starts approved builds from the top of the queue while a build slot is free.
+   * A build holds its slot while its card is in Building and its thread exists.
+   * A build that cannot start is retried before anything below it starts.
+   */
+  function startQueued(repo: string): Promise<{ number: number; error: unknown } | null> {
+    return serial(repo, "queue", async () => {
+      if (queue.approved(repo).length === 0) return null;
+      const limit = await buildLimit();
+      const [open, threads] = await Promise.all([gh.list(repo, "open", 200), allThreads()]);
+      const alive = new Set(threads.map((thread) => thread.id));
+      let running = open.filter((issue) => {
+        const build = stageOf(issue) === "building" ? buildRow(repo, issue.number) : undefined;
+        return build !== undefined && alive.has(build.thread_id);
+      }).length;
+      // A thread started just before a failure is already working, so it goes first.
+      const halfStarted = ({ issue }: Approval) => buildRow(repo, issue)?.state === "spawned";
+      const approvals = queue.approved(repo).sort((a, b) => Number(halfStarted(b)) - Number(halfStarted(a)));
+      for (const approval of approvals) {
+        const number = approval.issue;
+        try {
+          await serial(repo, number, async () => {
+            const issue = await gh.view(repo, number);
+            // Closed, or moved out of Ready since it was approved.
+            if (stageOf(issue) !== "ready") {
+              queue.unapprove(repo, number);
+              errors.delete(keyOf(repo, number));
+              changed();
+            } else if (running < limit || halfStarted(approval)) {
+              await start(approval, repo, issue.title);
+              running++;
+            }
+          });
+        } catch (error) {
+          bb.log.warn(`build of ${keyOf(repo, number)} did not start: ${String(error)}`);
+          errors.set(keyOf(repo, number), "Build could not start, retrying");
+          changed();
+          return { number, error };
+        }
+      }
+      return null;
+    });
+  }
+
+  /** For callers whose own work has already succeeded: the next check retries. */
+  const startNext = (repo: string) =>
+    startQueued(repo).catch((error) => bb.log.warn(`queue of ${repo} not started: ${String(error)}`));
+
+  /** Approving queues the card. Returns its Build thread once that has been started. */
+  async function approve(projectId: string, repo: string, number: number): Promise<{ threadId: string | null }> {
+    await serial(repo, number, async () => {
       const issue = await gh.view(repo, number);
       const stage = stageOf(issue);
-      let build = await liveBuild(repo, number);
       // A second click arrives after the first one has moved the card.
-      if (stage === "building" && build) return { threadId: build.thread_id };
+      if (stage === "building" && (await liveBuild(repo, number))) return;
       if (stage !== "ready") throw new Error(`#${number} is not in Ready.`);
-      const ref = { repo, number };
-      if (!build) {
-        const { providerId, model } = await builder();
-        const threadId = await spawn(
-          projectId,
-          `Build #${number}: ${issue.title}`,
-          buildRules(ref),
-          { role: "build", repo, issue: number },
-          { ...(providerId && { providerId }), ...(model && { model }) },
-        );
-        db.transaction(() => {
-          linkThread(threadId, projectId, repo, number, "build");
-          saveBuild(repo, number, threadId, projectId, "spawned");
-        })();
-        build = buildRow(repo, number)!;
-      } else if (build.state === "started") {
-        // An attached thread, or a card moved back to Ready: the same thread builds it.
-        await send(build.thread_id, `The design is approved.\n${buildRules(ref)}`);
-      }
-      resetRounds(repo, number);
-      await gh.setStage(repo, number, "building");
-      saveBuild(repo, number, build.thread_id, build.project_id, "started");
+      queue.approve(repo, number, projectId);
       errors.delete(keyOf(repo, number));
       changed();
-      return { threadId: build.thread_id };
     });
+    const failure = await startQueued(repo);
+    if (failure?.number === number) throw failure.error;
+    const waiting = queue.approved(repo).some((approval) => approval.issue === number);
+    return { threadId: waiting ? null : buildRow(repo, number)?.thread_id ?? null };
+  }
+
+  /** Moves a card by hand. Leaving Ready takes it out of the queue. */
+  async function move(repo: string, number: number, stage: OpenStage): Promise<void> {
+    await serial(repo, number, async () => {
+      await gh.setStage(repo, number, stage);
+      if (stage !== "ready") queue.unapprove(repo, number);
+      changed();
+    });
+    await startNext(repo);
   }
 
   /** Acts on a recorded verdict. Left unapplied when this throws, so the next check retries. */
@@ -291,7 +384,7 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, builder,
       throw new Error(`This thread reviews commit ${review.sha}.`);
     }
     const { repo, sha } = review;
-    return serial(repo, number, async () => {
+    const reply = await serial(repo, number, async () => {
       const current = reviewRow(repo, number, sha)!;
       if (current.verdict && current.verdict !== result) {
         throw new Error(`A "${current.verdict}" verdict is already recorded for this commit.`);
@@ -305,6 +398,9 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, builder,
         return "Verdict recorded. The card will update on the next check.";
       }
     });
+    // A clean commit frees a build slot.
+    await startNext(repo);
+    return reply;
   }
 
   async function startReview(build: BuildRow, pr: PullRequest): Promise<void> {
@@ -354,9 +450,10 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, builder,
   /** The background check: GitHub has no events for plugins. */
   async function check(): Promise<void> {
     const builds = db.prepare("SELECT * FROM builds").all() as BuildRow[];
-    if (builds.length === 0) return;
+    const repos = new Set([...builds.map((build) => build.repo), ...queue.approvedRepos()]);
+    if (repos.size === 0) return;
     const known = new Set((await projects()).map((project) => project.repo));
-    for (const repo of new Set(builds.map((build) => build.repo))) {
+    for (const repo of repos) {
       if (!known.has(repo)) continue;
       try {
         const [open, prs] = await Promise.all([gh.list(repo, "open", 200), gh.pullRequests(repo)]);
@@ -372,6 +469,8 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, builder,
             changed();
           }
         }
+        // After the cards have moved, so freed slots are filled at once.
+        await startQueued(repo);
       } catch (error) {
         // Rate limits and outages: try again on the next run.
         bb.log.warn(`check of ${repo} failed: ${String(error)}`);
@@ -413,5 +512,5 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, builder,
     return error;
   }
 
-  return { ready, approve, verdict, check, blocker, sendRole, adoptBuild, liveBuild, serial };
+  return { ready, approve, move, startNext, verdict, check, blocker, sendRole, adoptBuild, liveBuild, serial };
 }

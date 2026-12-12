@@ -1,16 +1,16 @@
-// Pure card logic: stages, labels and the text written into issues.
+// Pure issue logic: stages, labels and the text written into issues.
 
 export const OPEN_STAGES = ["talking", "ready", "building", "review"] as const;
 export type OpenStage = (typeof OPEN_STAGES)[number];
 export type Stage = OpenStage | "done";
 
-export const LANES: ReadonlyArray<{ stage: Stage; title: string }> = [
-  { stage: "talking", title: "Talking" },
-  { stage: "ready", title: "Ready" },
-  { stage: "building", title: "Building" },
-  { stage: "review", title: "Your review" },
-  { stage: "done", title: "Done" },
-];
+export const STAGE_TITLES: Record<Stage, string> = {
+  talking: "Talking",
+  ready: "Ready",
+  building: "Building",
+  review: "Your review",
+  done: "Done",
+};
 
 export const stageLabel = (stage: OpenStage): string => `thruline:${stage}`;
 
@@ -53,6 +53,7 @@ export function cardStatus(
   threads: ReadonlyArray<{ state: ThreadState }>,
   pr: PullRequest | null = null,
   blocker: string | null = null,
+  queued: number | null = null,
 ): Status {
   const any = (state: ThreadState) => threads.some((thread) => thread.state === state);
   const open = pr && pr.state !== "merged" ? pr : null;
@@ -65,7 +66,10 @@ export function cardStatus(
   if (open?.changesRequested) return { label: "Changes requested", tone: "bad" };
   if (open?.checks === "pending") return { label: "Checks running", tone: "active" };
   if (pr?.state === "merged") return { label: "PR merged", tone: "quiet" };
-  if (stage === "ready") return { label: "Approve design", tone: "you" };
+  if (stage === "ready") {
+    if (queued === null) return { label: "Approve design", tone: "you" };
+    return { label: queued === 1 ? "Queued, next" : `Queued, number ${queued}`, tone: "quiet" };
+  }
   if (stage === "review") {
     return open?.state === "draft" ? { label: "Draft PR", tone: "quiet" } : { label: "Needs your review", tone: "you" };
   }
@@ -84,7 +88,7 @@ export interface IssueData {
 export const isOnBoard = (issue: IssueData): boolean =>
   issue.labels.some((label) => label.startsWith("thruline:"));
 
-/** The lane an issue belongs in, or null when it is not on the board. */
+/** The stage an issue is in, or null when it is not on the board. */
 export function stageOf(issue: IssueData): Stage | null {
   if (!isOnBoard(issue)) return null;
   if (issue.state === "CLOSED") {

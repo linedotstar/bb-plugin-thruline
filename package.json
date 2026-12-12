@@ -11,7 +11,7 @@
   },
   "bb": {
     "name": "Thruline",
-    "description": "Track conversations, turn them into GitHub issues and follow them on a board.",
+    "description": "Track conversations, turn them into GitHub issues and follow them in a priority list.",
     "branding": {
       "icon": "Columns"
     },

@@ -8,6 +8,7 @@ import {
   type IssueData, type LinkRole,
 } from "./lib/board";
 import { MIGRATIONS, createFlow } from "./lib/flow";
+import { createQueue } from "./lib/queue";
 import { execGh, github, type RunGh } from "./lib/github";
 
 const CHANGED = "changed";
@@ -37,6 +38,8 @@ const card = z.object({
   pr: pullRequest.nullable(),
   // Why the card needs the user, when the automation is stuck.
   blocker: z.string().nullable(),
+  // Place in the build queue, 1 being next.
+  queued: z.number().nullable(),
 });
 export type Card = z.infer<typeof card>;
 export type ThreadRef = z.infer<typeof threadRef>;
@@ -60,6 +63,7 @@ export const rpcContract = defineRpcContract({
     input: z.object({ projectId: z.string() }),
     output: z.object({
       repo: z.string(),
+      // Open issues in priority order, then closed ones.
       cards: z.array(card),
       // Tracked threads with no issue yet.
       inbox: z.array(threadRef),
@@ -89,7 +93,13 @@ export const rpcContract = defineRpcContract({
   },
   approve: {
     input: z.object({ projectId: z.string(), number: issueNumber }),
-    output: z.object({ threadId: z.string() }),
+    // Null while the build waits in the queue for a slot.
+    output: z.object({ threadId: z.string().nullable() }),
+  },
+  // Gives an issue the priority of the target.
+  reorder: {
+    input: z.object({ repo: repoName, number: issueNumber, target: issueNumber }),
+    output: ok,
   },
   move: {
     input: z.object({ repo: repoName, number: issueNumber, stage: z.enum(OPEN_STAGES) }),
@@ -122,6 +132,12 @@ export function createThruline(runGh: RunGh) {
       ...MIGRATIONS,
     ]);
     const settings = bb.settings.define({
+      buildLimit: {
+        type: "number",
+        label: "Builds at a time",
+        description: "How many approved issues are built at once in each repository.",
+        default: 1,
+      },
       buildProvider: {
         type: "string",
         label: "Build provider",
@@ -217,7 +233,12 @@ export function createThruline(runGh: RunGh) {
       }
     }
 
+    const queue = createQueue(db);
     const flow = createFlow({
+      queue,
+      async buildLimit() {
+        return Math.max(1, Math.floor((await settings.get()).buildLimit) || 1);
+      },
       bb,
       gh,
       db,
@@ -283,13 +304,19 @@ export function createThruline(runGh: RunGh) {
         });
         return [...direct, ...helpers(new Set(direct.map((thread) => thread.threadId)))];
       };
-      const cards = [...open, ...closed].flatMap((issue) => {
+      queue.rank(project.repo, open.filter(isOnBoard).map((issue) => issue.number));
+      const rank = new Map(queue.order(project.repo).map((number, index) => [number, index]));
+      const ready = new Set(open.filter((issue) => stageOf(issue) === "ready").map((issue) => issue.number));
+      const waiting = queue.approved(project.repo).map((approval) => approval.issue).filter((number) => ready.has(number));
+      const ordered = [...open].sort((a, b) => (rank.get(a.number) ?? 0) - (rank.get(b.number) ?? 0));
+      const cards = [...ordered, ...closed].flatMap((issue) => {
         const stage = stageOf(issue);
         const { number, title, url } = issue;
         if (!stage) return [];
         const pr = prs.get(number);
         const blocker = flow.blocker(project.repo, number, stage, pr, live);
-        return [{ number, title, url, stage, threads: linked(issue), pr: pr ?? null, blocker }];
+        const queued = waiting.includes(number) ? waiting.indexOf(number) + 1 : null;
+        return [{ number, title, url, stage, threads: linked(issue), pr: pr ?? null, blocker, queued }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
       const inbox = rows.flatMap((row) => {
@@ -316,6 +343,12 @@ export function createThruline(runGh: RunGh) {
         return count > 0 ? [{ projectId: other.id, name: other.name, count }] : [];
       });
       return { repo: project.repo, cards, inbox, offBoard, recent, elsewhere };
+    }
+
+    async function requireProject(repo: string): Promise<void> {
+      if (!(await projects()).some((project) => project.repo === repo)) {
+        throw new Error("That repository does not belong to a bb project.");
+      }
     }
 
     bb.rpc.register(rpcContract, {
@@ -349,6 +382,7 @@ export function createThruline(runGh: RunGh) {
           if (row.issue !== null) return { number: row.issue };
           const text = [body.trim(), threadNote(threadId)].filter(Boolean).join("\n\n");
           const number = await gh.create(row.repo, title, text);
+          queue.rank(row.repo, [number]);
           link(threadId, row.repo, number, "design");
           await flow.sendRole(threadId, "design", { repo: row.repo, number });
           return { number };
@@ -366,6 +400,7 @@ export function createThruline(runGh: RunGh) {
               throw new Error(`#${number} already has a Build thread.`);
             }
             if (!isOnBoard(issue)) await gh.setStage(row.repo, number, "talking");
+            queue.rank(row.repo, [number]);
             await gh.comment(row.repo, number, threadNote(threadId));
             link(threadId, row.repo, number, role);
             if (role === "build") flow.adoptBuild(row.repo, number, threadId, row.project_id);
@@ -380,11 +415,16 @@ export function createThruline(runGh: RunGh) {
         return flow.approve(projectId, repo, number);
       },
       async move({ repo, number, stage }) {
-        if (!(await projects()).some((project) => project.repo === repo)) {
-          throw new Error("That repository does not belong to a bb project.");
-        }
-        await gh.setStage(repo, number, stage);
+        await requireProject(repo);
+        await flow.move(repo, number, stage);
+        return { ok: true as const };
+      },
+      async reorder({ repo, number, target }) {
+        await requireProject(repo);
+        queue.move(repo, number, target);
         changed();
+        // A build that keeps failing can be moved down to let the others start.
+        await flow.startNext(repo);
         return { ok: true as const };
       },
     });
@@ -409,7 +449,7 @@ export function createThruline(runGh: RunGh) {
     bb.cli.register(
       defineCli({
         name: "thruline",
-        summary: "Report progress on a Thruline card",
+        summary: "Report progress on a Thruline issue",
         commands: {
           ready: cliCommand({
             summary: "Move a card to Ready once its design is written in the issue",
