@@ -5,11 +5,12 @@ import { createThruline } from "../server";
 const SHA = (n: number) => `${n}`.repeat(40);
 const MINUTE = 60_000;
 
-/** One issue on a fake GitHub, its pull request, and a fake bb that records spawns and messages. */
-function world(stage = "ready") {
-  const issue = { number: 1, state: "OPEN", labels: [`thruline:${stage}`] };
+/** Issues on a fake GitHub, a pull request for #1, and a fake bb that records spawns and messages. */
+function world(stage = "ready", count = 1) {
+  const issues = Array.from({ length: count }, (_, i) => ({ number: i + 1, state: "OPEN", labels: [`thruline:${stage}`] }));
+  const issue = issues[0]!;
   const pr = { head: "", fork: false };
-  const gh = { down: false };
+  const gh = { down: false, editsFail: false };
   const bbState = { spawnFails: false, sendFails: false };
   const threads = [makeThreadResponse({ id: "thr_design", projectId: "proj_1", title: "Design chat" })];
   const metadata = new Map<string, Record<string, unknown>>();
@@ -19,10 +20,11 @@ function world(stage = "ready") {
   const runGh = async (args: string[]): Promise<string> => {
     if (gh.down) throw new Error("GitHub: rate limited");
     const [area, verb] = args;
-    const json = () => ({
-      number: 1,
+    const found = issues.find((candidate) => candidate.number === Number(args[2])) ?? issue;
+    const json = (issue = found) => ({
+      number: issue.number,
       title: "Dark mode",
-      url: "https://github.com/me/app/issues/1",
+      url: `https://github.com/me/app/issues/${issue.number}`,
       state: issue.state,
       stateReason: null,
       labels: issue.labels.map((name) => ({ name })),
@@ -40,11 +42,14 @@ function world(stage = "ready") {
           : [],
       );
     }
-    if (verb === "list") return JSON.stringify(values("--state")[0] === issue.state.toLowerCase() ? [json()] : []);
+    if (verb === "list") {
+      return JSON.stringify(issues.filter((i) => i.state.toLowerCase() === values("--state")[0]).map((i) => json(i)));
+    }
     if (verb === "view") return JSON.stringify(json());
     if (verb === "edit") {
+      if (gh.editsFail) throw new Error("GitHub: cannot edit");
       const removed = values("--remove-label");
-      issue.labels = [...issue.labels.filter((label) => !removed.includes(label)), ...values("--add-label")];
+      found.labels = [...found.labels.filter((label) => !removed.includes(label)), ...values("--add-label")];
       return "";
     }
     if (verb === "comment") return "";
@@ -87,10 +92,14 @@ function world(stage = "ready") {
   });
   createThruline(runGh)(bb);
 
-  const approve = () => harness.behavior.callRpc("approve", { projectId: "proj_1", number: 1 }) as Promise<any>;
+  const approve = (number = 1) => harness.behavior.callRpc("approve", { projectId: "proj_1", number }) as Promise<any>;
   const check = () => harness.behavior.runSchedule("check");
-  const card = async () => ((await harness.behavior.callRpc("board", { projectId: "proj_1" })) as any).cards[0];
-  const stageNow = () => issue.labels[0]!.replace("thruline:", "");
+  const cards = async () => ((await harness.behavior.callRpc("board", { projectId: "proj_1" })) as any).cards;
+  const card = async () => (await cards())[0];
+  const stageNow = (number = 1) => issues[number - 1]!.labels[0]!.replace("thruline:", "");
+  const reorder = (number: number, target: number) =>
+    harness.behavior.callRpc("reorder", { repo: "me/app", number, target });
+  const built = () => spawns.filter((s) => s.pluginMetadata.role === "build").map((s) => s.pluginMetadata.issue);
   const verdict = (threadId: string, result: "pass" | "blocking", sha = pr.head) =>
     harness.behavior.runCli(["verdict", "1", "--commit", sha, `--${result}`], { threadId });
   const reviews = () => spawns.filter((s) => s.pluginMetadata.role === "review");
@@ -107,7 +116,7 @@ function world(stage = "ready") {
   };
   return {
     bb, harness, runGh, issue, pr, gh, bbState, threads, spawns, sent, approve, check, card, stageNow, verdict,
-    reviews, lastThread, settle, round,
+    reviews, lastThread, settle, round, issues, cards, reorder, built,
   };
 }
 
@@ -461,5 +470,116 @@ describe("linking threads by hand", () => {
     const w = world();
     await w.approve();
     await expect(attach(w, "build")).rejects.toThrow("already has a Build thread");
+  });
+});
+
+describe("priority", () => {
+  const order = async (w: ReturnType<typeof world>) => (await w.cards()).map((c: { number: number }) => c.number);
+
+  it("puts new issues at the bottom and keeps a changed order", async () => {
+    const w = world("talking", 3);
+    w.issues[0]!.labels = [];
+    expect(await order(w)).toEqual([2, 3]);
+    // #1 is older but joins the list last.
+    w.issues[0]!.labels = ["thruline:talking"];
+    expect(await order(w)).toEqual([2, 3, 1]);
+    await w.reorder(1, 2);
+    expect(await order(w)).toEqual([1, 2, 3]);
+    await w.reorder(1, 3);
+    expect(await order(w)).toEqual([2, 3, 1]);
+    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
+    const board = (await next.harness.behavior.callRpc("board", { projectId: "proj_1" })) as any;
+    expect(board.cards.map((c: { number: number }) => c.number)).toEqual([2, 3, 1]);
+  });
+});
+
+describe("build queue", () => {
+  const queued = async (w: ReturnType<typeof world>) =>
+    Object.fromEntries((await w.cards()).map((c: any) => [c.number, c.queued]));
+
+  /** #1 building, #2 and #3 approved and waiting. */
+  async function busy() {
+    const w = world("ready", 3);
+    await w.approve(1);
+    expect(await w.approve(2)).toEqual({ threadId: null });
+    await w.approve(3);
+    return w;
+  }
+
+  it("builds one at a time and starts from the top when the slot frees", async () => {
+    const w = await busy();
+    expect(w.built()).toEqual([1]);
+    expect(w.stageNow(2)).toBe("ready");
+    expect(await queued(w)).toEqual({ 1: null, 2: 1, 3: 2 });
+    await w.reorder(3, 2);
+    expect(await queued(w)).toEqual({ 1: null, 2: 2, 3: 1 });
+    await w.check();
+    expect(w.built()).toEqual([1]);
+    await w.round(1, "pass");
+    expect(w.built()).toEqual([1, 3]);
+    expect(w.stageNow(3)).toBe("building");
+    expect(w.stageNow(2)).toBe("ready");
+  });
+
+  it("starts by priority, not by approval order", async () => {
+    const w = world("ready", 3);
+    await w.cards();
+    await w.approve(3);
+    await w.approve(2);
+    await w.approve(1);
+    w.issues[2]!.state = "CLOSED";
+    await w.check();
+    expect(w.built()).toEqual([3, 1]);
+  });
+
+  it("builds as many at once as the setting allows", async () => {
+    const w = world("ready", 3);
+    await w.harness.behavior.setSettings({ buildLimit: 2 });
+    await Promise.all([w.approve(1), w.approve(2), w.approve(3)]);
+    await w.check();
+    expect(w.built()).toHaveLength(2);
+    expect(Object.values(await queued(w)).filter((place) => place !== null)).toEqual([1]);
+  });
+
+  it("starts each approved issue once across repeated checks and a reload", async () => {
+    const w = await busy();
+    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
+    w.issues[0]!.state = "CLOSED";
+    await Promise.all([next.harness.behavior.runSchedule("check"), next.harness.behavior.runSchedule("check")]);
+    await next.harness.behavior.runSchedule("check");
+    expect(w.built()).toEqual([1, 2]);
+  });
+
+  it("drops the approval of a card moved out of Ready", async () => {
+    const w = await busy();
+    await w.harness.behavior.callRpc("move", { repo: "me/app", number: 2, stage: "talking" });
+    await w.harness.behavior.callRpc("move", { repo: "me/app", number: 2, stage: "ready" });
+    expect(await queued(w)).toEqual({ 1: null, 2: null, 3: 1 });
+    await w.harness.behavior.callRpc("move", { repo: "me/app", number: 1, stage: "review" });
+    expect(w.built()).toEqual([1, 3]);
+  });
+
+  it("holds the queue behind a build that cannot start until it is moved down or retried", async () => {
+    const w = world("ready", 2);
+    w.bbState.spawnFails = true;
+    await expect(w.approve(1)).rejects.toThrow("no such provider");
+    expect(await w.approve(2)).toEqual({ threadId: null });
+    expect((await w.card()).blocker).toBe("Build could not start, retrying");
+    w.bbState.spawnFails = false;
+    await w.check();
+    expect(w.built()).toEqual([1]);
+    expect((await w.card()).blocker).toBeNull();
+  });
+
+  it("tells an attached Build thread once when moving its card fails", async () => {
+    const w = world();
+    await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", number: 1, role: "build" });
+    w.gh.editsFail = true;
+    await expect(w.approve()).rejects.toThrow("cannot edit");
+    w.gh.editsFail = false;
+    await w.check();
+    expect(w.stageNow()).toBe("building");
+    expect(w.sent.filter((m) => m.text.includes("The design is approved."))).toHaveLength(1);
   });
 });

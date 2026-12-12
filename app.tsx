@@ -1,12 +1,16 @@
-// Thruline frontend: the Track button on threads and the board page.
-import { useCallback, useEffect, useState } from "react";
+// Thruline frontend: the Track button on threads and the list page.
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent, FormEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
-import type { Card, CardThread, ThreadRef, rpcContract } from "./server";
+import type { Card, ThreadRef, rpcContract } from "./server";
 import {
-  LANES, LINK_ROLES, ROLE_TITLES, cardStatus,
+  LINK_ROLES, OPEN_STAGES, ROLE_TITLES, STAGE_TITLES, cardStatus,
   type LinkRole, type OpenStage, type PullRequest, type Status, type ThreadState, type Tone,
 } from "./lib/board";
+import {
+  needsYou, progress, rowOf, rowStatus, subtaskStatus,
+  type IssueRow, type ListThread, type Need, type Subtask,
+} from "./lib/list";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -110,7 +114,7 @@ function LinkChip({ href, children }: { href: string; children: ReactNode }) {
 const prLabel = (pr: PullRequest) => `PR #${pr.number} ${pr.state}`;
 
 // With several threads in one role, the chips are numbered to tell them apart.
-function roleLabels(threads: CardThread[]): string[] {
+function roleLabels(threads: ListThread[]): string[] {
   return threads.map((thread, index) => {
     const same = threads.filter((other) => other.role === thread.role).length;
     const position = threads.slice(0, index + 1).filter((other) => other.role === thread.role).length;
@@ -225,61 +229,230 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
   );
 }
 
-function IssueCard({
-  card,
-  projectId,
-  act,
-  onDrag,
-}: {
-  card: Card;
-  projectId: string;
-  act: Act;
-  onDrag: (number: number | null) => void;
-}) {
+// What a thread is doing, one line each.
+function Threads({ threads }: { threads: ListThread[] }) {
+  const navigate = useBbNavigate();
+  const labels = roleLabels(threads);
+  if (threads.length === 0) return <p className="text-xs text-muted-foreground">No threads.</p>;
+  return (
+    <ul className="space-y-1">
+      {threads.map((thread, index) => (
+        <li key={thread.threadId}>
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 text-left text-xs hover:underline"
+            onClick={() => navigate.toThread(thread.threadId)}
+          >
+            <Dot className={dotClass[thread.state]} />
+            <span className="shrink-0 font-medium">{labels[index]}</span>
+            <span className="shrink-0 text-muted-foreground">{stateTitles[thread.state]}</span>
+            <span className="min-w-0 truncate text-muted-foreground">{thread.title}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Toggle({ open, onToggle, children }: { open: boolean; onToggle: () => void; children: ReactNode }) {
+  return (
+    <button type="button" className="min-w-0 flex-1 text-left font-medium" aria-expanded={open} onClick={onToggle}>
+      <span aria-hidden className="mr-1 text-muted-foreground">
+        {open ? "▾" : "▸"}
+      </span>
+      {children}
+    </button>
+  );
+}
+
+function SubtaskItem({ subtask }: { subtask: Subtask }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <li className="space-y-2 border-l border-border pl-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Toggle open={open} onToggle={() => setOpen(!open)}>
+          {subtask.name}
+        </Toggle>
+        <StatusBadge status={subtaskStatus(subtask)} />
+        {subtask.pr ? <LinkChip href={subtask.pr.url}>{prLabel(subtask.pr)}</LinkChip> : null}
+      </div>
+      {open ? <Threads threads={subtask.threads} /> : null}
+    </li>
+  );
+}
+
+function ApproveButton({ number, projectId, act }: { number: number; projectId: string; act: Act }) {
   const rpc = useRpc<typeof rpcContract>();
   const [approving, setApproving] = useState(false);
   const approve = async () => {
     setApproving(true);
-    await act(() => rpc.call("approve", { projectId, number: card.number }));
+    await act(() => rpc.call("approve", { projectId, number }));
     setApproving(false);
   };
-  const status = cardStatus(card.stage, card.threads, card.pr, card.blocker);
-  const labels = roleLabels(card.threads);
-  // Closed issues stay in Done until they are reopened on GitHub.
-  const movable = card.stage !== "done";
-  const accent = status.tone === "you" ? "border-l-4 border-l-primary" : status.tone === "bad" ? "border-l-4 border-l-destructive" : "";
+  return (
+    <Button size="sm" disabled={approving} onClick={() => void approve()}>
+      {approving ? "Approving…" : "Approve design"}
+    </Button>
+  );
+}
+
+function NeedItem({ need, row, projectId, act }: { need: Need; row: IssueRow; projectId: string; act: Act }) {
+  const navigate = useBbNavigate();
+  const { action } = need;
+  return (
+    <li className="flex flex-wrap items-center gap-2 rounded-lg border border-l-4 border-border border-l-primary bg-card p-3 text-sm">
+      <div className="min-w-0 flex-1">
+        <p className="truncate font-medium">
+          <span className="text-muted-foreground">#{need.number}</span> {need.name}
+        </p>
+        <p className="text-xs text-muted-foreground">{need.reason}</p>
+      </div>
+      {action.kind === "approve" ? (
+        <ApproveButton number={need.number} projectId={projectId} act={act} />
+      ) : action.kind === "thread" ? (
+        <Button size="sm" variant="outline" onClick={() => navigate.toThread(action.threadId)}>
+          Open thread
+        </Button>
+      ) : (
+        <LinkChip href={action.kind === "pr" ? action.url : row.url}>
+          {action.kind === "pr" ? "Open PR" : "Open issue"}
+        </LinkChip>
+      )}
+    </li>
+  );
+}
+
+/** Priority controls of a queue row. */
+interface Ordering {
+  previous: number | undefined;
+  next: number | undefined;
+  dragging: number | null;
+  onDrag: (number: number | null) => void;
+  reorder: (number: number, target: number) => void;
+}
+
+function IssueItem({
+  row,
+  projectId,
+  act,
+  ordering,
+  onStage,
+}: {
+  row: IssueRow;
+  projectId: string;
+  act: Act;
+  ordering?: Ordering;
+  onStage?: (stage: OpenStage) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [over, setOver] = useState(false);
+  const single = row.subtasks.length === 1 ? row.subtasks[0]! : null;
+  const counted = progress(row);
+  const droppable = ordering && ordering.dragging !== null && ordering.dragging !== row.number;
   return (
     <li
-      className={`${cardClass} ${accent} ${movable ? "cursor-grab active:cursor-grabbing" : ""}`}
-      draggable={movable}
-      onDragStart={(event) => {
+      className={`${cardClass} ${over && droppable ? "outline-dashed outline-1 outline-primary" : ""} ${ordering ? "cursor-grab active:cursor-grabbing" : ""}`}
+      draggable={Boolean(ordering)}
+      onDragStart={(event: DragEvent) => {
         event.dataTransfer.effectAllowed = "move";
-        event.dataTransfer.setData("text/plain", `#${card.number} ${card.title}`);
-        onDrag(card.number);
+        event.dataTransfer.setData("text/plain", `#${row.number} ${row.title}`);
+        ordering?.onDrag(row.number);
       }}
-      onDragEnd={() => onDrag(null)}
+      onDragEnd={() => ordering?.onDrag(null)}
+      onDragOver={(event) => {
+        if (!droppable) return;
+        event.preventDefault();
+        setOver(true);
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOver(false);
+      }}
+      onDrop={(event) => {
+        if (!droppable) return;
+        event.preventDefault();
+        setOver(false);
+        ordering.onDrag(null);
+        ordering.reorder(ordering.dragging!, row.number);
+      }}
     >
-      <p className="font-medium">{card.title}</p>
-      <StatusBadge status={status} />
-      <div className="flex flex-wrap gap-1">
-        <LinkChip href={card.url}>Issue #{card.number}</LinkChip>
-        {card.pr ? <LinkChip href={card.pr.url}>{prLabel(card.pr)}</LinkChip> : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <Toggle open={open} onToggle={() => setOpen(!open)}>
+          <span className="text-muted-foreground">#{row.number}</span> {row.title}
+        </Toggle>
+        <span className="text-xs text-muted-foreground">
+          {STAGE_TITLES[row.stage]}
+          {counted ? ` · ${counted}` : ""}
+        </span>
+        <StatusBadge status={rowStatus(row)} />
+        {single?.pr ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
+        {ordering ? (
+          <div className="flex gap-1">
+            {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
+              <Button
+                key={way}
+                id={`thruline-${way}-${row.number}`}
+                size="sm"
+                variant="ghost"
+                aria-label={`Move #${row.number} ${way}`}
+                disabled={target === undefined}
+                onClick={() => ordering.reorder(row.number, target!)}
+              >
+                {arrow}
+              </Button>
+            ))}
+          </div>
+        ) : null}
       </div>
-      {card.threads.length > 0 ? (
-        <div className="flex flex-wrap gap-1">
-          {card.threads.map((thread, index) => (
-            <ThreadChip key={thread.threadId} thread={thread} label={labels[index]!} />
+      {!single ? (
+        <ul className="space-y-2">
+          {row.subtasks.map((subtask) => (
+            <SubtaskItem key={subtask.name} subtask={subtask} />
           ))}
-        </div>
+        </ul>
       ) : null}
-      {card.stage === "ready" ? (
-        <Button size="sm" disabled={approving} onClick={() => void approve()}>
-          {approving ? "Starting build…" : "Approve design"}
-        </Button>
+      {open ? (
+        <div className="space-y-2">
+          <Threads threads={single ? [...row.threads, ...single.threads] : row.threads} />
+          <div className="flex flex-wrap items-center gap-2">
+            <LinkChip href={row.url}>Issue #{row.number}</LinkChip>
+            {onStage && row.stage !== "done" ? (
+              <label className="flex items-center gap-1 text-xs text-muted-foreground">
+                Stage
+                <select
+                  className="rounded-md border border-border bg-background px-1 py-0.5 text-foreground"
+                  value={row.stage}
+                  onChange={(e) => onStage(e.target.value as OpenStage)}
+                >
+                  {OPEN_STAGES.map((stage) => (
+                    <option key={stage} value={stage}>
+                      {STAGE_TITLES[stage]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {row.stage === "ready" && row.queued === null ? (
+              <ApproveButton number={row.number} projectId={projectId} act={act} />
+            ) : null}
+          </div>
+        </div>
       ) : null}
     </li>
   );
 }
+
+function Section({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+  return (
+    <section aria-label={title} className="mt-6">
+      <h2 className="mb-2 text-sm font-semibold">
+        {title} <span className="text-muted-foreground">{count}</span>
+      </h2>
+      {children}
+    </section>
+  );
+}
+
+const Empty = ({ children }: { children: ReactNode }) => <p className="text-sm text-muted-foreground">{children}</p>;
 
 function Recent({ threads, act }: { threads: ThreadRef[]; act: Act }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -287,7 +460,7 @@ function Recent({ threads, act }: { threads: ThreadRef[]; act: Act }) {
   const [query, setQuery] = useState("");
   const shown = threads.filter((thread) => thread.title.toLowerCase().includes(query.toLowerCase()));
   return (
-    <details className="mt-6">
+    <details className="mt-3">
       <summary className="cursor-pointer text-sm text-muted-foreground">
         Recent untracked threads ({threads.length})
       </summary>
@@ -318,7 +491,7 @@ function Recent({ threads, act }: { threads: ThreadRef[]; act: Act }) {
   );
 }
 
-function BoardPage({ subPath }: { subPath: string }) {
+function ListPage({ subPath }: { subPath: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const [projects, setProjects] = useState<Projects | null>(null);
@@ -326,7 +499,8 @@ function BoardPage({ subPath }: { subPath: string }) {
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState<number | null>(null);
-  const [over, setOver] = useState<string | null>(null);
+  // The move button to focus again once its row has moved.
+  const refocus = useRef<string | null>(null);
   const selected = projects?.find((p) => p.id === projectId)?.id ?? projects?.[0]?.id;
   const choose = (id: string) => {
     localStorage.setItem("thruline:project", id);
@@ -383,12 +557,18 @@ function BoardPage({ subPath }: { subPath: string }) {
     }
   };
 
+  useEffect(() => {
+    if (!refocus.current) return;
+    document.getElementById(refocus.current)?.focus();
+    refocus.current = null;
+  }, [board]);
+
   const setStage = (number: number, stage: Card["stage"]) =>
     setBoard((current) =>
       current && { ...current, cards: current.cards.map((card) => (card.number === number ? { ...card, stage } : card)) },
     );
 
-  // The card moves at once and goes back if GitHub refuses.
+  // The row changes at once and goes back if GitHub refuses.
   const move = async (number: number, stage: OpenStage) => {
     const card = board?.cards.find((candidate) => candidate.number === number);
     if (!board || !card || card.stage === stage) return;
@@ -396,25 +576,27 @@ function BoardPage({ subPath }: { subPath: string }) {
     if (!(await act(() => rpc.call("move", { repo: board.repo, number, stage })))) setStage(number, card.stage);
   };
 
-  const dropTarget = (stage: Card["stage"]) => {
-    const card = board?.cards.find((candidate) => candidate.number === dragging);
-    if (stage === "done" || !card || card.stage === stage) return {};
-    return {
-      onDragOver: (event: DragEvent) => {
-        event.preventDefault();
-        setOver(stage);
-      },
-      onDragLeave: (event: DragEvent) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOver(null);
-      },
-      onDrop: (event: DragEvent) => {
-        event.preventDefault();
-        setOver(null);
-        setDragging(null);
-        void move(card.number, stage);
-      },
-    };
+  const reorder = (number: number, target: number) => {
+    if (!board) return;
+    const cards = [...board.cards];
+    const from = cards.findIndex((card) => card.number === number);
+    const to = cards.findIndex((card) => card.number === target);
+    if (from < 0 || to < 0) return;
+    cards.splice(to, 0, ...cards.splice(from, 1));
+    const focused = document.activeElement?.id;
+    if (focused?.startsWith("thruline-")) refocus.current = focused;
+    setBoard({ ...board, cards });
+    void act(() => rpc.call("reorder", { repo: board.repo, number, target })).then((done) => {
+      if (!done) refetch();
+    });
   };
+
+  const rows = board?.cards.map(rowOf) ?? [];
+  const queue = rows.filter((row) => row.stage !== "done");
+  const done = rows.filter((row) => row.stage === "done");
+  const needs = needsYou(queue);
+  // Tracked threads with no issue can be waiting on you too.
+  const stuck = board?.inbox.filter((thread) => thread.state === "waiting" || thread.state === "failed") ?? [];
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-auto p-4">
@@ -441,7 +623,7 @@ function BoardPage({ subPath }: { subPath: string }) {
         </p>
       ) : null}
       {projects?.length === 0 ? (
-        <p className="mt-4 text-sm text-muted-foreground">Add a project with a GitHub remote to use the board.</p>
+        <p className="mt-4 text-sm text-muted-foreground">Add a project with a GitHub remote to use Thruline.</p>
       ) : !board ? (
         error ? null : <p className="mt-4 text-sm text-muted-foreground">Loading…</p>
       ) : (
@@ -454,42 +636,70 @@ function BoardPage({ subPath }: { subPath: string }) {
               </button>
             </p>
           ))}
-          <div className="mt-4 grid auto-cols-[minmax(11rem,1fr)] grid-flow-col gap-3">
-            {LANES.map((lane) => {
-              const cards = board.cards.filter((card) => card.stage === lane.stage);
-              const inbox = lane.stage === "talking" ? board.inbox : [];
-              return (
-                <section
-                  key={lane.stage}
-                  aria-label={lane.title}
-                  className={`min-h-48 min-w-0 rounded-lg ${over === lane.stage ? "bg-muted outline-dashed outline-1 outline-border" : ""}`}
-                  {...dropTarget(lane.stage)}
-                >
-                  <h2 className="mb-2 text-sm font-semibold">
-                    {lane.title} <span className="text-muted-foreground">{cards.length + inbox.length}</span>
-                  </h2>
-                  <ul className="space-y-2">
-                    {inbox.map((thread) => (
-                      <InboxCard key={thread.threadId} thread={thread} board={board} projectId={selected!} act={act} />
-                    ))}
-                    {cards.map((card) => (
-                      <IssueCard
-                        key={card.number}
-                        card={card}
-                        projectId={selected!}
-                        act={act}
-                        onDrag={(number) => {
-                          setDragging(number);
-                          if (number === null) setOver(null);
-                        }}
-                      />
-                    ))}
-                  </ul>
-                </section>
-              );
-            })}
-          </div>
-          <Recent threads={board.recent} act={act} />
+          <Section title="Needs you" count={needs.length + stuck.length}>
+            {needs.length + stuck.length === 0 ? <Empty>Nothing is waiting on you.</Empty> : null}
+            <ul className="space-y-2">
+              {needs.map((need) => (
+                <NeedItem
+                  key={`${need.number} ${need.name} ${need.reason}`}
+                  need={need}
+                  row={queue.find((row) => row.number === need.number)!}
+                  projectId={selected!}
+                  act={act}
+                />
+              ))}
+              {stuck.map((thread) => (
+                <li key={thread.threadId} className="flex flex-wrap items-center gap-2 rounded-lg border border-l-4 border-border border-l-primary bg-card p-3 text-sm">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium">{thread.title}</p>
+                    <p className="text-xs text-muted-foreground">Thread {stateTitles[thread.state]}</p>
+                  </div>
+                  <Button size="sm" variant="outline" onClick={() => navigate.toThread(thread.threadId)}>
+                    Open thread
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </Section>
+          <Section title="Queue" count={queue.length}>
+            {queue.length === 0 ? <Empty>No open issues.</Empty> : null}
+            <ol className="space-y-2">
+              {queue.map((row, index) => (
+                <IssueItem
+                  key={row.number}
+                  row={row}
+                  projectId={selected!}
+                  act={act}
+                  ordering={{
+                    previous: queue[index - 1]?.number,
+                    next: queue[index + 1]?.number,
+                    dragging,
+                    onDrag: setDragging,
+                    reorder,
+                  }}
+                  onStage={(stage) => void move(row.number, stage)}
+                />
+              ))}
+            </ol>
+          </Section>
+          <Section title="Inbox" count={board.inbox.length}>
+            <ul className="space-y-2">
+              {board.inbox.map((thread) => (
+                <InboxCard key={thread.threadId} thread={thread} board={board} projectId={selected!} act={act} />
+              ))}
+            </ul>
+            <Recent threads={board.recent} act={act} />
+          </Section>
+          <details className="mt-6">
+            <summary className="cursor-pointer text-sm font-semibold">
+              Done <span className="text-muted-foreground">{done.length}</span>
+            </summary>
+            <ul className="mt-2 space-y-2">
+              {done.map((row) => (
+                <IssueItem key={row.number} row={row} projectId={selected!} act={act} />
+              ))}
+            </ul>
+          </details>
         </>
       )}
     </div>
@@ -497,7 +707,7 @@ function BoardPage({ subPath }: { subPath: string }) {
 }
 
 export default definePluginApp((app) => {
-  app.slots.navPanel({ id: PANEL, title: "Thruline", icon: "Columns", path: PANEL, component: BoardPage });
+  app.slots.navPanel({ id: PANEL, title: "Thruline", icon: "Columns", path: PANEL, component: ListPage });
 
   app.slots.experimental_threadAction({
     id: "track",
