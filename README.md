@@ -8,7 +8,10 @@ The design is in [docs/design.md](docs/design.md).
 - **Track** button in a thread's header. Tracked threads appear in Talking.
 - A **Thruline** board with five lanes: Talking, Ready, Building, Your review, Done.
 - Turn a tracked thread into a new issue, attach it to an open one, or dismiss it.
-- Move issue cards between lanes. Closing an issue moves it to Done.
+- Drag issue cards between lanes. Closing an issue moves it to Done.
+- Each card says what is happening, such as waiting on you, working or checks failing.
+- Chips link to the issue, the pull request that closes it and each thread, labelled by role
+  (Design, Build, Review or Helper). You pick the role when attaching a thread; child threads are helpers.
 - A searchable list of recent untracked threads.
 
 Nothing starts agents yet. You move cards yourself.

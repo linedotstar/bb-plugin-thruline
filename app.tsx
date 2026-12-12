@@ -1,9 +1,12 @@
 // Thruline frontend: the Track button on threads and the board page.
 import { useCallback, useEffect, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import type { DragEvent, FormEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
-import type { Card, ThreadRef, rpcContract } from "./server";
-import { LANES, OPEN_STAGES, type OpenStage } from "./lib/board";
+import type { Card, CardThread, ThreadRef, rpcContract } from "./server";
+import {
+  LANES, LINK_ROLES, ROLE_TITLES, cardStatus,
+  type LinkRole, type OpenStage, type PullRequest, type Status, type ThreadState, type Tone,
+} from "./lib/board";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -45,23 +48,77 @@ function useTrackButton() {
   return { boards, track };
 }
 
-function ThreadLink({ thread }: { thread: ThreadRef }) {
+const chipClass =
+  "inline-flex max-w-full items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs hover:bg-muted";
+const toneClass: Record<Tone, string> = {
+  you: "bg-primary text-primary-foreground",
+  bad: "border border-destructive text-destructive",
+  active: "border border-border text-foreground",
+  quiet: "bg-muted text-muted-foreground",
+};
+const dotClass: Record<ThreadState, string> = {
+  waiting: "bg-primary",
+  failed: "bg-destructive",
+  working: "animate-pulse bg-foreground",
+  idle: "bg-muted-foreground/40",
+};
+const stateTitles: Record<ThreadState, string> = {
+  waiting: "waiting on you",
+  failed: "failed",
+  working: "working",
+  idle: "idle",
+};
+
+const Dot = ({ className }: { className: string }) => (
+  <span aria-hidden className={`size-1.5 shrink-0 rounded-full ${className}`} />
+);
+
+function StatusBadge({ status }: { status: Status }) {
+  return (
+    <p className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium ${toneClass[status.tone]}`}>
+      {status.tone === "active" ? <Dot className="animate-pulse bg-foreground" /> : null}
+      {status.label}
+    </p>
+  );
+}
+
+function ThreadChip({ thread, label }: { thread: ThreadRef; label: string }) {
   const navigate = useBbNavigate();
+  const description = `${thread.title} (${stateTitles[thread.state]})`;
   return (
     <button
       type="button"
-      className="block w-full truncate text-left text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+      className={chipClass}
+      title={description}
+      aria-label={`${label} thread: ${description}`}
       onClick={() => navigate.toThread(thread.threadId)}
     >
-      {thread.busy ? "● " : ""}
-      {thread.title}
+      <Dot className={dotClass[thread.state]} />
+      <span className="truncate">{label}</span>
     </button>
   );
 }
 
-function CardShell({ children }: { children: ReactNode }) {
-  return <li className="space-y-2 rounded-lg border border-border bg-card p-3 text-sm">{children}</li>;
+function LinkChip({ href, children }: { href: string; children: ReactNode }) {
+  return (
+    <a href={href} target="_blank" rel="noreferrer" draggable={false} className={chipClass}>
+      {children}
+    </a>
+  );
 }
+
+const prLabel = (pr: PullRequest) => `PR #${pr.number} ${pr.state}`;
+
+// With several threads in one role, the chips are numbered to tell them apart.
+function roleLabels(threads: CardThread[]): string[] {
+  return threads.map((thread, index) => {
+    const same = threads.filter((other) => other.role === thread.role).length;
+    const position = threads.slice(0, index + 1).filter((other) => other.role === thread.role).length;
+    return same > 1 ? `${ROLE_TITLES[thread.role]} ${position}` : ROLE_TITLES[thread.role];
+  });
+}
+
+const cardClass = "space-y-2 rounded-lg border border-border bg-card p-3 text-sm";
 
 function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board: Board; projectId: string; act: Act }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -69,6 +126,7 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
   const [title, setTitle] = useState(thread.title.slice(0, 200));
   const [body, setBody] = useState("");
   const [pending, setPending] = useState(false);
+  const [role, setRole] = useState<LinkRole>("design");
   const run = async (work: () => Promise<unknown>) => {
     setPending(true);
     await act(work);
@@ -83,8 +141,12 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
     void run(() => rpc.call("promote", { threadId: thread.threadId, projectId, title, body }));
   };
   return (
-    <CardShell>
-      <ThreadLink thread={thread} />
+    <li className={cardClass}>
+      <p className="line-clamp-2 font-medium">{thread.title}</p>
+      <StatusBadge status={cardStatus("talking", [thread])} />
+      <div className="flex flex-wrap gap-1">
+        <ThreadChip thread={thread} label="Thread" />
+      </div>
       {mode === "promote" ? (
         <form className="space-y-2" onSubmit={promote}>
           <Input value={title} onChange={(e) => setTitle(e.target.value)} aria-label="Issue title" />
@@ -109,11 +171,23 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
         <div className="space-y-2">
           <select
             className={fieldClass}
+            aria-label="Role of this thread"
+            value={role}
+            onChange={(e) => setRole(e.target.value as LinkRole)}
+          >
+            {LINK_ROLES.map((option) => (
+              <option key={option} value={option}>
+                {ROLE_TITLES[option]} thread
+              </option>
+            ))}
+          </select>
+          <select
+            className={fieldClass}
             aria-label="Issue to attach to"
             disabled={pending}
             value=""
             onChange={(e) =>
-              void run(() => rpc.call("attach", { threadId: thread.threadId, projectId, number: Number(e.target.value) }))
+              void run(() => rpc.call("attach", { threadId: thread.threadId, projectId, number: Number(e.target.value), role }))
             }
           >
             <option value="" disabled>
@@ -147,42 +221,47 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
           </Button>
         </div>
       )}
-    </CardShell>
+    </li>
   );
 }
 
-function IssueCard({ card, repo, act }: { card: Card; repo: string; act: Act }) {
-  const rpc = useRpc<typeof rpcContract>();
+function IssueCard({ card, onDrag }: { card: Card; onDrag: (number: number | null) => void }) {
+  const status = cardStatus(card.stage, card.threads, card.pr);
+  const labels = roleLabels(card.threads);
+  // Closed issues stay in Done until they are reopened on GitHub.
+  const movable = card.stage !== "done";
+  const accent = status.tone === "you" ? "border-l-4 border-l-primary" : status.tone === "bad" ? "border-l-4 border-l-destructive" : "";
   return (
-    <CardShell>
-      <a href={card.url} target="_blank" rel="noreferrer" className="block font-medium hover:underline">
-        #{card.number} {card.title}
-      </a>
-      {card.threads.map((thread) => (
-        <ThreadLink key={thread.threadId} thread={thread} />
-      ))}
-      {card.stage === "done" ? null : (
-        <select
-          className={fieldClass}
-          aria-label={`Lane for #${card.number}`}
-          value={card.stage}
-          onChange={(e) =>
-            void act(() => rpc.call("move", { repo, number: card.number, stage: e.target.value as OpenStage }))
-          }
-        >
-          {OPEN_STAGES.map((stage) => (
-            <option key={stage} value={stage}>
-              {LANES.find((lane) => lane.stage === stage)?.title}
-            </option>
+    <li
+      className={`${cardClass} ${accent} ${movable ? "cursor-grab active:cursor-grabbing" : ""}`}
+      draggable={movable}
+      onDragStart={(event) => {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", `#${card.number} ${card.title}`);
+        onDrag(card.number);
+      }}
+      onDragEnd={() => onDrag(null)}
+    >
+      <p className="font-medium">{card.title}</p>
+      <StatusBadge status={status} />
+      <div className="flex flex-wrap gap-1">
+        <LinkChip href={card.url}>Issue #{card.number}</LinkChip>
+        {card.pr ? <LinkChip href={card.pr.url}>{prLabel(card.pr)}</LinkChip> : null}
+      </div>
+      {card.threads.length > 0 ? (
+        <div className="flex flex-wrap gap-1">
+          {card.threads.map((thread, index) => (
+            <ThreadChip key={thread.threadId} thread={thread} label={labels[index]!} />
           ))}
-        </select>
-      )}
-    </CardShell>
+        </div>
+      ) : null}
+    </li>
   );
 }
 
 function Recent({ threads, act }: { threads: ThreadRef[]; act: Act }) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
   const [query, setQuery] = useState("");
   const shown = threads.filter((thread) => thread.title.toLowerCase().includes(query.toLowerCase()));
   return (
@@ -195,9 +274,13 @@ function Recent({ threads, act }: { threads: ThreadRef[]; act: Act }) {
         <ul className="divide-y divide-border">
           {shown.map((thread) => (
             <li key={thread.threadId} className="flex items-center gap-2 py-1">
-              <div className="min-w-0 flex-1">
-                <ThreadLink thread={thread} />
-              </div>
+              <button
+                type="button"
+                className="min-w-0 flex-1 truncate text-left text-xs text-muted-foreground hover:text-foreground hover:underline"
+                onClick={() => navigate.toThread(thread.threadId)}
+              >
+                {thread.title}
+              </button>
               <Button
                 size="sm"
                 variant="ghost"
@@ -220,6 +303,8 @@ function BoardPage({ subPath }: { subPath: string }) {
   const [projectId, setProjectId] = useState(() => localStorage.getItem("thruline:project") ?? "");
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState<number | null>(null);
+  const [over, setOver] = useState<string | null>(null);
   const selected = projects?.find((p) => p.id === projectId)?.id ?? projects?.[0]?.id;
   const choose = (id: string) => {
     localStorage.setItem("thruline:project", id);
@@ -276,6 +361,39 @@ function BoardPage({ subPath }: { subPath: string }) {
     }
   };
 
+  const setStage = (number: number, stage: Card["stage"]) =>
+    setBoard((current) =>
+      current && { ...current, cards: current.cards.map((card) => (card.number === number ? { ...card, stage } : card)) },
+    );
+
+  // The card moves at once and goes back if GitHub refuses.
+  const move = async (number: number, stage: OpenStage) => {
+    const card = board?.cards.find((candidate) => candidate.number === number);
+    if (!board || !card || card.stage === stage) return;
+    setStage(number, stage);
+    if (!(await act(() => rpc.call("move", { repo: board.repo, number, stage })))) setStage(number, card.stage);
+  };
+
+  const dropTarget = (stage: Card["stage"]) => {
+    const card = board?.cards.find((candidate) => candidate.number === dragging);
+    if (stage === "done" || !card || card.stage === stage) return {};
+    return {
+      onDragOver: (event: DragEvent) => {
+        event.preventDefault();
+        setOver(stage);
+      },
+      onDragLeave: (event: DragEvent) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOver(null);
+      },
+      onDrop: (event: DragEvent) => {
+        event.preventDefault();
+        setOver(null);
+        setDragging(null);
+        void move(card.number, stage);
+      },
+    };
+  };
+
   return (
     <div className="h-full min-h-0 flex-1 overflow-auto p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -319,7 +437,12 @@ function BoardPage({ subPath }: { subPath: string }) {
               const cards = board.cards.filter((card) => card.stage === lane.stage);
               const inbox = lane.stage === "talking" ? board.inbox : [];
               return (
-                <section key={lane.stage} aria-label={lane.title} className="min-w-0">
+                <section
+                  key={lane.stage}
+                  aria-label={lane.title}
+                  className={`min-h-48 min-w-0 rounded-lg ${over === lane.stage ? "bg-muted outline-dashed outline-1 outline-border" : ""}`}
+                  {...dropTarget(lane.stage)}
+                >
                   <h2 className="mb-2 text-sm font-semibold">
                     {lane.title} <span className="text-muted-foreground">{cards.length + inbox.length}</span>
                   </h2>
@@ -328,7 +451,14 @@ function BoardPage({ subPath }: { subPath: string }) {
                       <InboxCard key={thread.threadId} thread={thread} board={board} projectId={selected!} act={act} />
                     ))}
                     {cards.map((card) => (
-                      <IssueCard key={card.number} card={card} repo={board.repo} act={act} />
+                      <IssueCard
+                        key={card.number}
+                        card={card}
+                        onDrag={(number) => {
+                          setDragging(number);
+                          if (number === null) setOver(null);
+                        }}
+                      />
                     ))}
                   </ul>
                 </section>

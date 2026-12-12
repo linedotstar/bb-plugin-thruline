@@ -2,21 +2,38 @@
 // database only remembers which threads are tracked and what they link to.
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { OPEN_STAGES, isOnBoard, repoFromRemote, stageOf, threadNote, type IssueData } from "./lib/board";
+import {
+  LINK_ROLES, OPEN_STAGES, isOnBoard, repoFromRemote, stageOf, threadNote, threadState,
+  type IssueData, type LinkRole,
+} from "./lib/board";
 import { execGh, github, type RunGh } from "./lib/github";
 
 const CHANGED = "changed";
 
-const threadRef = z.object({ threadId: z.string(), title: z.string(), busy: z.boolean() });
+const threadRef = z.object({
+  threadId: z.string(),
+  title: z.string(),
+  state: z.enum(["waiting", "failed", "working", "idle"]),
+});
+const cardThread = threadRef.extend({ role: z.enum([...LINK_ROLES, "helper"]) });
+const pullRequest = z.object({
+  number: z.number(),
+  url: z.string(),
+  state: z.enum(["draft", "open", "merged"]),
+  checks: z.enum(["failing", "pending", "ok"]),
+  changesRequested: z.boolean(),
+});
 const card = z.object({
   number: z.number(),
   title: z.string(),
   url: z.string(),
   stage: z.enum([...OPEN_STAGES, "done"]),
-  threads: z.array(threadRef),
+  threads: z.array(cardThread),
+  pr: pullRequest.nullable(),
 });
 export type Card = z.infer<typeof card>;
 export type ThreadRef = z.infer<typeof threadRef>;
+export type CardThread = z.infer<typeof cardThread>;
 
 const repoName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
 const issueNumber = z.number().int().positive();
@@ -59,7 +76,10 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({ number: z.number() }),
   },
-  attach: { input: z.object({ threadId: z.string(), projectId: z.string(), number: issueNumber }), output: ok },
+  attach: {
+    input: z.object({ threadId: z.string(), projectId: z.string(), number: issueNumber, role: z.enum(LINK_ROLES) }),
+    output: ok,
+  },
   move: {
     input: z.object({ repo: repoName, number: issueNumber, stage: z.enum(OPEN_STAGES) }),
     output: ok,
@@ -71,6 +91,7 @@ interface Row {
   project_id: string;
   repo: string | null;
   issue: number | null;
+  role: LinkRole;
 }
 
 export function createThruline(runGh: RunGh) {
@@ -86,6 +107,7 @@ export function createThruline(runGh: RunGh) {
         tracked INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )`,
+      `ALTER TABLE threads ADD COLUMN role TEXT NOT NULL DEFAULT 'design'`,
     ]);
 
     const changed = () => bb.realtime.publish(CHANGED, {});
@@ -127,9 +149,9 @@ export function createThruline(runGh: RunGh) {
       return { ...row, repo };
     }
 
-    function link(threadId: string, repo: string, number: number): void {
-      db.prepare("UPDATE threads SET repo = ?, issue = ?, tracked = 1, updated_at = ? WHERE thread_id = ?").run(
-        repo, number, Date.now(), threadId,
+    function link(threadId: string, repo: string, number: number, role: LinkRole): void {
+      db.prepare("UPDATE threads SET repo = ?, issue = ?, role = ?, tracked = 1, updated_at = ? WHERE thread_id = ?").run(
+        repo, number, role, Date.now(), threadId,
       );
       changed();
     }
@@ -160,9 +182,10 @@ export function createThruline(runGh: RunGh) {
       const all = await projects();
       const project = all.find((candidate) => candidate.id === projectId);
       if (!project) throw new Error("That project has no GitHub repository.");
-      const [open, closed, threads] = await Promise.all([
+      const [open, closed, prs, threads] = await Promise.all([
         gh.list(project.repo, "open", 200),
         gh.list(project.repo, "closed", 30),
+        gh.pullRequests(project.repo),
         allThreads(),
       ]);
       const live = new Map(
@@ -173,20 +196,38 @@ export function createThruline(runGh: RunGh) {
             ref: {
               threadId: thread.id,
               title: thread.title ?? thread.titleFallback ?? "Untitled thread",
-              busy: thread.status === "active",
+              state: threadState(thread),
             },
           },
         ]),
       );
       const rows = trackedRows();
-      const linked = (issue: IssueData) =>
-        rows.flatMap((row) => {
+      const trackedIds = new Set(rows.map((row) => row.thread_id));
+      // Untracked descendants of a linked thread follow its card.
+      const helpers = (parents: Set<string>) => {
+        const found = [];
+        // A Set visits entries added while it is being walked.
+        for (const parent of parents) {
+          for (const { thread, ref } of live.values()) {
+            if (thread.parentThreadId !== parent || thread.visibility === "hidden") continue;
+            if (parents.has(thread.id) || trackedIds.has(thread.id)) continue;
+            parents.add(thread.id);
+            found.push({ ...ref, role: "helper" as const });
+          }
+        }
+        return found;
+      };
+      const linked = (issue: IssueData) => {
+        const direct = rows.flatMap((row) => {
           const found = row.repo === project.repo && row.issue === issue.number ? live.get(row.thread_id) : undefined;
-          return found ? [found.ref] : [];
+          return found ? [{ ...found.ref, role: row.role }] : [];
         });
+        return [...direct, ...helpers(new Set(direct.map((thread) => thread.threadId)))];
+      };
       const cards = [...open, ...closed].flatMap((issue) => {
         const stage = stageOf(issue);
-        return stage ? [{ number: issue.number, title: issue.title, url: issue.url, stage, threads: linked(issue) }] : [];
+        const { number, title, url } = issue;
+        return stage ? [{ number, title, url, stage, threads: linked(issue), pr: prs.get(number) ?? null }] : [];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
       const inbox = rows.flatMap((row) => {
@@ -195,7 +236,6 @@ export function createThruline(runGh: RunGh) {
           : undefined;
         return found ? [found.ref] : [];
       });
-      const trackedIds = new Set(rows.map((row) => row.thread_id));
       const recent = [...live.values()]
         .filter(({ thread }) =>
           // Like the inbox, include threads whose project has no board of its own.
@@ -247,11 +287,11 @@ export function createThruline(runGh: RunGh) {
           if (row.issue !== null) return { number: row.issue };
           const text = [body.trim(), threadNote(threadId)].filter(Boolean).join("\n\n");
           const number = await gh.create(row.repo, title, text);
-          link(threadId, row.repo, number);
+          link(threadId, row.repo, number, "design");
           return { number };
         });
       },
-      attach({ threadId, projectId, number }) {
+      attach({ threadId, projectId, number, role }) {
         return once(threadId, async () => {
           const row = await inboxRow(threadId, projectId);
           if (row.issue === number) return { ok: true as const };
@@ -260,7 +300,7 @@ export function createThruline(runGh: RunGh) {
           if (issue.state !== "OPEN") throw new Error(`#${number} is closed.`);
           if (!isOnBoard(issue)) await gh.setStage(row.repo, number, "talking");
           await gh.comment(row.repo, number, threadNote(threadId));
-          link(threadId, row.repo, number);
+          link(threadId, row.repo, number, role);
           return { ok: true as const };
         });
       },
@@ -274,9 +314,15 @@ export function createThruline(runGh: RunGh) {
       },
     });
 
-    for (const event of ["thread.active", "thread.idle", "thread.failed", "thread.archived", "thread.unarchived"] as const) {
+    // Helpers have no row of their own, so their parent's row counts.
+    const onBoard = (thread: { id: string; parentThreadId: string | null }) =>
+      rowFor(thread.id) !== undefined || (thread.parentThreadId !== null && rowFor(thread.parentThreadId) !== undefined);
+    for (const event of [
+      "thread.created", "thread.active", "thread.idle", "thread.failed", "thread.archived", "thread.unarchived",
+      "interaction.pending",
+    ] as const) {
       bb.events.on(event, ({ thread }) => {
-        if (rowFor(thread.id)) changed();
+        if (onBoard(thread)) changed();
       });
     }
     bb.events.on("thread.deleted", ({ thread }) => {
