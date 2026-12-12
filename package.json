@@ -13,7 +13,7 @@
     "name": "Thruline",
     "description": "Track conversations, turn them into GitHub issues and follow them in a priority list.",
     "branding": {
-      "icon": "Columns"
+      "icon": "./assets/icon.svg"
     },
     "server": "./server.ts",
     "app": "./app.tsx"
