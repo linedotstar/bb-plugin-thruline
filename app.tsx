@@ -19,6 +19,7 @@ type Board = {
   inbox: ThreadRef[];
   offBoard: Array<{ number: number; title: string }>;
   recent: ThreadRef[];
+  elsewhere: Array<{ projectId: string; name: string; count: number }>;
 };
 type Act = (work: () => Promise<unknown>) => Promise<boolean>;
 
@@ -220,6 +221,11 @@ function BoardPage({ subPath }: { subPath: string }) {
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
   const selected = projects?.find((p) => p.id === projectId)?.id ?? projects?.[0]?.id;
+  const choose = (id: string) => {
+    localStorage.setItem("thruline:project", id);
+    setProjectId(id);
+    navigate.toPluginPanel(PANEL, { replace: true });
+  };
 
   // A thread's Tracked button links to board/<projectId>.
   useEffect(() => {
@@ -229,8 +235,13 @@ function BoardPage({ subPath }: { subPath: string }) {
   }, [subPath]);
 
   useEffect(() => {
-    rpc.call("projects").then(
-      (result) => setProjects(result.projects),
+    // With no saved choice, open the board holding the most recently tracked thread.
+    Promise.all([rpc.call("projects"), rpc.call("tracked")]).then(
+      ([result, tracked]) => {
+        const busiest = tracked.threads.find((thread) => thread.boardId)?.boardId;
+        if (busiest) setProjectId((current) => current || busiest);
+        setProjects(result.projects);
+      },
       (cause) => setError(message(cause)),
     );
   }, [rpc]);
@@ -272,11 +283,7 @@ function BoardPage({ subPath }: { subPath: string }) {
           className={`${fieldClass} max-w-xs`}
           aria-label="Project"
           value={selected ?? ""}
-          onChange={(e) => {
-            localStorage.setItem("thruline:project", e.target.value);
-            setProjectId(e.target.value);
-            navigate.toPluginPanel(PANEL, { replace: true });
-          }}
+          onChange={(e) => choose(e.target.value)}
         >
           {projects?.map((project) => (
             <option key={project.id} value={project.id}>
@@ -299,6 +306,14 @@ function BoardPage({ subPath }: { subPath: string }) {
         error ? null : <p className="mt-4 text-sm text-muted-foreground">Loading…</p>
       ) : (
         <>
+          {board.elsewhere.map((other) => (
+            <p key={other.projectId} className="mt-3 text-sm text-muted-foreground">
+              {other.count} tracked {other.count === 1 ? "thread" : "threads"} on {other.name}.{" "}
+              <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={() => choose(other.projectId)}>
+                Show
+              </button>
+            </p>
+          ))}
           <div className="mt-4 grid auto-cols-[minmax(11rem,1fr)] grid-flow-col gap-3">
             {LANES.map((lane) => {
               const cards = board.cards.filter((card) => card.stage === lane.stage);

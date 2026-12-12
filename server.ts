@@ -43,6 +43,8 @@ export const rpcContract = defineRpcContract({
       offBoard: z.array(z.object({ number: z.number(), title: z.string() })),
       // Recent threads that are not tracked.
       recent: z.array(threadRef),
+      // Other boards that hold tracked threads, so none of them go unnoticed.
+      elsewhere: z.array(z.object({ projectId: z.string(), name: z.string(), count: z.number() })),
     }),
   },
   track: { input: z.object({ threadId: z.string() }), output: ok },
@@ -206,7 +208,12 @@ export function createThruline(runGh: RunGh) {
         .slice(0, 50)
         .map(({ ref }) => ref);
       const offBoard = open.filter((issue) => !isOnBoard(issue)).map(({ number, title }) => ({ number, title }));
-      return { repo: project.repo, cards, inbox, offBoard, recent };
+      const elsewhere = all.flatMap((other) => {
+        if (other.repo === project.repo) return [];
+        const count = rows.filter((row) => row.repo === other.repo && live.has(row.thread_id)).length;
+        return count > 0 ? [{ projectId: other.id, name: other.name, count }] : [];
+      });
+      return { repo: project.repo, cards, inbox, offBoard, recent, elsewhere };
     }
 
     bb.rpc.register(rpcContract, {

@@ -63,6 +63,7 @@ function fakeGh(issues: FakeIssue[] = []) {
 }
 
 const project = { id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git" };
+const second = { id: "proj_2", name: "site", gitRemoteUrl: "https://github.com/me/site.git" };
 
 async function setup(issues: FakeIssue[] = []) {
   const gh = fakeGh(issues);
@@ -74,7 +75,7 @@ async function setup(issues: FakeIssue[] = []) {
   const { bb, harness } = createFakePluginHost({
     pluginId: "thruline",
     sdk: {
-      projects: { list: async () => [project] as never },
+      projects: { list: async () => [project, second] as never },
       threads: {
         get: async ({ threadId }: { threadId: string }) => threads.find((t) => t.id === threadId)!,
         list: async () => threads as never,
@@ -118,6 +119,15 @@ describe("tracking", () => {
     const result = await board();
     expect(result.inbox).toEqual([]);
     expect(result.recent.map((t: { threadId: string }) => t.threadId).sort()).toEqual(["thr_1", "thr_3"]);
+  });
+
+  it("says when tracked threads are on another board", async () => {
+    const { call, board } = await setup();
+    await call("track", { threadId: "thr_1" });
+    expect((await board()).elsewhere).toEqual([]);
+    const other = await call("board", { projectId: "proj_2" });
+    expect(other.inbox).toEqual([]);
+    expect(other.elsewhere).toEqual([{ projectId: "proj_1", name: "app", count: 1 }]);
   });
 
   it("tracks and dismisses a thread", async () => {
