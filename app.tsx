@@ -308,7 +308,8 @@ function ApproveButton({ number, projectId, act, repo, subtask }: {
   );
 }
 
-function NeedItem({ need, row, projectId, repo, act }: {
+// Why a row is waiting on you, and what to do about it.
+function NeedLine({ need, row, projectId, repo, act }: {
   need: Need;
   row: IssueRow;
   projectId: string;
@@ -318,13 +319,11 @@ function NeedItem({ need, row, projectId, repo, act }: {
   const navigate = useBbNavigate();
   const { action } = need;
   return (
-    <li className="flex flex-wrap items-center gap-2 rounded-lg border border-l-4 border-border border-l-primary bg-card p-3 text-sm">
-      <div className="min-w-0 flex-1">
-        <p className="truncate font-medium">
-          <span className="text-muted-foreground">#{need.number}</span> {need.name}
-        </p>
-        <p className="text-xs text-muted-foreground">{need.reason}</p>
-      </div>
+    <li className="flex flex-wrap items-center gap-2">
+      <p className="min-w-0 flex-1 text-xs">
+        {row.subtasks.length > 1 ? `${need.name}: ` : ""}
+        {need.reason}
+      </p>
       {action.kind === "approve" ? (
         <ApproveButton number={need.number} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />
       ) : action.kind === "thread" ? (
@@ -352,12 +351,14 @@ interface Ordering {
 function IssueItem({
   row,
   projectId,
+  repo,
   act,
   ordering,
   onStage,
 }: {
   row: IssueRow;
   projectId: string;
+  repo: string;
   act: Act;
   ordering?: Ordering;
   onStage?: (stage: OpenStage) => void;
@@ -366,10 +367,12 @@ function IssueItem({
   const [over, setOver] = useState(false);
   const single = row.subtasks.length === 1 ? row.subtasks[0]! : null;
   const counted = progress(row);
+  const needs = needsYou([row]);
+  const offers = (kind: Need["action"]["kind"]) => needs.some((need) => need.action.kind === kind);
   const droppable = ordering && ordering.dragging !== null && ordering.dragging !== row.number;
   return (
     <li
-      className={`${cardClass} ${over && droppable ? "outline-dashed outline-1 outline-primary" : ""} ${ordering ? "cursor-grab active:cursor-grabbing" : ""}`}
+      className={`${cardClass} ${needs.length > 0 ? "border-l-4 border-l-primary" : ""} ${over && droppable ? "outline-dashed outline-1 outline-primary" : ""} ${ordering ? "cursor-grab active:cursor-grabbing" : ""}`}
       draggable={Boolean(ordering)}
       onDragStart={(event: DragEvent) => {
         event.dataTransfer.effectAllowed = "move";
@@ -401,8 +404,8 @@ function IssueItem({
           {STAGE_TITLES[row.stage]}
           {counted ? ` · ${counted}` : ""}
         </span>
-        <StatusBadge status={rowStatus(row)} />
-        {single?.pr ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
+        {needs.length === 0 ? <StatusBadge status={rowStatus(row)} /> : null}
+        {single?.pr && !offers("pr") ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
         {ordering ? (
           <div className="flex gap-1">
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
@@ -421,6 +424,21 @@ function IssueItem({
           </div>
         ) : null}
       </div>
+      {needs.length > 0 ? (
+        <ul aria-label={`#${row.number} is waiting on you`} className="space-y-1">
+          {needs.map((need, index) => (
+            // Two subtasks can share a title and a reason.
+            <NeedLine
+              key={`${index} ${need.name} ${need.reason}`}
+              need={need}
+              row={row}
+              projectId={projectId}
+              repo={repo}
+              act={act}
+            />
+          ))}
+        </ul>
+      ) : null}
       {!single ? (
         <ul className="space-y-2">
           {row.subtasks.map((subtask) => (
@@ -449,7 +467,7 @@ function IssueItem({
                 </select>
               </label>
             ) : null}
-            {row.stage === "ready" && row.queued === null ? (
+            {row.stage === "ready" && row.queued === null && !offers("approve") ? (
               <ApproveButton number={row.number} projectId={projectId} act={act} />
             ) : null}
           </div>
@@ -459,11 +477,17 @@ function IssueItem({
   );
 }
 
-function Section({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+function Section({ title, count, note, children }: {
+  title: string;
+  count: number;
+  note?: string | null;
+  children: ReactNode;
+}) {
   return (
     <section aria-label={title} className="mt-6">
       <h2 className="mb-2 text-sm font-semibold">
         {title} <span className="text-muted-foreground">{count}</span>
+        {note ? <span className="ml-2 font-normal text-muted-foreground">{note}</span> : null}
       </h2>
       {children}
     </section>
@@ -612,9 +636,7 @@ function ListPage({ subPath }: { subPath: string }) {
   const rows = board?.cards.map(rowOf) ?? [];
   const queue = rows.filter((row) => row.stage !== "done");
   const done = rows.filter((row) => row.stage === "done");
-  const needs = needsYou(queue);
-  // Tracked threads with no issue can be waiting on you too.
-  const stuck = board?.inbox.filter((thread) => thread.state === "waiting" || thread.state === "failed") ?? [];
+  const waiting = new Set(needsYou(queue).map((need) => need.number)).size;
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-auto p-4">
@@ -654,33 +676,7 @@ function ListPage({ subPath }: { subPath: string }) {
               </button>
             </p>
           ))}
-          <Section title="Needs you" count={needs.length + stuck.length}>
-            {needs.length + stuck.length === 0 ? <Empty>Nothing is waiting on you.</Empty> : null}
-            <ul className="space-y-2">
-              {needs.map((need) => (
-                <NeedItem
-                  key={`${need.number} ${need.name} ${need.reason}`}
-                  need={need}
-                  row={queue.find((row) => row.number === need.number)!}
-                  projectId={selected!}
-                  repo={board.repo}
-                  act={act}
-                />
-              ))}
-              {stuck.map((thread) => (
-                <li key={thread.threadId} className="flex flex-wrap items-center gap-2 rounded-lg border border-l-4 border-border border-l-primary bg-card p-3 text-sm">
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-medium">{thread.title}</p>
-                    <p className="text-xs text-muted-foreground">Thread {stateTitles[thread.state]}</p>
-                  </div>
-                  <Button size="sm" variant="outline" onClick={() => navigate.toThread(thread.threadId)}>
-                    Open thread
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          </Section>
-          <Section title="Queue" count={queue.length}>
+          <Section title="Queue" count={queue.length} note={waiting > 0 ? `${waiting} waiting on you` : null}>
             {queue.length === 0 ? <Empty>No open issues.</Empty> : null}
             <ol className="space-y-2">
               {queue.map((row, index) => (
@@ -688,6 +684,7 @@ function ListPage({ subPath }: { subPath: string }) {
                   key={row.number}
                   row={row}
                   projectId={selected!}
+                  repo={board.repo}
                   act={act}
                   ordering={{
                     previous: queue[index - 1]?.number,
@@ -715,7 +712,7 @@ function ListPage({ subPath }: { subPath: string }) {
             </summary>
             <ul className="mt-2 space-y-2">
               {done.map((row) => (
-                <IssueItem key={row.number} row={row} projectId={selected!} act={act} />
+                <IssueItem key={row.number} row={row} projectId={selected!} repo={board.repo} act={act} />
               ))}
             </ul>
           </details>

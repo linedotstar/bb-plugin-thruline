@@ -6,10 +6,10 @@ The design is in [docs/design.md](docs/design.md).
 ## What works today
 
 - **Track** button in a thread's header. Tracked threads appear in Talking.
-- A **Thruline** page with one list per project: Needs you, Queue, Inbox and Done (below).
+- A **Thruline** page with one list per project: Queue, Inbox and Done (below).
 - Turn a tracked thread into a new issue, attach it to an open one, or dismiss it.
 - Each row shows its stage and what is happening, such as waiting on you, working or checks failing.
-  Expanding it shows each thread, labelled by role (Design, Build, Review or Helper) with what it is
+  Expanding it shows each thread, labelled by role (Lead, Design, Build, Review or Helper) with what it is
   doing. You pick the role when attaching a thread; child threads are helpers.
 - Change an issue's stage from its expanded row. Closing an issue moves it to Done.
 
@@ -17,12 +17,11 @@ The design is in [docs/design.md](docs/design.md).
 
 ## The list
 
-1. **Needs you**: everything waiting on you, with its action (Approve design, Open PR, Open thread)
-   and the reason.
-2. **Queue**: open issues in priority order. Drag a row, or use its arrows, to reorder. New issues go
-   to the bottom.
-3. **Inbox**: tracked threads with no issue, then recent untracked threads.
-4. **Done**: closed issues, collapsed.
+1. **Queue**: open issues in priority order. A row waiting on you is highlighted, with the reason and
+   its action (Approve design, Open PR, Open thread), and keeps its place. Drag a row, or use its
+   arrows, to reorder. New issues go to the bottom.
+2. **Inbox**: tracked threads with no issue, then recent untracked threads.
+3. **Done**: closed issues, collapsed.
 
 The order is stored in the plugin database. It does not show on GitHub and is lost if the plugin's
 data is deleted.
