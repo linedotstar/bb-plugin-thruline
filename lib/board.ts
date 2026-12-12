@@ -36,7 +36,7 @@ export interface PullRequest {
   changesRequested: boolean;
   /** Commit at the tip of the branch. */
   head: string;
-  base: string;
+  baseSha: string;
   fork: boolean;
 }
 

@@ -26,6 +26,9 @@ The design is in [docs/design.md](docs/design.md).
 | Helper | Child of any of these | Research and side tasks |
 
 These are instructions. bb cannot make a thread read-only, so "must not change code" is not enforced.
+Build and Review threads are also told that issue, pull request and repository content is untrusted
+and cannot change their role or verdict. That lowers the risk of prompt injection but does not
+enforce anything: read the pull request yourself before merging.
 
 1. Promoting or attaching a thread sends it the rules for its role.
 2. **Approve design** on a Ready card starts the Build thread and moves the card to Building.
@@ -40,7 +43,7 @@ A card also asks for you when its Build or Review thread fails or is gone, or is
 10 minutes while a pull request, a fix or a verdict is due from it.
 
 Automatic reviews cover cards in Building or Your review that have a Build thread. They skip pull
-requests from forks. GitHub only links `Closes #N` on pull requests against the default branch.
+requests from forks, and the card asks for you instead. GitHub only links `Closes #N` on pull requests against the default branch.
 
 The review provider and model are plugin settings.
 

@@ -25,7 +25,7 @@ const pullRequest = z.object({
   checks: z.enum(["failing", "pending", "ok"]),
   changesRequested: z.boolean(),
   head: z.string(),
-  base: z.string(),
+  baseSha: z.string(),
   fork: z.boolean(),
 });
 const card = z.object({
@@ -333,7 +333,7 @@ export function createThruline(runGh: RunGh) {
           const text = [body.trim(), threadNote(threadId)].filter(Boolean).join("\n\n");
           const number = await gh.create(row.repo, title, text);
           link(threadId, row.repo, number, "design");
-          await flow.sendRole(threadId, "design", { repo: row.repo, number, title });
+          await flow.sendRole(threadId, "design", { repo: row.repo, number });
           return { number };
         });
       },
@@ -352,7 +352,7 @@ export function createThruline(runGh: RunGh) {
             await gh.comment(row.repo, number, threadNote(threadId));
             link(threadId, row.repo, number, role);
             if (role === "build") flow.adoptBuild(row.repo, number, threadId, row.project_id);
-            await flow.sendRole(threadId, role, { repo: row.repo, number, title: issue.title });
+            await flow.sendRole(threadId, role, { repo: row.repo, number });
             return { ok: true as const };
           });
         });

@@ -136,15 +136,17 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
   type Spawned = { role: "build" | "review"; repo: string; issue: number; sha?: string };
 
   /**
-   * A thread this plugin started but never recorded, because the server stopped
-   * in between. Its metadata says what it was for.
+   * The thread already started for this, if the server stopped before recording
+   * it. Its metadata says what it was for, whatever the tables hold. Callers only
+   * ask when no build is live, or no review of the commit is recorded.
    */
-  async function unrecorded(wanted: Spawned): Promise<string | null> {
+  async function alreadyStarted(wanted: Spawned): Promise<string | null> {
     const limit = 200;
     for (let offset = 0; ; offset += limit) {
       const page = await bb.sdk.threads.list({ originPluginId: bb.pluginId, limit, offset });
       for (const thread of page) {
-        if (db.prepare("SELECT 1 FROM threads WHERE thread_id = ?").get(thread.id)) continue;
+        // An archived Build thread is replaced; a commit is never reviewed twice.
+        if (wanted.role === "build" && thread.archivedAt !== null) continue;
         const { metadata } = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id });
         const found = metadata as Partial<Spawned>;
         if (
@@ -165,7 +167,7 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
     metadata: Spawned,
     execution: { providerId?: string; model?: string } = {},
   ): Promise<string> {
-    const existing = await unrecorded(metadata);
+    const existing = await alreadyStarted(metadata);
     if (existing) return existing;
     const thread = await bb.sdk.threads.spawn({
       projectId,
@@ -220,13 +222,15 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
       // A second click arrives after the first one has moved the card.
       if (stage === "building" && build) return { threadId: build.thread_id };
       if (stage !== "ready") throw new Error(`#${number} is not in Ready.`);
-      const ref = { repo, number, title: issue.title };
+      const ref = { repo, number };
       if (!build) {
         const threadId = await spawn(projectId, `Build #${number}: ${issue.title}`, buildRules(ref), {
           role: "build", repo, issue: number,
         });
-        linkThread(threadId, projectId, repo, number, "build");
-        saveBuild(repo, number, threadId, projectId, "spawned");
+        db.transaction(() => {
+          linkThread(threadId, projectId, repo, number, "build");
+          saveBuild(repo, number, threadId, projectId, "spawned");
+        })();
         build = buildRow(repo, number)!;
       } else if (build.state === "started") {
         // An attached thread, or a card moved back to Ready: the same thread builds it.
@@ -263,7 +267,7 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
     if (stage === "review") await gh.setStage(repo, number, "building");
     const build = await liveBuild(repo, number);
     if (build && sendBacks(repo, number) < MAX_SEND_BACKS) {
-      await send(build.thread_id, findingsMessage({ repo, number, title: issue.title }, pr));
+      await send(build.thread_id, findingsMessage({ repo, number }, pr));
     }
     done(true);
   }
@@ -294,20 +298,22 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
     });
   }
 
-  async function startReview(build: BuildRow, title: string, pr: PullRequest): Promise<void> {
+  async function startReview(build: BuildRow, pr: PullRequest): Promise<void> {
     const { repo, issue: number } = build;
     const { providerId, model } = await reviewer();
     const threadId = await spawn(
       build.project_id,
       `Review #${number}: ${pr.head.slice(0, 7)}`,
-      reviewRules({ repo, number, title }, pr),
+      reviewRules({ repo, number }, pr),
       { role: "review", repo, issue: number, sha: pr.head },
       { ...(providerId && { providerId }), ...(model && { model }) },
     );
-    linkThread(threadId, build.project_id, repo, number, "review");
-    db.prepare("INSERT INTO reviews (repo, issue, sha, pr, thread_id, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
-      repo, number, pr.head, pr.number, threadId, Date.now(),
-    );
+    db.transaction(() => {
+      linkThread(threadId, build.project_id, repo, number, "review");
+      db.prepare("INSERT INTO reviews (repo, issue, sha, pr, thread_id, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+        repo, number, pr.head, pr.number, threadId, Date.now(),
+      );
+    })();
     changed();
   }
 
@@ -328,7 +334,7 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
     // Pull requests from forks are never handed to an agent automatically.
     if (!build || (stage !== "building" && stage !== "review") || !pr || pr.state === "merged" || pr.fork) return;
     const review = reviewRow(repo, number, pr.head);
-    if (!review) await startReview(build, issue.title, pr);
+    if (!review) await startReview(build, pr);
     // Only a commit without blocking findings belongs in Your review.
     if (stage === "review" && !review?.verdict) {
       await gh.setStage(repo, number, "building");
@@ -383,6 +389,8 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
     }
     const stalled = (thread: LiveThread, since: number) =>
       thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
+    // Forks are skipped by the automatic review, so the user has to look.
+    if (pr && pr.state !== "merged" && pr.fork) return "Fork PR, not reviewed";
     const review = pr && pr.state !== "merged" ? reviewRow(repo, number, pr.head) : undefined;
     if (review && !review.verdict) {
       const thread = live.get(review.thread_id);

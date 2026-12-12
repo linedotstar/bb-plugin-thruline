@@ -200,7 +200,7 @@ describe("moving cards", () => {
 });
 
 describe("card status and chips", () => {
-  const pr: PullRequest = { number: 9, url: "u", state: "open", checks: "ok", changesRequested: false, head: "a", base: "main", fork: false };
+  const pr: PullRequest = { number: 9, url: "u", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false };
 
   it("puts the most pressing thing first", () => {
     const label = (...args: Parameters<typeof cardStatus>) => cardStatus(...args).label;
@@ -222,7 +222,7 @@ describe("card status and chips", () => {
       state,
       isDraft: false,
       headRefOid: "a".repeat(40),
-      baseRefName: "main",
+      baseRefOid: "b".repeat(40),
       isCrossRepository: false,
       reviewDecision: "",
       statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
