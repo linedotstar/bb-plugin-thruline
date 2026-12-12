@@ -34,6 +34,10 @@ export interface PullRequest {
   state: "draft" | "open" | "merged";
   checks: "failing" | "pending" | "ok";
   changesRequested: boolean;
+  /** Commit at the tip of the branch. */
+  head: string;
+  base: string;
+  fork: boolean;
 }
 
 /** "you" needs the user, "bad" is broken, "active" is running, "quiet" is neither. */
@@ -48,13 +52,15 @@ export function cardStatus(
   stage: Stage,
   threads: ReadonlyArray<{ state: ThreadState }>,
   pr: PullRequest | null = null,
+  blocker: string | null = null,
 ): Status {
   const any = (state: ThreadState) => threads.some((thread) => thread.state === state);
   const open = pr && pr.state !== "merged" ? pr : null;
   if (stage === "done") return { label: pr?.state === "merged" ? "Merged" : "Closed", tone: "quiet" };
   if (any("waiting")) return { label: "Waiting on you", tone: "you" };
-  if (any("failed")) return { label: "Thread failed", tone: "bad" };
+  if (any("failed")) return { label: "Thread failed", tone: "you" };
   if (any("working")) return { label: "Working", tone: "active" };
+  if (blocker) return { label: blocker, tone: "you" };
   if (open?.checks === "failing") return { label: "Checks failing", tone: "bad" };
   if (open?.changesRequested) return { label: "Changes requested", tone: "bad" };
   if (open?.checks === "pending") return { label: "Checks running", tone: "active" };

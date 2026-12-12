@@ -1,11 +1,13 @@
 // Thruline backend. GitHub issue labels own each card's stage; the plugin
-// database only remembers which threads are tracked and what they link to.
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+// database remembers which threads are tracked, what they link to and what the
+// automation in lib/flow.ts has already done.
+import { PluginCliError, cliCommand, defineCli, defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   LINK_ROLES, OPEN_STAGES, isOnBoard, repoFromRemote, stageOf, threadNote, threadState,
   type IssueData, type LinkRole,
 } from "./lib/board";
+import { MIGRATIONS, createFlow } from "./lib/flow";
 import { execGh, github, type RunGh } from "./lib/github";
 
 const CHANGED = "changed";
@@ -22,6 +24,9 @@ const pullRequest = z.object({
   state: z.enum(["draft", "open", "merged"]),
   checks: z.enum(["failing", "pending", "ok"]),
   changesRequested: z.boolean(),
+  head: z.string(),
+  base: z.string(),
+  fork: z.boolean(),
 });
 const card = z.object({
   number: z.number(),
@@ -30,6 +35,8 @@ const card = z.object({
   stage: z.enum([...OPEN_STAGES, "done"]),
   threads: z.array(cardThread),
   pr: pullRequest.nullable(),
+  // Why the card needs the user, when the automation is stuck.
+  blocker: z.string().nullable(),
 });
 export type Card = z.infer<typeof card>;
 export type ThreadRef = z.infer<typeof threadRef>;
@@ -80,6 +87,10 @@ export const rpcContract = defineRpcContract({
     input: z.object({ threadId: z.string(), projectId: z.string(), number: issueNumber, role: z.enum(LINK_ROLES) }),
     output: ok,
   },
+  approve: {
+    input: z.object({ projectId: z.string(), number: issueNumber }),
+    output: z.object({ threadId: z.string() }),
+  },
   move: {
     input: z.object({ repo: repoName, number: issueNumber, stage: z.enum(OPEN_STAGES) }),
     output: ok,
@@ -108,7 +119,22 @@ export function createThruline(runGh: RunGh) {
         updated_at INTEGER NOT NULL
       )`,
       `ALTER TABLE threads ADD COLUMN role TEXT NOT NULL DEFAULT 'design'`,
+      ...MIGRATIONS,
     ]);
+    const settings = bb.settings.define({
+      reviewProvider: {
+        type: "string",
+        label: "Review provider",
+        description: "Provider id for review threads (see `bb provider list`).",
+        default: "codex",
+      },
+      reviewModel: {
+        type: "string",
+        label: "Review model",
+        description: "Leave empty for the provider's default.",
+        default: "",
+      },
+    });
 
     const changed = () => bb.realtime.publish(CHANGED, {});
     const trackedRows = () =>
@@ -178,6 +204,20 @@ export function createThruline(runGh: RunGh) {
       }
     }
 
+    const flow = createFlow({
+      bb,
+      gh,
+      db,
+      projects,
+      allThreads,
+      changed,
+      async reviewer() {
+        const { reviewProvider, reviewModel } = await settings.get();
+        return { providerId: reviewProvider.trim(), model: reviewModel.trim() };
+      },
+    });
+    bb.background.schedule("check", "* * * * *", () => flow.check());
+
     async function board(projectId: string) {
       const all = await projects();
       const project = all.find((candidate) => candidate.id === projectId);
@@ -193,6 +233,8 @@ export function createThruline(runGh: RunGh) {
           thread.id,
           {
             thread,
+            updatedAt: thread.updatedAt,
+            state: threadState(thread),
             ref: {
               threadId: thread.id,
               title: thread.title ?? thread.titleFallback ?? "Untitled thread",
@@ -227,7 +269,10 @@ export function createThruline(runGh: RunGh) {
       const cards = [...open, ...closed].flatMap((issue) => {
         const stage = stageOf(issue);
         const { number, title, url } = issue;
-        return stage ? [{ number, title, url, stage, threads: linked(issue), pr: prs.get(number) ?? null }] : [];
+        if (!stage) return [];
+        const pr = prs.get(number);
+        const blocker = flow.blocker(project.repo, number, stage, pr, live);
+        return [{ number, title, url, stage, threads: linked(issue), pr: pr ?? null, blocker }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
       const inbox = rows.flatMap((row) => {
@@ -288,6 +333,7 @@ export function createThruline(runGh: RunGh) {
           const text = [body.trim(), threadNote(threadId)].filter(Boolean).join("\n\n");
           const number = await gh.create(row.repo, title, text);
           link(threadId, row.repo, number, "design");
+          await flow.sendRole(threadId, "design", { repo: row.repo, number, title });
           return { number };
         });
       },
@@ -296,13 +342,25 @@ export function createThruline(runGh: RunGh) {
           const row = await inboxRow(threadId, projectId);
           if (row.issue === number) return { ok: true as const };
           if (row.issue !== null) throw new Error(`This thread is already linked to #${row.issue}.`);
-          const issue = await gh.view(row.repo, number);
-          if (issue.state !== "OPEN") throw new Error(`#${number} is closed.`);
-          if (!isOnBoard(issue)) await gh.setStage(row.repo, number, "talking");
-          await gh.comment(row.repo, number, threadNote(threadId));
-          link(threadId, row.repo, number, role);
-          return { ok: true as const };
+          return flow.serial(row.repo, number, async () => {
+            const issue = await gh.view(row.repo, number);
+            if (issue.state !== "OPEN") throw new Error(`#${number} is closed.`);
+            if (role === "build" && (await flow.liveBuild(row.repo, number))) {
+              throw new Error(`#${number} already has a Build thread.`);
+            }
+            if (!isOnBoard(issue)) await gh.setStage(row.repo, number, "talking");
+            await gh.comment(row.repo, number, threadNote(threadId));
+            link(threadId, row.repo, number, role);
+            if (role === "build") flow.adoptBuild(row.repo, number, threadId, row.project_id);
+            await flow.sendRole(threadId, role, { repo: row.repo, number, title: issue.title });
+            return { ok: true as const };
+          });
         });
+      },
+      async approve({ projectId, number }) {
+        const repo = await repoFor(projectId);
+        if (!repo) throw new Error("That project has no GitHub repository.");
+        return flow.approve(projectId, repo, number);
       },
       async move({ repo, number, stage }) {
         if (!(await projects()).some((project) => project.repo === repo)) {
@@ -313,6 +371,62 @@ export function createThruline(runGh: RunGh) {
         return { ok: true as const };
       },
     });
+
+    /** The repository an agent's command is about: its thread's, else its project's. */
+    async function callerRepo(ctx: { threadId?: string; projectId?: string }): Promise<string> {
+      const repo = (ctx.threadId ? rowFor(ctx.threadId)?.repo : null) ??
+        (ctx.projectId ? await repoFor(ctx.projectId) : null);
+      if (!repo) throw new PluginCliError("Run this from a thread in a project with a GitHub repository.");
+      return repo;
+    }
+    const issueArgument = (value: string): number => {
+      const parsed = issueNumber.safeParse(Number(value.replace(/^#/, "")));
+      if (!parsed.success) throw new PluginCliError(`"${value}" is not an issue number.`);
+      return parsed.data;
+    };
+    const positionals = [{ name: "issue", description: "GitHub issue number", required: true }] as const;
+    const failed = (error: unknown): never => {
+      throw new PluginCliError(error instanceof Error ? error.message : String(error));
+    };
+
+    bb.cli.register(
+      defineCli({
+        name: "thruline",
+        summary: "Report progress on a Thruline card",
+        commands: {
+          ready: cliCommand({
+            summary: "Move a card to Ready once its design is written in the issue",
+            positionals,
+            async run(input, ctx) {
+              const number = issueArgument(input.positionals.issue);
+              await flow.ready(await callerRepo(ctx), number).catch(failed);
+              return { exitCode: 0, stdout: `#${number} is in Ready, waiting for approval.` };
+            },
+          }),
+          verdict: cliCommand({
+            summary: "Report a review result, from the review thread",
+            positionals,
+            options: {
+              commit: { type: "string", description: "The commit that was reviewed" },
+              pass: { type: "boolean", description: "No blocking findings" },
+              blocking: { type: "boolean", description: "Blocking findings are posted on the pull request" },
+            },
+            async run(input, ctx) {
+              const { commit, pass, blocking } = input.options;
+              if (!ctx.threadId) throw new PluginCliError("Run this from the review thread.");
+              if (!commit || Boolean(pass) === Boolean(blocking)) {
+                throw new PluginCliError("Give --commit and exactly one of --pass or --blocking.");
+              }
+              const number = issueArgument(input.positionals.issue);
+              const message = await flow
+                .verdict(ctx.threadId, number, commit, pass ? "pass" : "blocking")
+                .catch(failed);
+              return { exitCode: 0, stdout: message };
+            },
+          }),
+        },
+      }),
+    );
 
     // Helpers have no row of their own, so their parent's row counts.
     const onBoard = (thread: { id: string; parentThreadId: string | null }) =>

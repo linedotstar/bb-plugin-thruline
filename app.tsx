@@ -225,8 +225,25 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
   );
 }
 
-function IssueCard({ card, onDrag }: { card: Card; onDrag: (number: number | null) => void }) {
-  const status = cardStatus(card.stage, card.threads, card.pr);
+function IssueCard({
+  card,
+  projectId,
+  act,
+  onDrag,
+}: {
+  card: Card;
+  projectId: string;
+  act: Act;
+  onDrag: (number: number | null) => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [approving, setApproving] = useState(false);
+  const approve = async () => {
+    setApproving(true);
+    await act(() => rpc.call("approve", { projectId, number: card.number }));
+    setApproving(false);
+  };
+  const status = cardStatus(card.stage, card.threads, card.pr, card.blocker);
   const labels = roleLabels(card.threads);
   // Closed issues stay in Done until they are reopened on GitHub.
   const movable = card.stage !== "done";
@@ -254,6 +271,11 @@ function IssueCard({ card, onDrag }: { card: Card; onDrag: (number: number | nul
             <ThreadChip key={thread.threadId} thread={thread} label={labels[index]!} />
           ))}
         </div>
+      ) : null}
+      {card.stage === "ready" ? (
+        <Button size="sm" disabled={approving} onClick={() => void approve()}>
+          {approving ? "Starting build…" : "Approve design"}
+        </Button>
       ) : null}
     </li>
   );
@@ -454,6 +476,8 @@ function BoardPage({ subPath }: { subPath: string }) {
                       <IssueCard
                         key={card.number}
                         card={card}
+                        projectId={selected!}
+                        act={act}
                         onDrag={(number) => {
                           setDragging(number);
                           if (number === null) setOver(null);
