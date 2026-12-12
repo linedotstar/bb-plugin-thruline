@@ -65,7 +65,7 @@ function world(stage = "ready") {
             (!originPluginId || t.originPluginId === originPluginId) && (archived !== false || t.archivedAt === null),
           ) as never,
         getPluginMetadata: async ({ threadId }: { threadId: string }) =>
-          ({ metadata: metadata.get(threadId) ?? {} }) as never,
+          (metadata.get(threadId) ?? {}) as never,
         spawn: async (args: any) => {
           if (bbState.spawnFails) throw new Error("no such provider");
           spawns.push(args);
@@ -145,6 +145,14 @@ describe("approve design", () => {
     const w = world("talking");
     await expect(w.approve()).rejects.toThrow("not in Ready");
     expect(w.spawns).toEqual([]);
+  });
+
+  it("starts a Build thread when the plugin already has threads for other cards", async () => {
+    const w = world();
+    w.threads.push(makeThreadResponse({ id: "thr_other", projectId: "proj_1", originPluginId: "thruline" }));
+    await w.approve();
+    expect(w.spawns).toHaveLength(1);
+    expect(w.stageNow()).toBe("building");
   });
 
   it("leaves the card in Ready when the thread cannot start", async () => {

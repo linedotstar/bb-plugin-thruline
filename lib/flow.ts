@@ -148,8 +148,8 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, builder,
       for (const thread of page) {
         // An archived Build thread is replaced; a commit is never reviewed twice.
         if (wanted.role === "build" && thread.archivedAt !== null) continue;
-        const { metadata } = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id });
-        const found = metadata as Partial<Spawned>;
+        // bb returns the metadata object itself.
+        const found = (await bb.sdk.threads.getPluginMetadata({ threadId: thread.id })) as Partial<Spawned>;
         if (
           found.role === wanted.role && found.repo === wanted.repo && found.issue === wanted.issue &&
           found.sha === wanted.sha
