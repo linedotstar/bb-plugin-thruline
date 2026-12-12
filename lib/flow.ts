@@ -69,9 +69,10 @@ interface FlowDeps {
   bb: BbPluginApi;
   gh: ReturnType<typeof github>;
   db: ReturnType<BbPluginApi["storage"]["database"]>;
-  projects(): Promise<Array<{ id: string; repo: string }>>;
+  projects(): Promise<Array<{ id: string; repo: string; hostId?: string }>>;
   allThreads(): Promise<Array<{ id: string }>>;
   changed(): void;
+  builder(): Promise<{ providerId: string; model: string }>;
   reviewer(): Promise<{ providerId: string; model: string }>;
 }
 
@@ -80,7 +81,7 @@ export interface LiveThread {
   updatedAt: number;
 }
 
-export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer }: FlowDeps) {
+export function createFlow({ bb, gh, db, projects, allThreads, changed, builder, reviewer }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
   const chains = new Map<string, Promise<unknown>>();
@@ -169,6 +170,8 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
   ): Promise<string> {
     const existing = await alreadyStarted(metadata);
     if (existing) return existing;
+    // Without a machine bb cannot choose a default model for a new worktree.
+    const hostId = (await projects()).find((project) => project.id === projectId)?.hostId;
     const thread = await bb.sdk.threads.spawn({
       projectId,
       title: title.slice(0, 200),
@@ -177,6 +180,7 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
         type: "provider",
         environmentProviderId: "git-worktree",
         inputs: { branch: { kind: "default" }, folders: [] },
+        ...(hostId && { machine: { type: "existing" as const, hostId } }),
       },
       pluginMetadata: { ...metadata },
       ...execution,
@@ -224,9 +228,14 @@ export function createFlow({ bb, gh, db, projects, allThreads, changed, reviewer
       if (stage !== "ready") throw new Error(`#${number} is not in Ready.`);
       const ref = { repo, number };
       if (!build) {
-        const threadId = await spawn(projectId, `Build #${number}: ${issue.title}`, buildRules(ref), {
-          role: "build", repo, issue: number,
-        });
+        const { providerId, model } = await builder();
+        const threadId = await spawn(
+          projectId,
+          `Build #${number}: ${issue.title}`,
+          buildRules(ref),
+          { role: "build", repo, issue: number },
+          { ...(providerId && { providerId }), ...(model && { model }) },
+        );
         db.transaction(() => {
           linkThread(threadId, projectId, repo, number, "build");
           saveBuild(repo, number, threadId, projectId, "spawned");

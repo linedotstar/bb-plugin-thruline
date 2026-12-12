@@ -122,6 +122,18 @@ export function createThruline(runGh: RunGh) {
       ...MIGRATIONS,
     ]);
     const settings = bb.settings.define({
+      buildProvider: {
+        type: "string",
+        label: "Build provider",
+        description: "Provider id for build threads (see `bb provider list`).",
+        default: "claude-code",
+      },
+      buildModel: {
+        type: "string",
+        label: "Build model",
+        description: "Leave empty for the provider's default.",
+        default: "",
+      },
       reviewProvider: {
         type: "string",
         label: "Review provider",
@@ -146,7 +158,8 @@ export function createThruline(runGh: RunGh) {
       const all = await bb.sdk.projects.list();
       return all.flatMap((project) => {
         const repo = repoFromRemote(project.gitRemoteUrl);
-        return repo ? [{ id: project.id, name: project.name, repo }] : [];
+        const hostId = (project.sources?.find((source) => source.isDefault) ?? project.sources?.[0])?.hostId;
+        return repo ? [{ id: project.id, name: project.name, repo, hostId }] : [];
       });
     }
 
@@ -211,6 +224,10 @@ export function createThruline(runGh: RunGh) {
       projects,
       allThreads,
       changed,
+      async builder() {
+        const { buildProvider, buildModel } = await settings.get();
+        return { providerId: buildProvider.trim(), model: buildModel.trim() };
+      },
       async reviewer() {
         const { reviewProvider, reviewModel } = await settings.get();
         return { providerId: reviewProvider.trim(), model: reviewModel.trim() };

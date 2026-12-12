@@ -55,7 +55,8 @@ function world(stage = "ready") {
     pluginId: "thruline",
     sdk: {
       projects: {
-        list: async () => [{ id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git" }] as never,
+        list: async () =>
+          [{ id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git", sources: [{ isDefault: true, hostId: "host_1" }] }] as never,
       },
       threads: {
         get: async ({ threadId }: { threadId: string }) => threads.find((t) => t.id === threadId)!,
@@ -130,6 +131,10 @@ describe("approve design", () => {
       pluginMetadata: { role: "build", repo: "me/app", issue: 1 },
     });
     expect(w.spawns[0].prompt).toContain("Build thread for me/app#1");
+    expect(w.spawns[0]).toMatchObject({
+      providerId: "claude-code",
+      environment: { machine: { type: "existing", hostId: "host_1" } },
+    });
     expect(w.spawns[0].prompt).toContain("Closes #1");
     expect(w.sent).toEqual([]);
     expect(w.stageNow()).toBe("building");
