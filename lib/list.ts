@@ -110,13 +110,19 @@ export type Action =
 
 export interface Need {
   id: string;
+  /** What the action sits beside: a sub-issue's ID, or the issue's own. */
+  of: string;
   /** The issue, and the subtask when the issue has more than one. */
   name: string;
   action: Action;
   reason: string;
+  /** The graph says all there is to the reason. */
+  routine?: boolean;
 }
 
-function threadNeed(threads: ListThread[]): Pick<Need, "action" | "reason"> | null {
+type Found = Pick<Need, "action" | "reason" | "routine">;
+
+function threadNeed(threads: ListThread[]): Found | null {
   for (const [state, says] of [["waiting", "is waiting on you"], ["failed", "failed"]] as const) {
     const thread = threads.find((candidate) => candidate.state === state);
     if (thread) {
@@ -131,14 +137,23 @@ export function askingAbout(blocker: string | null, asking: string | null | unde
   return blocker && asking && (blocker === QUESTION || blocker.startsWith("Design")) ? asking : null;
 }
 
-/** What one unit of work needs from the user. */
-export function subtaskNeed(subtask: Subtask, issue: string): Pick<Need, "action" | "reason"> | null {
-  const { stage, approved, threads, pr, blocker } = subtask;
+const approveAction = (id: string, issue: string): Action =>
+  id === issue ? { kind: "approve" } : { kind: "approve", subtask: id };
+
+/** A design in Ready is offered for approval, whatever else needs the user. */
+function approval({ id, stage, approved }: Pick<Subtask, "id" | "stage" | "approved">, issue: string): Found | null {
+  if (stage !== "ready" || approved) return null;
+  return { action: approveAction(id, issue), reason: "Design is ready", routine: true };
+}
+
+/** What one unit of work needs from the user most. */
+export function subtaskNeed(subtask: Subtask, issue: string): Found | null {
+  const { stage, threads, pr, blocker } = subtask;
   if (stage === "done") return null;
   const waiting = threadNeed(threads);
   if (waiting) return waiting;
-  const approve: Action = subtask.id === issue ? { kind: "approve" } : { kind: "approve", subtask: subtask.id };
-  if (stage === "ready" && !approved) return { action: approve, reason: "Design is ready" };
+  const ready = approval(subtask, issue);
+  if (ready) return ready;
 
   const open = pr && pr.state !== "merged" ? pr : null;
   const openPr: Action | null = open ? { kind: "pr", url: open.url } : null;
@@ -153,26 +168,25 @@ export function subtaskNeed(subtask: Subtask, issue: string): Pick<Need, "action
     if (open && openPr && /^Fork PR|^Unreviewed|^Checks failed|^Bot comments|blocking reviews$/.test(blocker)) {
       return { action: openPr, reason: `PR #${open.number}: ${blocker}` };
     }
-    if (/^Design (change|check)/.test(blocker)) return { action: approve, reason: blocker };
+    if (/^Design (change|check)/.test(blocker)) return { action: approveAction(subtask.id, issue), reason: blocker };
     const role = blocker.startsWith("Review") ? "review" : blocker.startsWith("Design") ? "design"
       : /^Lead|^Question/.test(blocker) ? "lead" : "build";
     return { action: openThread(role), reason: blocker };
   }
   // Outside Your review, a working thread is still dealing with the pull request.
   if (open && openPr && (stage === "review" || !threads.some((thread) => thread.state === "working"))) {
-    if (!subtask.handled && open.mergeable === "conflicting") {
-      return { action: openPr, reason: `PR #${open.number} has merge conflicts` };
-    }
-    if (!subtask.handled && open.checks === "failing") return { action: openPr, reason: `PR #${open.number} has failing checks` };
-    if (!subtask.handled && open.changesRequested) return { action: openPr, reason: `PR #${open.number} has requested changes` };
-    if (stage === "review") return { action: openPr, reason: `PR #${open.number} needs your review` };
+    const says = (what: string): Found => ({ action: openPr, reason: `PR #${open.number} ${what}`, routine: true });
+    if (!subtask.handled && open.mergeable === "conflicting") return says("has merge conflicts");
+    if (!subtask.handled && open.checks === "failing") return says("has failing checks");
+    if (!subtask.handled && open.changesRequested) return says("has requested changes");
+    if (stage === "review") return says("needs your review");
   }
   if (stage === "review" && !pr) return { action: openThread("build"), reason: "Ready for your review" };
   return null;
 }
 
 /** What the issue itself needs, apart from its subtasks. */
-function issueNeed(row: IssueRow): Pick<Need, "action" | "reason"> | null {
+function issueNeed(row: IssueRow): Found | null {
   if (!row.blocker) return null;
   const lead = row.threads.find((thread) => thread.role === "lead");
   // A sub-issue closed without being done is settled on GitHub.
@@ -187,13 +201,16 @@ function issueNeed(row: IssueRow): Pick<Need, "action" | "reason"> | null {
 export function needsYou(rows: IssueRow[]): Need[] {
   return rows.flatMap((row) => {
     if (row.stage === "done") return [];
-    const own = threadNeed(row.threads) ?? issueNeed(row);
+    const at = (of: string, name: string, ...found: Array<Found | null>): Need[] =>
+      found.flatMap((need) => (need ? [{ id: row.id, of, name, ...need }] : []));
+    // An issue without sub-issues is approved on its one subtask.
+    const split = !row.subtasks.some((subtask) => subtask.id === row.id);
     return [
-      ...(own ? [{ id: row.id, name: row.title, ...own }] : []),
+      ...at(row.id, row.title, split ? approval(row, row.id) : null, threadNeed(row.threads) ?? issueNeed(row)),
       ...row.subtasks.flatMap((subtask) => {
-        const need = subtaskNeed(subtask, row.id);
+        const ready = approval(subtask, row.id);
         const name = row.subtasks.length > 1 ? `${row.title} › ${subtask.name}` : row.title;
-        return need ? [{ id: row.id, name, ...need }] : [];
+        return at(subtask.id, name, ready, ready ? threadNeed(subtask.threads) : subtaskNeed(subtask, row.id));
       }),
     ];
   });

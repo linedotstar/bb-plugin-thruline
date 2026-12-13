@@ -167,10 +167,6 @@ export const rpcContract = defineRpcContract({
     input: z.object({ repo: repoName, id: issueId, target: issueId }),
     output: ok,
   },
-  move: {
-    input: z.object({ repo: repoName, id: issueId, stage: z.enum(OPEN_STAGES) }),
-    output: ok,
-  },
 });
 
 interface Row {
@@ -634,11 +630,6 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       async approveSubtask({ repo, parent, id }) {
         await requireProject(repo);
         await flow.approveSubtask(repo, parent, id);
-        return { ok: true as const };
-      },
-      async move({ repo, id, stage }) {
-        await requireProject(repo);
-        await flow.move(repo, id, stage);
         return { ok: true as const };
       },
       async reorder({ repo, id, target }) {

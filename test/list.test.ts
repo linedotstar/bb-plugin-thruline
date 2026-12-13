@@ -25,6 +25,18 @@ describe("needs you", () => {
     expect(rowStatus(row({ stage: "ready", approved: true, waiting: "Waits on #4" })).label).toBe("Waits on #4");
   });
 
+  it("offers approval in Ready even when a thread needs you", () => {
+    expect(need({ stage: "ready", threads: [thread("failed", "design")] })).toEqual([
+      { action: { kind: "approve" }, reason: "Design is ready" },
+      { action: { kind: "thread", threadId: "thr_design" }, reason: "Design thread failed" },
+    ]);
+    const split = { ...row({ stage: "ready" }), subtasks: [work({ id: "5", stage: "ready" })] };
+    expect(needsYou([split])).toMatchObject([
+      { of: "1", action: { kind: "approve" } },
+      { of: "5", action: { kind: "approve", subtask: "5" } },
+    ]);
+  });
+
   it("names the pull request that is waiting", () => {
     const open = { kind: "pr", url: "pr-url" };
     expect(need({ stage: "review", pr: pr() })).toEqual([{ action: open, reason: "PR #9 needs your review" }]);

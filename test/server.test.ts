@@ -189,16 +189,16 @@ describe("promote and attach", () => {
   });
 });
 
-describe("moving cards", () => {
+describe("changing cards", () => {
   it("swaps the stage label and keeps other labels", async () => {
-    const { gh, call } = await setup([open(1, ["bug", "thruline:talking"])]);
-    await call("move", { repo: "me/app", id: "1", stage: "ready" });
+    const { gh, harness } = await setup([open(1, ["bug", "thruline:talking"])]);
+    await harness.behavior.runCli(["ready", "1"], { projectId: "proj_1" });
     expect(gh.issues[0]!.labels).toEqual(["bug", "thruline:ready"]);
   });
 
   it("refuses repositories outside bb's projects", async () => {
     const { gh, call } = await setup();
-    await expect(call("move", { repo: "someone/else", id: "1", stage: "ready" })).rejects.toThrow("does not belong");
+    await expect(call("reorder", { repo: "someone/else", id: "1", target: "2" })).rejects.toThrow("does not belong");
     expect(gh.calls).toEqual([]);
   });
 });
@@ -346,22 +346,23 @@ describe("reading GitHub from the store", () => {
   });
 
   it("shows a write on the next read, one made during a sync too", async () => {
-    const { board, call, state } = await setup([open(1, ["thruline:talking"])]);
+    const { board, harness, state } = await setup([open(1, ["thruline:talking"]), open(2, ["thruline:talking"])]);
+    const ready = (id: string) => harness.behavior.runCli(["ready", id], { projectId: "proj_1" });
     await board();
-    await call("move", { repo: "me/app", id: "1", stage: "ready" });
-    expect(stages(await board())).toEqual(["ready"]);
+    await ready("1");
+    expect(stages(await board())).toEqual(["ready", "talking"]);
 
     let release!: () => void;
     state.hold = { area: "pr", until: new Promise<void>((resolve) => { release = resolve; }) };
     const reading = board(true);
     // Long enough for the sync to have read the issues as they were.
     await new Promise((resolve) => setTimeout(resolve, 10));
-    await call("move", { repo: "me/app", id: "1", stage: "building" });
+    await ready("2");
     const next = board();
     state.hold = null;
     release();
-    expect(stages(await next)).toEqual(["building"]);
-    expect(stages(await reading)).toEqual(["building"]);
+    expect(stages(await next)).toEqual(["ready", "ready"]);
+    expect(stages(await reading)).toEqual(["ready", "ready"]);
   });
 
   it("lets an action see a change made on GitHub since the last read", async () => {

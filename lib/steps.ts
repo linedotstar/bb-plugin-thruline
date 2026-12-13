@@ -1,7 +1,7 @@
-// The flow drawn under each open row: its steps, where each stands and what it opens.
+// The flow drawn under each row: its steps, where each stands and what it opens.
 import type { Role, ThreadState } from "./board";
 import { QUESTION, WAITING_ON_DESIGN } from "./labels";
-import { askingAbout, subtaskNeed, type IssueRow, type ListThread, type Subtask } from "./list";
+import { askingAbout, subtaskNeed, type IssueRow, type ListThread, type Need, type Subtask } from "./list";
 
 export type StepKind = "issue" | "design" | "lead" | "build" | "review" | "pr" | "prs";
 export type StepState = "done" | "working" | "waiting" | "blocked" | "pending" | "unneeded";
@@ -162,17 +162,21 @@ const step = (kind: StepKind, label: string, standing: Standing): Step => ({ kin
 export function rowSteps(row: IssueRow): Step[] {
   const issue: Target = { kind: "url", url: row.url };
   const split = isSplit(row);
+  const finished = row.stage === "done";
   const work = row.subtasks[0]!;
   const threads = split ? row.threads : work.threads;
   const blocker = split ? row.blocker : work.blocker;
+  const opened = step("issue", "Issue", { state: "done", note: finished ? "closed" : "open", target: issue });
+  if (finished && !split) return [opened, ...finishedSteps(work, row.id)];
   // Without a Lead the card was moved past Ready by hand. A Lead that is gone still counts.
   const byHand = !split && (row.stage === "building" || row.stage === "review") &&
     !threads.some((thread) => thread.role === "lead") && !(blocker && /^Lead|^Question/.test(blocker));
-  const design: Standing = row.stage === "talking" ? designing(threads, null, null)
+  const design: Standing = finished ? approved(threads)
+    : row.stage === "talking" ? designing(threads, null, null)
     : row.stage === "ready" && !row.approved ? awaitingApproval(threads)
     : consulted(work, threads) ?? (byHand ? { ...approved(threads), state: "unneeded", note: "not needed" }
     : approved(threads));
-  const start = [step("issue", "Issue", { state: "done", note: "open", target: issue }), step("design", "Design", design)];
+  const start = [opened, step("design", "Design", design)];
 
   if (!split) {
     const own = blocker && !isReviewBlocker(blocker) && !isDesignBlocker(blocker) ? blocker : null;
@@ -193,8 +197,8 @@ export function rowSteps(row: IssueRow): Step[] {
   const lead = following(row.threads, "lead");
   const target = toThread(lead.latest);
   const opens = opening(row.blocker, row.asking, lead.latest);
-  const leading: Standing = problem("Lead", lead.waiting, lead.failed, row.blocker, opens) ??
-    (all ? { state: "done", note: "done", target }
+  const leading: Standing = (finished ? null : problem("Lead", lead.waiting, lead.failed, row.blocker, opens)) ??
+    (all || finished ? { state: "done", note: "done", target }
       : lead.working ? { state: "working", note: "working", target: toThread(lead.working) }
       : { state: "pending", note: row.waiting ?? (row.approved ? "starting" : lead.latest ? "idle" : "pending"), target });
   return [
@@ -202,7 +206,7 @@ export function rowSteps(row: IssueRow): Step[] {
     { ...step("lead", "Lead", leading), ...whenNarrow(row) },
     {
       ...step("prs", "PRs", {
-        state: all ? "done" : "pending",
+        state: all ? "done" : finished ? "unneeded" : "pending",
         note: `${merged} of ${row.subtasks.length} merged`,
         target: issue,
       }),
@@ -211,24 +215,29 @@ export function rowSteps(row: IssueRow): Step[] {
   ];
 }
 
+const unitSteps = (design: Standing, build: Standing, review: Standing, pr: Standing): Step[] => [
+  step("design", "Design", design),
+  step("build", "Build", build),
+  step("review", "Review", review),
+  step("pr", "PR", pr),
+];
+
+/** Work that is over has nothing pending, whether or not its pull request is still listed. */
+function finishedSteps(work: Subtask, issue: string): Step[] {
+  const { threads } = work;
+  const latest = (role: Role) => toThread(following(threads, role).latest);
+  const pr = pullRequest(work, issue);
+  if (work.pr?.state === "merged") {
+    return unitSteps(approved(threads), { state: "done", note: "done", target: latest("build") }, reviewing(work), pr);
+  }
+  const unneeded = (target: Target | null): Standing => ({ state: "unneeded", note: "not needed", target });
+  return unitSteps(unneeded(latest("design")), unneeded(latest("build")), unneeded(latest("review")), unneeded(pr.target));
+}
+
 export function subtaskSteps(row: IssueRow, work: Subtask): Step[] {
   const { stage, threads, blocker, waiting } = work;
-  const flow = (design: Standing, build: Standing, review: Standing, pr: Standing): Step[] => [
-    step("design", "Design", design),
-    step("build", "Build", build),
-    step("review", "Review", review),
-    step("pr", "PR", pr),
-  ];
-  const latest = (role: Role) => toThread(following(threads, role).latest);
-
-  if (stage === "done") {
-    const pr = pullRequest(work, row.id);
-    if (work.pr?.state === "merged") {
-      return flow(approved(threads), { state: "done", note: "done", target: latest("build") }, reviewing(work), pr);
-    }
-    const unneeded = (target: Target | null): Standing => ({ state: "unneeded", note: "not needed", target });
-    return flow(unneeded(latest("design")), unneeded(latest("build")), unneeded(latest("review")), unneeded(pr.target));
-  }
+  // A sub-issue left open under a closed issue is over too.
+  if (stage === "done" || row.stage === "done") return finishedSteps(work, row.id);
 
   const talking = stage === "talking";
   const design: Standing = talking
@@ -245,5 +254,17 @@ export function subtaskSteps(row: IssueRow, work: Subtask): Step[] {
     leads: row.threads,
     ownsLead: false,
   });
-  return flow(design, build, reviewing(work), pullRequest(work, row.id));
+  return unitSteps(design, build, reviewing(work), pullRequest(work, row.id));
+}
+
+/** The text under an action: null when the graph beside it already says why. */
+export function detail(need: Need, steps: Step[]): string | null {
+  if (need.routine) return null;
+  const { action, reason } = need;
+  const shown = steps.some(({ note, target }) =>
+    reason === QUESTION
+      ? note === "question"
+      : note === "waiting on you" && action.kind === "thread" && target?.kind === "thread" &&
+        target.threadId === action.threadId);
+  return shown ? null : reason;
 }
