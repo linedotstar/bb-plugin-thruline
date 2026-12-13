@@ -11,7 +11,9 @@ import {
   needsYou, progress, rowOf, rowStatus, subtaskStatus,
   type IssueRow, type ListThread, type Need, type Subtask,
 } from "./lib/list";
+import { isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 
 const PANEL = "board";
@@ -265,7 +267,103 @@ function Toggle({ open, onToggle, children }: { open: boolean; onToggle: () => v
   );
 }
 
-function SubtaskItem({ subtask }: { subtask: Subtask }) {
+const stepIcons: Record<StepKind, string> = {
+  issue: "Target",
+  design: "Edit",
+  lead: "Pin",
+  build: "Toolbox",
+  review: "Eye",
+  pr: "GitPullRequest",
+  prs: "GitPullRequest",
+};
+// The host has no brand colour; its timeline accent stands in for it.
+const stepLooks: Record<StepState, { title: string; circle: string; mark: string; markColor: string }> = {
+  done: { title: "done", circle: "border-success bg-success text-background", mark: "✓", markColor: "text-success" },
+  working: {
+    title: "working",
+    circle: "border-timeline-accent text-timeline-accent ring-4 ring-timeline-accent/25",
+    mark: "●",
+    markColor: "text-timeline-accent",
+  },
+  waiting: { title: "waiting on you", circle: "border-warning bg-warning text-background", mark: "!", markColor: "text-warning" },
+  blocked: { title: "blocked", circle: "border-destructive text-destructive", mark: "✕", markColor: "text-destructive" },
+  pending: { title: "pending", circle: "border-dashed border-muted-foreground text-muted-foreground", mark: "", markColor: "" },
+  unneeded: { title: "not needed", circle: "border-muted-foreground text-muted-foreground", mark: "–", markColor: "text-muted-foreground" },
+};
+
+// One step's circle and text, as a link, a button or neither.
+function StepMark({ step }: { step: Step }) {
+  const navigate = useBbNavigate();
+  const { title, circle, mark, markColor } = stepLooks[step.state];
+  const description = [`${step.label}: ${title}`, ...(step.note === title ? [] : [step.note])].join(", ");
+  const className = `flex w-full flex-col items-center text-center ${step.state === "unneeded" ? "opacity-40" : ""}`;
+  const shared = { title: description, "aria-label": description };
+  const body = (
+    <>
+      <span className={`relative flex size-7 items-center justify-center rounded-full border-2 ${circle}`}>
+        <Icon name={stepIcons[step.kind]} className="size-3.5" />
+        {mark ? (
+          <span
+            className={`absolute -right-1.5 -top-1.5 flex size-3.5 items-center justify-center rounded-full border border-current bg-card text-[9px] font-bold leading-none ${markColor}`}
+          >
+            {mark}
+          </span>
+        ) : null}
+      </span>
+      <span className="mt-1.5 text-xs @max-xs:hidden">{step.label}</span>
+      <span className="max-w-full break-words px-0.5 text-[11px] leading-tight text-muted-foreground @max-xs:hidden">
+        {step.note}
+      </span>
+      {step.short ? <span className="mt-1.5 hidden text-[11px] text-muted-foreground @max-xs:block">{step.short}</span> : null}
+    </>
+  );
+  const { target } = step;
+  if (!target) {
+    return (
+      <span role="img" className={className} {...shared}>
+        {body}
+      </span>
+    );
+  }
+  return target.kind === "url" ? (
+    <a href={target.url} target="_blank" rel="noreferrer" draggable={false} className={`${className} cursor-pointer`} {...shared}>
+      {body}
+    </a>
+  ) : (
+    <button type="button" className={`${className} cursor-pointer`} onClick={() => navigate.toThread(target.threadId)} {...shared}>
+      {body}
+    </button>
+  );
+}
+
+// The steps share the width evenly; text goes when there is no room for it.
+function Flow({ name, steps }: { name: string; steps: Step[] }) {
+  return (
+    <div className="@container max-w-[640px]">
+      <ol aria-label={`Flow of ${name}`} className="flex items-start py-1.5">
+        {steps.map((step, index) => (
+          <li key={step.kind} className="relative min-w-0 flex-1">
+            {index > 0 ? (
+              // Solid once the step before is passed.
+              <span
+                aria-hidden
+                className={`absolute left-[calc(-50%+1.25rem)] right-[calc(50%+1.25rem)] top-[13px] border-t-2 ${
+                  steps.slice(0, index).reverse().find((before) => before.state !== "unneeded")?.state === "done"
+                    ? "border-success"
+                    : "border-dashed border-border"
+                }`}
+              />
+            ) : null}
+            <StepMark step={step} />
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+// `steps` is null under Done, which shows words instead.
+function SubtaskItem({ subtask, steps }: { subtask: Subtask; steps: Step[] | null }) {
   const [open, setOpen] = useState(false);
   return (
     <li className="space-y-2 border-l border-border pl-3">
@@ -273,9 +371,14 @@ function SubtaskItem({ subtask }: { subtask: Subtask }) {
         <Toggle open={open} onToggle={() => setOpen(!open)}>
           {subtask.name}
         </Toggle>
-        <StatusBadge status={subtaskStatus(subtask)} />
-        {subtask.pr ? <LinkChip href={subtask.pr.url}>{prLabel(subtask.pr)}</LinkChip> : null}
+        {steps ? null : (
+          <>
+            <StatusBadge status={subtaskStatus(subtask)} />
+            {subtask.pr ? <LinkChip href={subtask.pr.url}>{prLabel(subtask.pr)}</LinkChip> : null}
+          </>
+        )}
       </div>
+      {steps ? <Flow name={`#${subtask.number}`} steps={steps} /> : null}
       {open ? <Threads threads={subtask.threads} /> : null}
     </li>
   );
@@ -365,7 +468,9 @@ function IssueItem({
 }) {
   const [open, setOpen] = useState(false);
   const [over, setOver] = useState(false);
-  const single = row.subtasks.length === 1 ? row.subtasks[0]! : null;
+  // Open rows show their flow; Done rows say it in words.
+  const flowing = row.stage !== "done";
+  const single = row.subtasks.length === 1 && !(flowing && isSplit(row)) ? row.subtasks[0]! : null;
   const counted = progress(row);
   const needs = needsYou([row]);
   const offers = (kind: Need["action"]["kind"]) => needs.some((need) => need.action.kind === kind);
@@ -400,12 +505,16 @@ function IssueItem({
         <Toggle open={open} onToggle={() => setOpen(!open)}>
           <span className="text-muted-foreground">#{row.number}</span> {row.title}
         </Toggle>
-        <span className="text-xs text-muted-foreground">
-          {STAGE_TITLES[row.stage]}
-          {counted ? ` · ${counted}` : ""}
-        </span>
-        {needs.length === 0 ? <StatusBadge status={rowStatus(row)} /> : null}
-        {single?.pr && !offers("pr") ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
+        {flowing ? null : (
+          <>
+            <span className="text-xs text-muted-foreground">
+              {STAGE_TITLES[row.stage]}
+              {counted ? ` · ${counted}` : ""}
+            </span>
+            {needs.length === 0 ? <StatusBadge status={rowStatus(row)} /> : null}
+            {single?.pr && !offers("pr") ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
+          </>
+        )}
         {ordering ? (
           <div className="flex gap-1">
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
@@ -424,6 +533,7 @@ function IssueItem({
           </div>
         ) : null}
       </div>
+      {flowing ? <Flow name={`#${row.number}`} steps={rowSteps(row)} /> : null}
       {needs.length > 0 ? (
         <ul aria-label={`#${row.number} is waiting on you`} className="space-y-1">
           {needs.map((need, index) => (
@@ -442,7 +552,7 @@ function IssueItem({
       {!single ? (
         <ul className="space-y-2">
           {row.subtasks.map((subtask) => (
-            <SubtaskItem key={subtask.number} subtask={subtask} />
+            <SubtaskItem key={subtask.number} subtask={subtask} steps={flowing ? subtaskSteps(row, subtask) : null} />
           ))}
         </ul>
       ) : null}
