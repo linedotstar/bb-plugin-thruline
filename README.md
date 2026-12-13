@@ -9,13 +9,13 @@ The design is in [docs/design.md](docs/design.md).
 - A **Thruline** page with one list per project: Queue, Inbox and Done (below).
 - Turn a tracked thread into a new issue, attach it to an open one, or dismiss it. A thread can file
   and attach for itself (below).
-- Each open row, and each of its sub-issues, shows its flow of work under the title: Issue, Design, Build,
-  Review and PR, or Issue, Design, Lead and PRs for a split issue. A step's icon says which it is; its
-  colour, line and corner mark say where it stands. Clicking a step opens its thread, issue or pull
-  request. In a narrow window only the circles and the merged count are left. Done rows say it in words.
-  Expanding it shows each thread, labelled by role (Lead, Design, Build, Review or Helper) with what it is
-  doing. You pick the role when attaching a thread; child threads are helpers.
-- Change an issue's stage from its expanded row. Closing an issue moves it to Done.
+- Each open row shows its flow of work under the title: Issue, Design, Build, Review and PR, or Issue,
+  Design, Lead and PRs for a split issue, whose sub-issues have their own Design, Build, Review and PR. A
+  step's icon says which it is; its colour, line and corner mark say where it stands. Clicking a step opens
+  its thread, issue or pull request, and the title opens the issue. In a narrow window only the circles
+  and the merged count are left. Done rows say it in words until expanded. You pick a thread's role when
+  attaching it; child threads are helpers.
+- Code moves an issue through its stages. Closing an issue moves it to Done.
 
 - A Lead thread drives each approved issue, and each pull request has its own Build and Review threads (below).
 - Every commit is reviewed before it is pushed: no pull request opens, and none gets a new commit, until it passes.
@@ -41,9 +41,11 @@ an issue filed with `gh issue create` lands in the Inbox, where `attach` or **At
 
 ## The list
 
-1. **Queue**: open issues in priority order. A row waiting on you is highlighted, with the reason and
-   its action (Approve design, Open PR, Open thread), and keeps its place. Drag a row, or use its
-   arrows, to reorder. New issues go to the bottom.
+1. **Queue**: open issues in priority order. A row waiting on you is highlighted and keeps its place,
+   with its action (Approve design, Open PR, Open thread) to the right of the graph of the issue or
+   sub-issue it concerns. Text under the button says what the graph cannot, such as why a thread failed.
+   A Ready design that is not approved always offers **Approve design**. Drag a row, or use its arrows,
+   to reorder. New issues go to the bottom.
 2. **Inbox**: tracked threads with no issue, open issues with no stage (below), then recent untracked threads.
 3. **Done**: closed issues, collapsed.
 

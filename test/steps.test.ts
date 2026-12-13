@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Role, ThreadState } from "../lib/board";
 import type { PullRequest } from "../lib/codehost";
-import { rowOf, type IssueRow, type ListThread, type Subtask } from "../lib/list";
-import { isSplit, rowSteps, subtaskSteps, type Step, type StepKind } from "../lib/steps";
+import { needsYou, rowOf, type IssueRow, type ListThread, type Subtask } from "../lib/list";
+import { detail, isSplit, rowSteps, subtaskSteps, type Step, type StepKind } from "../lib/steps";
 
 const pr = (patch: Partial<PullRequest> = {}): PullRequest => ({
   number: 9, url: "pr-url", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false,
@@ -225,5 +225,50 @@ describe("questions and the Design thread", () => {
     expect(at(steps(gone), "design")).toMatchObject({ state: "blocked", target: to("thr_asking") });
     expect(at(steps(waiting), "design")).toMatchObject({ note: "clarifying", target: to("thr_asking") });
     expect(at(steps({ stage: "talking", ...waiting }), "design")).toMatchObject({ note: "clarifying" });
+  });
+});
+
+describe("finished work", () => {
+  const unlisted = ["design unneeded: not needed", "build unneeded: not needed", "review unneeded: not needed", "pr unneeded: not needed"];
+
+  it("is closed and has nothing pending without a listed pull request", () => {
+    expect(summary(rowSteps(row({ stage: "done", threads: [] })))).toEqual(["issue done: closed", ...unlisted]);
+    expect(summary(rowSteps(row({ stage: "done", pr: pr({ state: "merged" }) })))).toEqual([
+      "issue done: closed", "design done: approved", "build done: done", "review done: done", "pr done: merged",
+    ]);
+  });
+
+  it("has nothing pending on a split issue, nor on a sub-issue left open", () => {
+    const left = part({ id: "3", threads: [thread("build", "failed")], blocker: "Build stalled" });
+    const closed = split([part({ stage: "done" }), left], { stage: "done", blocker: "Lead stalled" });
+    expect(summary(rowSteps(closed))).toEqual([
+      "issue done: closed", "design done: approved", "lead done: done", "prs unneeded: 1 of 2 merged",
+    ]);
+    expect(summary(subtaskSteps(closed, left))).toEqual(unlisted);
+  });
+});
+
+describe("the text under an action", () => {
+  const texts = (patch: Partial<Subtask>) => {
+    const found = row(patch);
+    return needsYou([found]).map((need) => [need.action.kind, detail(need, rowSteps(found))]);
+  };
+
+  it("is left out where the graph says it", () => {
+    expect(texts({ stage: "ready", threads: [] })).toEqual([["approve", null]]);
+    expect(texts({ stage: "review", pr: pr() })).toEqual([["pr", null]]);
+    expect(texts({ stage: "review", pr: pr({ checks: "failing" }) })).toEqual([["pr", null]]);
+    expect(texts({ threads: [thread("build", "waiting")] })).toEqual([["thread", null]]);
+    expect(texts({ blocker: "Question for you", threads: [thread("lead")] })).toEqual([["thread", null]]);
+  });
+
+  it("says what the graph cannot", () => {
+    expect(texts({ threads: [thread("build", "failed")] })).toEqual([["thread", "Build thread failed"]]);
+    expect(texts({ threads: [thread("helper", "waiting")] })).toEqual([["thread", "Helper thread is waiting on you"]]);
+    expect(texts({ stage: "ready", approved: true, threads: [], blocker: "Build could not start, retrying: x" }))
+      .toEqual([["issue", "Build could not start, retrying: x"]]);
+    // Design shows "approve" in Ready, not that its thread is waiting.
+    expect(texts({ stage: "ready", threads: [thread("design", "waiting")] }))
+      .toEqual([["approve", null], ["thread", "Design thread is waiting on you"]]);
   });
 });

@@ -5,7 +5,7 @@
 // has none, and each has its own Build thread, reviews and pull request. All
 // the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { STAGE_TITLES, type OpenStage, type ThreadState } from "./board";
+import { STAGE_TITLES, type ThreadState } from "./board";
 import type { githubCodeHost, PrComment, PullRequest } from "./codehost";
 import type { githubTracker, IssueData } from "./tracker";
 import type { createQueue, Approval } from "./queue";
@@ -739,15 +739,6 @@ export function createFlow({
       .catch((error) => bb.log.warn(`${keyOf(repo, parent)} not advanced yet: ${String(error)}`));
   }
 
-  /** Moves a card by hand. Leaving Ready withdraws an approval that has not started. */
-  async function move(repo: string, id: string, stage: OpenStage): Promise<void> {
-    await serial(repo, id, async () => {
-      await tracker.setStage(repo, id, stage);
-      if (stage !== "ready" && queue.unapprove(repo, id)) errors.delete(keyOf(repo, id));
-      changed();
-    });
-  }
-
   /** Acts on a recorded verdict. Left unapplied when this throws, so the next check retries. */
   async function apply({ repo, issue: id, sha }: ReviewRow, pr: PullRequest | undefined): Promise<void> {
     const review = reviewRow(repo, id, sha);
@@ -1164,7 +1155,7 @@ export function createFlow({
   }
 
   return {
-    ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, move, submit, verdict, reply, reviewPassed, check,
+    ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, submit, verdict, reply, reviewPassed, check,
     cardBlocker, handles, sendRole, adoptBuild, liveBuild, serial,
     lead,
   };

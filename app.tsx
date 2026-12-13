@@ -4,15 +4,15 @@ import type { DragEvent, FormEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { Card, ThreadRef, rpcContract } from "./server";
 import {
-  LINK_ROLES, OPEN_STAGES, ROLE_TITLES, STAGE_TITLES, cardStatus,
-  type LinkRole, type OpenStage, type Status, type ThreadState, type Tone,
+  LINK_ROLES, ROLE_TITLES, STAGE_TITLES, cardStatus,
+  type LinkRole, type Status, type ThreadState, type Tone,
 } from "./lib/board";
 import type { PullRequest } from "./lib/codehost";
 import {
   NO_PROJECT, age, inProject, needsYou, progress, projectGroups, projectsOf, rowOf, rowStatus, subtaskStatus,
-  type IssueRow, type ListThread, type Need, type Subtask,
+  type IssueRow, type Need, type Subtask,
 } from "./lib/list";
-import { isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
+import { detail, isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
 import type { Blocked } from "./lib/tracker";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -120,15 +120,6 @@ function LinkChip({ href, children }: { href: string; children: ReactNode }) {
 }
 
 const prLabel = (pr: PullRequest) => `PR #${pr.number} ${pr.state}`;
-
-// With several threads in one role, the chips are numbered to tell them apart.
-function roleLabels(threads: ListThread[]): string[] {
-  return threads.map((thread, index) => {
-    const same = threads.filter((other) => other.role === thread.role).length;
-    const position = threads.slice(0, index + 1).filter((other) => other.role === thread.role).length;
-    return same > 1 ? `${ROLE_TITLES[thread.role]} ${position}` : ROLE_TITLES[thread.role];
-  });
-}
 
 const cardClass = "space-y-2 rounded-lg border border-border bg-card p-3 text-sm";
 
@@ -277,31 +268,6 @@ function ImportCard({ issue, repo, projectId, act }: {
   );
 }
 
-// What a thread is doing, one line each.
-function Threads({ threads }: { threads: ListThread[] }) {
-  const navigate = useBbNavigate();
-  const labels = roleLabels(threads);
-  if (threads.length === 0) return <p className="text-xs text-muted-foreground">No threads.</p>;
-  return (
-    <ul className="space-y-1">
-      {threads.map((thread, index) => (
-        <li key={thread.threadId}>
-          <button
-            type="button"
-            className="flex w-full items-center gap-2 text-left text-xs hover:underline"
-            onClick={() => navigate.toThread(thread.threadId)}
-          >
-            <Dot className={dotClass[thread.state]} />
-            <span className="shrink-0 font-medium">{labels[index]}</span>
-            <span className="shrink-0 text-muted-foreground">{stateTitles[thread.state]}</span>
-            <span className="min-w-0 truncate text-muted-foreground">{thread.title}</span>
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
 function Toggle({ open, onToggle, children }: { open: boolean; onToggle: () => void; children: ReactNode }) {
   return (
     <button type="button" className="min-w-0 flex-1 basis-48 text-left font-medium" aria-expanded={open} onClick={onToggle}>
@@ -385,7 +351,7 @@ function StepMark({ step }: { step: Step }) {
 // The steps share the width evenly; text goes when there is no room for it.
 function Flow({ name, steps }: { name: string; steps: Step[] }) {
   return (
-    <div className="@container max-w-[640px]">
+    <div className="@container min-w-0 max-w-[640px] flex-1">
       <ol aria-label={`Flow of ${name}`} className="flex items-start py-1.5">
         {steps.map((step, index) => (
           <li key={step.kind} className="relative min-w-0 flex-1">
@@ -468,25 +434,21 @@ function BlockedBadge({ blocked: { by, unread } }: { blocked: Blocked }) {
   );
 }
 
-// `steps` is null under Done, which shows words instead.
-function SubtaskItem({ subtask, steps }: { subtask: Subtask; steps: Step[] | null }) {
-  const [open, setOpen] = useState(false);
+// `flow` is the graph, which a Done row shows only once expanded.
+function SubtaskItem({ subtask, done, flow }: { subtask: Subtask; done: boolean; flow: ReactNode }) {
   return (
     <li data-issue={subtask.url} className={`space-y-2 border-l border-border pl-3 ${hotClass}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <Toggle open={open} onToggle={() => setOpen(!open)}>
-          {subtask.name}
-        </Toggle>
+        <span className="min-w-0 flex-1 basis-48 font-medium">{subtask.name}</span>
         {subtask.blocked ? <BlockedBadge blocked={subtask.blocked} /> : null}
-        {steps ? null : (
+        {done ? (
           <>
             <StatusBadge status={subtaskStatus(subtask)} />
             {subtask.pr ? <LinkChip href={subtask.pr.url}>{prLabel(subtask.pr)}</LinkChip> : null}
           </>
-        )}
+        ) : null}
       </div>
-      {steps ? <Flow name={`#${subtask.id}`} steps={steps} /> : null}
-      {open ? <Threads threads={subtask.threads} /> : null}
+      {flow}
     </li>
   );
 }
@@ -518,34 +480,39 @@ function ApproveButton({ id, projectId, act, repo, subtask }: {
   );
 }
 
-// Why a row is waiting on you, and what to do about it.
-function NeedLine({ need, row, projectId, repo, act }: {
-  need: Need;
+// What waits on you about one issue or subtask.
+function Actions({ needs, steps, row, projectId, repo, act }: {
+  needs: Need[];
+  steps: Step[];
   row: IssueRow;
   projectId: string;
   repo: string;
   act: Act;
 }) {
   const navigate = useBbNavigate();
-  const { action } = need;
   return (
-    <li className="flex flex-wrap items-center gap-2">
-      <p className="min-w-0 flex-1 text-xs">
-        {row.subtasks.length > 1 ? `${need.name}: ` : ""}
-        {need.reason}
-      </p>
-      {action.kind === "approve" ? (
-        <ApproveButton id={need.id} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />
-      ) : action.kind === "thread" ? (
-        <Button size="sm" variant="outline" onClick={() => navigate.toThread(action.threadId)}>
-          Open thread
-        </Button>
-      ) : (
-        <LinkChip href={action.kind === "pr" ? action.url : row.url}>
-          {action.kind === "pr" ? "Open PR" : "Open issue"}
-        </LinkChip>
-      )}
-    </li>
+    <ul aria-label={`${needs[0]!.name} is waiting on you`} className="flex max-w-40 shrink-0 flex-col items-center gap-2 pt-1">
+      {needs.map((need) => {
+        const { action } = need;
+        const why = detail(need, steps);
+        return (
+          <li key={`${action.kind} ${need.reason}`} className="flex max-w-full flex-col items-center gap-1">
+            {action.kind === "approve" ? (
+              <ApproveButton id={need.id} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />
+            ) : action.kind === "thread" ? (
+              <Button size="sm" variant="outline" onClick={() => navigate.toThread(action.threadId)}>
+                Open thread
+              </Button>
+            ) : (
+              <LinkChip href={action.kind === "pr" ? action.url : row.url}>
+                {action.kind === "pr" ? "Open PR" : "Open issue"}
+              </LinkChip>
+            )}
+            {why ? <p className="max-w-full break-words text-center text-xs text-muted-foreground">{why}</p> : null}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -567,7 +534,6 @@ function IssueItem({
   act,
   ordering,
   also,
-  onStage,
 }: {
   row: IssueRow;
   projectId: string;
@@ -576,16 +542,30 @@ function IssueItem({
   ordering?: Ordering;
   /** The other projects of a row shown under one of them. */
   also?: string[];
-  onStage?: (stage: OpenStage) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [over, setOver] = useState(false);
-  // Open rows show their flow; Done rows say it in words.
-  const flowing = row.stage !== "done";
-  const single = row.subtasks.length === 1 && !(flowing && isSplit(row)) ? row.subtasks[0]! : null;
+  // Open rows always show their flow; Done rows say it in words until expanded.
+  const done = row.stage === "done";
+  const split = isSplit(row);
+  const single = row.subtasks.length === 1 && (done || !split) ? row.subtasks[0]! : null;
+  const flowing = !done || open;
+  // A Done row with one sub-issue lists it only once expanded, for its graph.
+  const listed = !single || (open && split);
   const counted = progress(row);
   const needs = needsYou([row]);
-  const offers = (kind: Need["action"]["kind"]) => needs.some((need) => need.action.kind === kind);
+  // The graph of the issue or of a subtask, with its actions to the right.
+  const flow = (id: string, steps: Step[]) => {
+    const own = needs.filter((need) => need.of === id);
+    return (
+      <div className="flex items-start gap-3">
+        <Flow name={`#${id}`} steps={steps} />
+        {own.length > 0 ? (
+          <Actions needs={own} steps={steps} row={row} projectId={projectId} repo={repo} act={act} />
+        ) : null}
+      </div>
+    );
+  };
   const droppable = ordering && ordering.dragging !== null && ordering.dragging !== row.id;
   return (
     <li
@@ -615,21 +595,29 @@ function IssueItem({
       }}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <Toggle open={open} onToggle={() => setOpen(!open)}>
-          <span className="text-muted-foreground">#{row.id}</span> {row.title}
-        </Toggle>
+        {done ? (
+          <Toggle open={open} onToggle={() => setOpen(!open)}>
+            <span className="text-muted-foreground">#{row.id}</span> {row.title}
+          </Toggle>
+        ) : (
+          <p className="min-w-0 flex-1 basis-48 font-medium">
+            <a href={row.url} target="_blank" rel="noreferrer" draggable={false} className="hover:underline">
+              <span className="text-muted-foreground">#{row.id}</span> {row.title}
+            </a>
+          </p>
+        )}
         {row.blocked ? <BlockedBadge blocked={row.blocked} /> : null}
         {also?.length ? <span className="text-xs text-muted-foreground">also in {also.join(", ")}</span> : null}
-        {flowing ? null : (
+        {done ? (
           <>
             <span className="text-xs text-muted-foreground">
               {STAGE_TITLES[row.stage]}
               {counted ? ` · ${counted}` : ""}
             </span>
-            {needs.length === 0 ? <StatusBadge status={rowStatus(row)} /> : null}
-            {single?.pr && !offers("pr") ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
+            <StatusBadge status={rowStatus(row)} />
+            {single?.pr ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
           </>
-        )}
+        ) : null}
         {ordering ? (
           <div className="flex gap-1">
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
@@ -648,55 +636,18 @@ function IssueItem({
           </div>
         ) : null}
       </div>
-      {flowing ? <Flow name={`#${row.id}`} steps={rowSteps(row)} /> : null}
-      {needs.length > 0 ? (
-        <ul aria-label={`#${row.id} is waiting on you`} className="space-y-1">
-          {needs.map((need, index) => (
-            // Two subtasks can share a title and a reason.
-            <NeedLine
-              key={`${index} ${need.name} ${need.reason}`}
-              need={need}
-              row={row}
-              projectId={projectId}
-              repo={repo}
-              act={act}
+      {flowing ? flow(row.id, rowSteps(row)) : null}
+      {listed ? (
+        <ul className="space-y-2">
+          {row.subtasks.map((subtask) => (
+            <SubtaskItem
+              key={subtask.id}
+              subtask={subtask}
+              done={done}
+              flow={flowing ? flow(subtask.id, subtaskSteps(row, subtask)) : null}
             />
           ))}
         </ul>
-      ) : null}
-      {!single ? (
-        <ul className="space-y-2">
-          {row.subtasks.map((subtask) => (
-            <SubtaskItem key={subtask.id} subtask={subtask} steps={flowing ? subtaskSteps(row, subtask) : null} />
-          ))}
-        </ul>
-      ) : null}
-      {open ? (
-        <div className="space-y-2">
-          <Threads threads={single ? [...row.threads, ...single.threads] : row.threads} />
-          <div className="flex flex-wrap items-center gap-2">
-            <LinkChip href={row.url}>Issue #{row.id}</LinkChip>
-            {onStage && row.stage !== "done" ? (
-              <label className="flex items-center gap-1 text-xs text-muted-foreground">
-                Stage
-                <select
-                  className="rounded-md border border-border bg-background px-1 py-0.5 text-foreground"
-                  value={row.stage}
-                  onChange={(e) => onStage(e.target.value as OpenStage)}
-                >
-                  {OPEN_STAGES.map((stage) => (
-                    <option key={stage} value={stage}>
-                      {STAGE_TITLES[stage]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
-            {row.stage === "ready" && !row.approved && !offers("approve") ? (
-              <ApproveButton id={row.id} projectId={projectId} act={act} />
-            ) : null}
-          </div>
-        </div>
       ) : null}
     </li>
   );
@@ -863,19 +814,6 @@ function ListPage({ subPath }: { subPath: string }) {
     refocus.current = null;
   }, [board]);
 
-  const setStage = (id: string, stage: Card["stage"]) =>
-    setBoard((current) =>
-      current && { ...current, cards: current.cards.map((card) => (card.id === id ? { ...card, stage } : card)) },
-    );
-
-  // The row changes at once and goes back if GitHub refuses.
-  const move = async (id: string, stage: OpenStage) => {
-    const card = board?.cards.find((candidate) => candidate.id === id);
-    if (!board || !card || card.stage === stage) return;
-    setStage(id, stage);
-    if (!(await act(() => rpc.call("move", { repo: board.repo, id, stage })))) setStage(id, card.stage);
-  };
-
   const reorder = (id: string, target: string) => {
     if (!board) return;
     const cards = [...board.cards];
@@ -937,7 +875,6 @@ function ListPage({ subPath }: { subPath: string }) {
             onDrag: (id) => setDragging(id === null ? null : { id, group }),
             reorder,
           }}
-          onStage={(stage) => void move(row.id, stage)}
         />
       ))}
     </ol>
