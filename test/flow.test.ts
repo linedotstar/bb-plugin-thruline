@@ -26,6 +26,16 @@ function world(stage = "ready", count = 1) {
   const bbState = { spawnFails: false, sendFails: false };
   const threads = [makeThreadResponse({ id: "thr_design", projectId: "proj_1", title: "Design chat" })];
   const metadata = new Map<string, Record<string, unknown>>();
+  const environments = new Map<string, any>();
+  let created = 0;
+  const addEnvironment = (projectId: string, patch: object = {}) => {
+    const id = `env_${++created}`;
+    environments.set(id, {
+      id, projectId, status: "ready", managed: true, isWorktree: true, lifecycle: { phase: "active" }, ...patch,
+    });
+    return id;
+  };
+  const notFound = () => Object.assign(new Error("not found"), { status: 404 });
   const spawns: any[] = [];
   const sent: Array<{ threadId: string; text: string }> = [];
 
@@ -62,12 +72,23 @@ function world(stage = "ready", count = 1) {
   };
 
   const sdk: NonNullable<Parameters<typeof createFakePluginHost>[0]>["sdk"] = {
+    environments: {
+      get: async ({ environmentId }: { environmentId: string }) => {
+        const found = environments.get(environmentId);
+        if (!found) throw notFound();
+        return found as never;
+      },
+    },
     projects: {
       list: async () =>
         [{ id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git", sources: [{ isDefault: true, hostId: "host_1" }] }] as never,
     },
     threads: {
-      get: async ({ threadId }: { threadId: string }) => threads.find((t) => t.id === threadId)!,
+      get: async ({ threadId }: { threadId: string }) => {
+        const found = threads.find((t) => t.id === threadId);
+        if (!found) throw notFound();
+        return found;
+      },
       list: async ({ originPluginId, archived }: { originPluginId?: string; archived?: boolean }) =>
         threads.filter((t) =>
           (!originPluginId || t.originPluginId === originPluginId) && (archived !== false || t.archivedAt === null),
@@ -80,6 +101,9 @@ function world(stage = "ready", count = 1) {
         const thread = makeThreadResponse({
           id: `thr_${spawns.length}`, projectId: args.projectId, title: args.title, originPluginId: "thruline",
           status: "active", updatedAt: Date.now(),
+          environmentId: args.environment.type === "reuse"
+            ? args.environment.environmentId
+            : addEnvironment(args.projectId),
         });
         threads.push(thread);
         metadata.set(thread.id, args.pluginMetadata);
@@ -146,7 +170,7 @@ function world(stage = "ready", count = 1) {
   const sentTo = (threadId: string) => sent.filter((m) => m.threadId === threadId).map((m) => m.text);
   return {
     bb, harness, sdk, metadata, runGh, issue, pr, prFor, gh, bbState, threads, spawns, sent, sentTo, approve, approveOnly, check, card,
-    stageNow, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
+    environments, addEnvironment, stageNow, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
   };
 }
 
@@ -158,7 +182,7 @@ afterEach(() => {
 });
 
 describe("approve design", () => {
-  it("starts one Lead, which starts one Build thread in its own worktree", async () => {
+  it("starts one Lead, which starts one Build thread in the same worktree", async () => {
     const w = world();
     const [first, second] = await Promise.all([w.approveOnly(), w.approveOnly()]);
     expect(first).toEqual(second);
@@ -167,6 +191,9 @@ describe("approve design", () => {
     expect(w.spawns[0]).toMatchObject({
       providerId: "claude-code",
       pluginMetadata: { role: "lead", repo: "me/app", issue: "1" },
+      environment: {
+        type: "provider", environmentProviderId: "git-worktree", machine: { type: "existing", hostId: "host_1" },
+      },
     });
     expect(w.spawns[0].prompt).toContain("Lead thread for me/app#1");
     expect(w.spawns[0].prompt).toContain("Start #1 now.");
@@ -178,9 +205,7 @@ describe("approve design", () => {
     expect(w.spawns[1]).toMatchObject({
       projectId: "proj_1",
       providerId: "claude-code",
-      environment: {
-        type: "provider", environmentProviderId: "git-worktree", machine: { type: "existing", hostId: "host_1" },
-      },
+      environment: { type: "reuse", environmentId: "env_1" },
       pluginMetadata: { role: "build", repo: "me/app", issue: "1" },
     });
     expect(w.spawns[1].prompt).toContain("Build thread for me/app#1");
@@ -253,6 +278,103 @@ describe("approve design", () => {
     await next.harness.behavior.callRpc("approve", { projectId: "proj_1", id: "1" });
     await next.harness.behavior.runCli(["start", "1"], { threadId: "thr_1" });
     expect(w.spawns).toHaveLength(3);
+  });
+});
+
+describe("the issue's worktree", () => {
+  const where = (w: ReturnType<typeof world>) =>
+    w.spawns.map((s) => (s.environment.type === "reuse" ? s.environment.environmentId : "new"));
+  const review = async (w: ReturnType<typeof world>, n: number) => {
+    w.pr.head = SHA(n);
+    await w.check();
+  };
+
+  it("is created once and reused, after a reload too", async () => {
+    const w = world();
+    await w.approve();
+    await review(w, 1);
+    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
+    w.pr.head = SHA(2);
+    await next.harness.behavior.runSchedule("check");
+    expect(where(w)).toEqual(["new", "env_1", "env_1", "env_1"]);
+    expect(w.environments.size).toBe(1);
+  });
+
+  it.each([
+    ["destroyed", { status: "destroyed" }],
+    ["being torn down", { lifecycle: { phase: "teardown" } }],
+    ["broken", { status: "error" }],
+    ["forgotten by bb", null],
+  ])("is created again once it is %s", async (_, patch) => {
+    const w = world();
+    await w.approve();
+    if (patch) w.environments.set("env_1", { ...w.environments.get("env_1"), ...patch });
+    else w.environments.delete("env_1");
+    await review(w, 1);
+    await review(w, 2);
+    expect(where(w)).toEqual(["new", "env_1", "new", "env_2"]);
+  });
+
+  it("is not created twice while the first one is being prepared", async () => {
+    const w = world();
+    await w.approveOnly();
+    w.environments.set("env_1", { ...w.environments.get("env_1"), status: "creating" });
+    expect((await w.cli("thr_1", "start", "1")).stderr).toContain("not ready yet");
+    const index = w.threads.findIndex((t) => t.id === "thr_1");
+    w.threads[index] = { ...w.threads[index]!, environmentId: null, status: "pending" };
+    expect((await w.cli("thr_1", "start", "1")).stderr).toContain("not ready yet");
+    expect(w.spawns).toHaveLength(1);
+    w.environments.set("env_1", { ...w.environments.get("env_1"), status: "ready" });
+    w.threads[index] = { ...w.threads[index]!, environmentId: "env_1", status: "active" };
+    expect((await w.cli("thr_1", "start", "1")).exitCode).toBe(0);
+    expect(where(w)).toEqual(["new", "env_1"]);
+  });
+
+  it("is created again when the first thread failed before getting one", async () => {
+    const w = world();
+    await w.approveOnly();
+    const index = w.threads.findIndex((t) => t.id === "thr_1");
+    w.threads[index] = { ...w.threads[index]!, environmentId: null, status: "error" };
+    expect((await w.cli("thr_1", "start", "1")).exitCode).toBe(0);
+    expect(where(w)).toEqual(["new", "new"]);
+  });
+
+  it("is never the main checkout", async () => {
+    const w = world();
+    await w.approveOnly();
+    const checkout = w.addEnvironment("proj_1", { managed: false, isWorktree: false });
+    const index = w.threads.findIndex((t) => t.id === "thr_1");
+    w.threads[index] = { ...w.threads[index]!, environmentId: checkout };
+    expect((await w.cli("thr_1", "start", "1")).exitCode).toBe(0);
+    expect(where(w)).toEqual(["new", "new"]);
+  });
+
+  it("does not take over the environment of a thread attached by hand", async () => {
+    const w = world();
+    w.threads[0] = { ...w.threads[0]!, environmentId: w.addEnvironment("proj_1") };
+    await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "build" });
+    await w.approve();
+    await review(w, 1);
+    expect(where(w)).toEqual(["new", "env_2"]);
+  });
+
+  it("is not shared between issues", async () => {
+    const w = world("ready", 2);
+    await w.harness.behavior.setSettings({ buildLimit: 2 });
+    await w.approve(1);
+    await w.approve(2);
+    expect(where(w)).toEqual(["new", "env_1", "new", "env_2"]);
+  });
+
+  it("is left as it was by a review", async () => {
+    const w = world();
+    await w.approve();
+    await review(w, 1);
+    const { prompt } = w.reviews()[0];
+    expect(prompt).not.toContain("git checkout");
+    expect(prompt).toContain(`git show ${SHA(1)}:<path>`);
+    expect(prompt).toContain("git worktree add --detach");
   });
 });
 
@@ -689,6 +811,14 @@ describe("subtasks", () => {
     expect(card.subtasks.map((s: any) => [s.id, s.stage, s.pr.state])).toEqual([["2", "done", "merged"], ["3", "done", "merged"]]);
     expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual(["2", "3"]);
     expect(w.reviews().map((s) => s.pluginMetadata.issue)).toEqual(["2", "3"]);
+    // The Lead had the worktree created; every other thread uses it.
+    expect(w.spawns.slice(1).map((s) => s.environment)).toEqual(
+      Array(4).fill({ type: "reuse", environmentId: "env_1" }),
+    );
+    expect(w.spawned("build").map((s) => s.prompt)).toEqual([
+      expect.stringContaining("git switch --no-track -c thruline/2 origin/<default branch>"),
+      expect.stringContaining("git switch --no-track -c thruline/3 origin/<default branch>"),
+    ]);
   });
 
   it("starts each thread once across repeated requests and restarts", async () => {
@@ -832,6 +962,11 @@ describe("subtask designs", () => {
     expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual(["2"]);
   });
 
+  it("writes a subtask's design in the issue's worktree", async () => {
+    const w = await designing();
+    expect(w.spawned("design")[0].environment).toEqual({ type: "reuse", environmentId: "env_1" });
+  });
+
   it("sends it back to be fixed", async () => {
     const w = await designing();
     await w.cli(w.designer, "ready", "2");
@@ -929,7 +1064,7 @@ describe("upgrading a database with numeric issue IDs", () => {
     const w = world("building", 3);
     const host = createFakePluginHost({ pluginId: "thruline", sdk: w.sdk });
     const migrate = host.bb.storage.migrate.bind(host.bb.storage);
-    const old = vi.spyOn(host.bb.storage, "migrate").mockImplementation((db, statements) => migrate(db, statements.slice(0, 12)));
+    const old = vi.spyOn(host.bb.storage, "migrate").mockImplementation((db, statements) => migrate(db, statements.slice(0, 13)));
     createThruline(w.runGh)(host.bb);
     old.mockRestore();
     seed(host.bb.storage.database());
@@ -950,6 +1085,7 @@ describe("upgrading a database with numeric issue IDs", () => {
       INSERT INTO leads VALUES ('me/app', 1, 'thr_3', 'proj_1', 'started', 1, 60);
       INSERT INTO subtasks VALUES ('me/app', 2, 1, 1, 'approved', 'thr_4', 70);
       INSERT INTO questions VALUES ('me/app', 2, 'thr_5', 1, NULL, 80);
+      INSERT INTO worktrees VALUES ('me/app', 1, 'thr_3', 'env_1');
     `);
 
   it("keeps every row, with the IDs as text", async () => {
@@ -974,11 +1110,13 @@ describe("upgrading a database with numeric issue IDs", () => {
       { issue: "2", parent: "1", approved: 1, design: "approved" },
     ]);
     expect(all("SELECT issue, parent FROM questions")).toEqual([{ issue: "2", parent: "1" }]);
+    expect(all("SELECT issue, environment_id FROM worktrees")).toEqual([{ issue: "1", environment_id: "env_1" }]);
   });
 
   it("goes on with the threads and builds it was tracking", async () => {
     const { w, harness } = await upgraded(seed);
     for (const id of ["thr_1", "thr_3"]) w.threads.push(makeThreadResponse({ id, projectId: "proj_1" }));
+    const environmentId = w.addEnvironment("proj_1");
     const board = (await harness.behavior.callRpc("board", { projectId: "proj_1" })) as any;
     expect(board.cards.map((c: { id: string }) => c.id)).toEqual(["3", "1", "2"]);
     expect(board.cards[1].threads.map((t: { threadId: string }) => t.threadId).sort()).toEqual(["thr_1", "thr_3", "thr_design"]);
@@ -986,6 +1124,7 @@ describe("upgrading a database with numeric issue IDs", () => {
     await harness.behavior.runSchedule("check");
     expect(w.reviews()).toHaveLength(1);
     expect(w.reviews()[0].pluginMetadata).toMatchObject({ issue: "1", sha: SHA(2) });
+    expect(w.reviews()[0].environment).toEqual({ type: "reuse", environmentId });
   });
 });
 

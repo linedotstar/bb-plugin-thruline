@@ -2,13 +2,15 @@
 // and send findings back. GitHub owns the stage and the subtasks; the tables here
 // only record what was already started or acted on, so a repeated trigger or a
 // restart does nothing twice. A unit of work is one sub-issue, or an issue that
-// has none, and each has its own Build thread, reviews and pull request.
+// has none, and each has its own Build thread, reviews and pull request. All
+// the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { OpenStage, ThreadState } from "./board";
 import type { githubCodeHost, PullRequest } from "./codehost";
 import type { githubTracker, IssueData } from "./tracker";
 import type { createQueue, Approval } from "./queue";
 import { createLead } from "./lead";
+import { createWorktrees } from "./worktree";
 import {
   attachedReviewRules, buildRules, designRules, findingsMessage, leadRules, reviewRules,
   type IssueRef,
@@ -128,6 +130,14 @@ export const MIGRATIONS = [
     thread_id TEXT NOT NULL,
     text TEXT NOT NULL
   )`,
+  // The worktree shared by an issue and its subtasks.
+  `CREATE TABLE worktrees (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    environment_id TEXT,
+    PRIMARY KEY (repo, issue)
+  )`,
   // Issue IDs are text. SQLite cannot change a column's type, so each table is
   // rebuilt with its columns in the same order.
   retype("threads", `
@@ -194,6 +204,12 @@ export const MIGRATIONS = [
     escalated TEXT,
     since INTEGER NOT NULL,
     PRIMARY KEY (repo, issue, thread_id)`),
+  retype("worktrees", `
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    environment_id TEXT,
+    PRIMARY KEY (repo, issue)`),
 ];
 
 interface FlowDeps {
@@ -229,6 +245,8 @@ export interface FlowContext extends Pick<FlowDeps, "bb" | "tracker" | "db" | "c
     title: string,
     prompt: string,
     metadata: Spawned,
+    /** The issue whose worktree the thread uses: for a subtask, its parent. */
+    owner: string,
     execution?: { providerId?: string; model?: string },
   ): Promise<string>;
   leadExecution(): Promise<{ providerId?: string; model?: string }>;
@@ -265,11 +283,12 @@ export function createFlow({
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
   const chains = new Map<string, Promise<unknown>>();
+  const worktrees = createWorktrees(bb, db);
   const keyOf = (repo: string, id: string) => `${repo}#${id}`;
   const leadKey = (repo: string, id: string) => `${keyOf(repo, id)}:lead`;
 
-  /** Runs one piece of work at a time for a card, or for a repository's queue. */
-  function serial<T>(repo: string, id: string | "queue", work: () => Promise<T>): Promise<T> {
+  /** Runs one piece of work at a time for a card, a repository's queue or an issue's worktree. */
+  function serial<T>(repo: string, id: string | "queue" | `worktree:${string}`, work: () => Promise<T>): Promise<T> {
     const key = `${repo}#${id}`;
     const next = (chains.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
     chains.set(key, next);
@@ -353,26 +372,38 @@ export function createFlow({
     title: string,
     prompt: string,
     metadata: Spawned,
+    owner: string,
     execution: { providerId?: string; model?: string } = {},
   ): Promise<string> {
-    const existing = await alreadyStarted(metadata);
-    if (existing) return existing;
-    // Without a machine bb cannot choose a default model for a new worktree.
-    const hostId = (await projects()).find((project) => project.id === projectId)?.hostId;
-    const thread = await bb.sdk.threads.spawn({
-      projectId,
-      title: title.slice(0, 200),
-      prompt,
-      environment: {
-        type: "provider",
-        environmentProviderId: "git-worktree",
-        inputs: { branch: { kind: "default" }, folders: [] },
-        ...(hostId && { machine: { type: "existing" as const, hostId } }),
-      },
-      pluginMetadata: { ...metadata },
-      ...execution,
+    const { repo } = metadata;
+    // One at a time, so two starts cannot each create the issue's worktree.
+    return serial(repo, `worktree:${owner}`, async () => {
+      const existing = await alreadyStarted(metadata);
+      if (existing) {
+        worktrees.created(repo, owner, existing);
+        return existing;
+      }
+      const environmentId = await worktrees.find(repo, owner, projectId);
+      // Without a machine bb cannot choose a default model for a new worktree.
+      const hostId = (await projects()).find((project) => project.id === projectId)?.hostId;
+      const thread = await bb.sdk.threads.spawn({
+        projectId,
+        title: title.slice(0, 200),
+        prompt,
+        environment: environmentId
+          ? { type: "reuse", environmentId }
+          : {
+              type: "provider",
+              environmentProviderId: "git-worktree",
+              inputs: { branch: { kind: "default" }, folders: [] },
+              ...(hostId && { machine: { type: "existing" as const, hostId } }),
+            },
+        pluginMetadata: { ...metadata },
+        ...execution,
+      });
+      if (!environmentId) worktrees.created(repo, owner, thread.id);
+      return thread.id;
     });
-    return thread.id;
   }
 
   const send = (threadId: string, text: string) =>
@@ -405,6 +436,7 @@ export function createFlow({
         `Build #${id}: ${title}`,
         buildRules(ref),
         { role: "build", repo, issue: id },
+        parent ?? id,
         execution(await builder()),
       );
       db.transaction(() => {
@@ -459,6 +491,7 @@ export function createFlow({
         `Lead #${id}: ${issue.title}`,
         leadRules(ref, next),
         { role: "lead", repo, issue: id },
+        id,
         execution(await leader()),
       );
       db.transaction(() => {
@@ -637,6 +670,7 @@ export function createFlow({
       `Review #${id}: ${pr.head.slice(0, 7)}`,
       reviewRules({ repo, id, parent }, pr),
       { role: "review", repo, issue: id, sha: pr.head },
+      parent ?? id,
       execution(await reviewer()),
     );
     db.transaction(() => {

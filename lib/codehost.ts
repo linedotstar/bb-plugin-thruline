@@ -25,10 +25,11 @@ export function repoFromRemote(url: string | null | undefined): string | null {
 
 // What threads are told to do with pull requests.
 
-/** Fetches a pull request's commit and checks it out, then shows its changes. */
+/** Fetches a pull request's commit and reads it without checking it out. */
 export const fetchCommands = ({ number, head, baseSha }: { number: number; head: string; baseSha: string }) => ({
-  checkout: `git fetch origin ${baseSha} pull/${number}/head && git checkout --detach ${head}`,
+  fetch: `git fetch origin ${baseSha} pull/${number}/head`,
   diff: `git diff ${baseSha}...${head}`,
+  show: `git show ${head}:<path>`,
 });
 
 export const commentCommand = (repo: string, number: number): string =>

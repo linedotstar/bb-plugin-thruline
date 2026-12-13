@@ -75,15 +75,15 @@ export const closingKeyword = (id: string): string => `Closes #${id}`;
 
 // Which issues a pull request closes.
 
-/** Read from the description, for when GitHub's own answer is not available. */
+// "Closes #1", "fixes: owner/repo#1" or "resolves https://github.com/owner/repo/issues/1".
+const CLOSING =
+  /\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+(?:([\w.-]+\/[\w.-]+)?#|https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/)(\d+)/gi;
+
+/** The issues of this repository that a pull request's description closes. */
 export function issuesClosedBy(repo: string, body: string | null): string[] {
-  if (!body) return [];
   const ids = new Set<string>();
-  const keyword = /(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:(?:[\w.-]+\/[\w.-]+)#)?(\d+)/gi;
-  for (const match of body.matchAll(keyword)) ids.add(String(Number(match[1])));
-  const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  for (const match of body.matchAll(new RegExp(`github\\.com/${escaped}/issues/(\\d+)`, "gi"))) {
-    ids.add(String(Number(match[1])));
+  for (const [, short, url, number] of (body ?? "").matchAll(CLOSING)) {
+    if (sameRepo(repo, short ?? url ?? repo)) ids.add(String(Number(number)));
   }
   return [...ids];
 }
