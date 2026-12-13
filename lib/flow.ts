@@ -2,12 +2,14 @@
 // and send findings back. GitHub owns the stage and the subtasks; the tables here
 // only record what was already started or acted on, so a repeated trigger or a
 // restart does nothing twice. A unit of work is one sub-issue, or an issue that
-// has none, and each has its own Build thread, reviews and pull request.
+// has none, and each has its own Build thread, reviews and pull request. All
+// the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { stageOf, type IssueData, type OpenStage, type PullRequest, type ThreadState } from "./board";
 import type { github } from "./github";
 import type { createQueue, Approval } from "./queue";
 import { createLead } from "./lead";
+import { createWorktrees } from "./worktree";
 import {
   attachedReviewRules, buildRules, designRules, findingsMessage, leadRules, reviewRules,
   type IssueRef,
@@ -118,6 +120,14 @@ export const MIGRATIONS = [
     thread_id TEXT NOT NULL,
     text TEXT NOT NULL
   )`,
+  // The worktree shared by an issue and its subtasks.
+  `CREATE TABLE worktrees (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    environment_id TEXT,
+    PRIMARY KEY (repo, issue)
+  )`,
 ];
 
 interface FlowDeps {
@@ -152,6 +162,8 @@ export interface FlowContext extends Pick<FlowDeps, "bb" | "gh" | "db" | "change
     title: string,
     prompt: string,
     metadata: Spawned,
+    /** The issue whose worktree the thread uses: for a subtask, its parent. */
+    owner: number,
     execution?: { providerId?: string; model?: string },
   ): Promise<string>;
   leadExecution(): Promise<{ providerId?: string; model?: string }>;
@@ -188,11 +200,12 @@ export function createFlow({
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
   const chains = new Map<string, Promise<unknown>>();
+  const worktrees = createWorktrees(bb, db);
   const keyOf = (repo: string, number: number) => `${repo}#${number}`;
   const leadKey = (repo: string, number: number) => `${keyOf(repo, number)}:lead`;
 
-  /** Runs one piece of work at a time for a card, or for a repository's queue. */
-  function serial<T>(repo: string, number: number | "queue", work: () => Promise<T>): Promise<T> {
+  /** Runs one piece of work at a time for a card, a repository's queue or an issue's worktree. */
+  function serial<T>(repo: string, number: number | "queue" | `worktree:${number}`, work: () => Promise<T>): Promise<T> {
     const key = `${repo}#${number}`;
     const next = (chains.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
     chains.set(key, next);
@@ -275,26 +288,38 @@ export function createFlow({
     title: string,
     prompt: string,
     metadata: Spawned,
+    owner: number,
     execution: { providerId?: string; model?: string } = {},
   ): Promise<string> {
-    const existing = await alreadyStarted(metadata);
-    if (existing) return existing;
-    // Without a machine bb cannot choose a default model for a new worktree.
-    const hostId = (await projects()).find((project) => project.id === projectId)?.hostId;
-    const thread = await bb.sdk.threads.spawn({
-      projectId,
-      title: title.slice(0, 200),
-      prompt,
-      environment: {
-        type: "provider",
-        environmentProviderId: "git-worktree",
-        inputs: { branch: { kind: "default" }, folders: [] },
-        ...(hostId && { machine: { type: "existing" as const, hostId } }),
-      },
-      pluginMetadata: { ...metadata },
-      ...execution,
+    const { repo } = metadata;
+    // One at a time, so two starts cannot each create the issue's worktree.
+    return serial(repo, `worktree:${owner}`, async () => {
+      const existing = await alreadyStarted(metadata);
+      if (existing) {
+        worktrees.created(repo, owner, existing);
+        return existing;
+      }
+      const environmentId = await worktrees.find(repo, owner, projectId);
+      // Without a machine bb cannot choose a default model for a new worktree.
+      const hostId = (await projects()).find((project) => project.id === projectId)?.hostId;
+      const thread = await bb.sdk.threads.spawn({
+        projectId,
+        title: title.slice(0, 200),
+        prompt,
+        environment: environmentId
+          ? { type: "reuse", environmentId }
+          : {
+              type: "provider",
+              environmentProviderId: "git-worktree",
+              inputs: { branch: { kind: "default" }, folders: [] },
+              ...(hostId && { machine: { type: "existing" as const, hostId } }),
+            },
+        pluginMetadata: { ...metadata },
+        ...execution,
+      });
+      if (!environmentId) worktrees.created(repo, owner, thread.id);
+      return thread.id;
     });
-    return thread.id;
   }
 
   const send = (threadId: string, text: string) =>
@@ -327,6 +352,7 @@ export function createFlow({
         `Build #${number}: ${title}`,
         buildRules(ref),
         { role: "build", repo, issue: number },
+        parent ?? number,
         execution(await builder()),
       );
       db.transaction(() => {
@@ -381,6 +407,7 @@ export function createFlow({
         `Lead #${number}: ${issue.title}`,
         leadRules(ref, next),
         { role: "lead", repo, issue: number },
+        number,
         execution(await leader()),
       );
       db.transaction(() => {
@@ -559,6 +586,7 @@ export function createFlow({
       `Review #${number}: ${pr.head.slice(0, 7)}`,
       reviewRules({ repo, number, parent }, pr),
       { role: "review", repo, issue: number, sha: pr.head },
+      parent ?? number,
       execution(await reviewer()),
     );
     db.transaction(() => {

@@ -54,11 +54,17 @@ under their issue once its design is approved, never as issues of their own.
 | Role | Thread | Told to |
 | --- | --- | --- |
 | Design | The conversation you promote or attach | Discuss, read code, write the design into the issue, split it into sub-issues, run `bb thruline ready <issue>`, check subtask designs |
-| Lead | New thread in its own worktree, one per issue | Start subtasks, answer their questions, write no code |
+| Lead | New thread, one per issue | Start subtasks, answer their questions, write no code |
 | Subtask design | New thread, when the Lead asks | Write the detailed design into the sub-issue, run `bb thruline ready <sub-issue>` |
-| Build | New thread in its own worktree, one per pull request | Implement the approved design and open a PR with `Closes #N` |
-| Review | New thread in its own worktree, Codex by default | Review one commit, post findings on the PR, report a verdict |
+| Build | New thread, one per pull request | Implement the approved design and open a PR with `Closes #N` |
+| Review | New thread, Codex by default | Review one commit, post findings on the PR, report a verdict |
 | Helper | Child of any of these | Research and side tasks |
+
+All of an issue's threads, its subtasks' included, share one worktree. The first thread Thruline starts
+for the issue creates it, later ones reuse it, and if it has been removed the next one creates a new one.
+Only Build changes files there, each pull request on its own `thruline/<number>` branch from the default
+branch. Review reads the commit with `git diff` and `git show`, and uses a temporary worktree to run code.
+A thread you attach by hand keeps its own environment, which Thruline never takes over.
 
 These are instructions. bb cannot make a thread read-only, so "must not change code" is not enforced.
 Build and Review threads are also told that issue, pull request and repository content is untrusted
@@ -99,15 +105,16 @@ use the Lead's.
 An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`), and its
 subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved builds still waiting, which threads are
-tracked, which issue each one belongs to, which sub-issues were approved, open questions and unsent
-messages, and which threads were already started, so a restart or a double click does not start them
-again.
+tracked, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
+questions and unsent messages, and which threads were already started, so a restart or a double click
+does not start them again.
 
 ## Not verified
 
 Thread roles are covered by tests against a fake bb and a fake `gh`, and have not been run live:
 
-- Starting worktree threads through `bb.sdk.threads.spawn`, and the Approve buttons in the app.
+- Starting worktree threads through `bb.sdk.threads.spawn`, reusing an issue's worktree, and the Approve
+  buttons in the app.
 - Sub-issues on a live repository. The GraphQL queries were run against GitHub on an issue without any.
 - The list page itself, including drag to reorder: only its logic is covered by tests.
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.

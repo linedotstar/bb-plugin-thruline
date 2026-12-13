@@ -174,6 +174,19 @@ function restIssue(repo: string, raw: RestIssue, subIssues: SubIssue[]): IssueDa
   };
 }
 
+// "Closes #1", "fixes: owner/repo#1" or "resolves https://github.com/owner/repo/issues/1".
+const CLOSING =
+  /\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+(?:([\w.-]+\/[\w.-]+)?#|https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/)(\d+)/gi;
+
+/** The issues of this repository that a pull request's description closes. */
+export function closingIssues(repo: string, body: string | null): number[] {
+  const numbers = new Set<number>();
+  for (const [, short, url, number] of (body ?? "").matchAll(CLOSING)) {
+    if (sameRepo(repo, { nameWithOwner: short ?? url ?? repo })) numbers.add(Number(number));
+  }
+  return [...numbers];
+}
+
 export function github(run: RunGh) {
   const labelled = new Set<string>();
   // Tests and embedders may provide a command-shaped fake that only knows the
@@ -271,16 +284,6 @@ export function github(run: RunGh) {
       return restSubIssue(repo, sub, blocked.map((blockedIssue) => blockedIssue.number));
     }));
     return restIssue(repo, issue, subIssues);
-  }
-
-  function closingIssues(repo: string, body: string | null): number[] {
-    if (!body) return [];
-    const numbers = new Set<number>();
-    const keyword = /(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:(?:[\w.-]+\/[\w.-]+)#)?(\d+)/gi;
-    for (const match of body.matchAll(keyword)) numbers.add(Number(match[1]));
-    const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    for (const match of body.matchAll(new RegExp(`github\\.com/${escaped}/issues/(\\d+)`, "gi"))) numbers.add(Number(match[1]));
-    return [...numbers];
   }
 
   async function restPullRequests(repo: string): Promise<Map<number, PullRequest> | null> {

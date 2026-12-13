@@ -186,6 +186,7 @@ export function createLead(context: FlowContext) {
       `Design #${number}: ${sub.title}`,
       subDesignRules({ repo, number, parent }),
       { role: "design", repo, issue: number },
+      parent,
       await context.leadExecution(),
     );
     db.transaction(() => {
