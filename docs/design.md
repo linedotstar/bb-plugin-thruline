@@ -50,7 +50,8 @@ A **Track** button on a thread puts it in Talking. From there you can promote it
 - The plugin starts the build, then the review, and sends blocking findings back to the builder.
 - Each review covers one commit that has not been pushed. Its findings are recorded on the issue.
 - No PR is opened, and no commit pushed to one, until that commit has no blocking findings. A card reaches Your review when its PR is open.
-- After two review rounds with blocking findings, the card asks for you.
+- A second blocking review in a row goes to the Design thread, to see whether it comes from how the design reads. A third asks for you.
+- Questions go to the Lead, which answers only what the design states plainly. The rest goes to the Design thread, whose clarification is written into the design, so later builds and reviews read it. You are asked when those threads cannot settle it.
 - A stalled, failed or unavailable thread also flags the card.
 - You set a usage threshold as a share of your subscription limit, so helpers and reviews count too. Past it, no new builds start. Running work finishes and can go over.
 - A paused card says why and when it can resume.

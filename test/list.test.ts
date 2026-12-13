@@ -116,3 +116,16 @@ describe("age", () => {
     expect(age(new Date(now - minutes * 60_000).toISOString(), now)).toBe(says);
   });
 });
+
+describe("questions and the Design thread", () => {
+  it("opens the thread that is asking", () => {
+    for (const blocker of ["Question for you", "Design answer stalled"]) {
+      expect(need({ blocker, asking: "thr_asking", threads: [thread("idle")] }))
+        .toEqual([{ action: { kind: "thread", threadId: "thr_asking" }, reason: blocker }]);
+    }
+  });
+
+  it("says a row is waiting on Design, also with a pull request open", () => {
+    expect(subtaskStatus(work({ waiting: "Waiting on Design", pr: pr() })).label).toBe("Waiting on Design");
+  });
+});

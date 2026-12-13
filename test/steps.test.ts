@@ -203,3 +203,27 @@ describe("a split issue", () => {
     expect(build.target).toEqual({ kind: "thread", threadId: "thr_lead" });
   });
 });
+
+describe("questions and the Design thread", () => {
+  const to = (threadId: string) => ({ kind: "thread", threadId });
+  const asked = { blocker: "Question for you", asking: "thr_asking" };
+  const waiting = { waiting: "Waiting on Design", asking: "thr_asking" };
+  const gone = { blocker: "Design answer stalled", asking: "thr_asking" };
+
+  it("opens the thread that is asking, on a row's steps", () => {
+    const threads = [thread("lead"), thread("build")];
+    expect(at(rowSteps(row({ threads, ...asked })), "build").target).toEqual(to("thr_asking"));
+    expect(at(rowSteps(row({ threads, ...gone })), "design"))
+      .toMatchObject({ state: "blocked", note: "answer stalled", target: to("thr_asking") });
+    expect(at(rowSteps(row({ threads, ...waiting })), "design"))
+      .toMatchObject({ state: "pending", note: "clarifying", target: to("thr_asking") });
+  });
+
+  it("does the same on a sub-issue's steps", () => {
+    const steps = (patch: Partial<Subtask>) => subtaskSteps(split([part(patch)]), part(patch));
+    expect(at(steps(asked), "build").target).toEqual(to("thr_asking"));
+    expect(at(steps(gone), "design")).toMatchObject({ state: "blocked", target: to("thr_asking") });
+    expect(at(steps(waiting), "design")).toMatchObject({ note: "clarifying", target: to("thr_asking") });
+    expect(at(steps({ stage: "talking", ...waiting }), "design")).toMatchObject({ note: "clarifying" });
+  });
+});
