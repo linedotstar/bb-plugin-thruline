@@ -138,10 +138,14 @@ const design = z.object({
 });
 export type Design = z.infer<typeof design>;
 
-/** Changes with what the design tab shows: the description and the subtasks. */
+/**
+ * Changes with what the design tab shows: the description and, of each subtask,
+ * its title, state and blockers. A closed one's blockers are not shown.
+ */
 const designVersion = (body: string, { subIssues }: IssueData): string =>
   createHash("sha256")
-    .update(JSON.stringify([body.replace(/\r\n?/g, "\n").trim(), subIssues.map((sub) => [sub.id, sub.title])]))
+    .update(JSON.stringify([body.replace(/\r\n?/g, "\n").trim(), subIssues.map((sub) =>
+      [sub.id, sub.title, sub.state, sub.state === "open" ? [...sub.waitsOn].sort() : []])]))
     .digest("hex");
 
 class DesignChanged extends Error {}

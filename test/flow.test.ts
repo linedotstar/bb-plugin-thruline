@@ -2325,6 +2325,27 @@ describe("from an issue's threads", () => {
     expect(await approveSeen(w, (await read(w)).version)).toMatchObject({ threadId: "thr_1" });
   });
 
+  it("asks for a reread when a subtask's title, state or blockers changed", async () => {
+    const w = world();
+    w.issues.push({ number: 2, state: "OPEN", labels: [], parent: 1 });
+    w.issues.push({ number: 3, state: "OPEN", labels: [], parent: 1 });
+    const first: GraphqlIssue = w.issues[1]!;
+    const second: GraphqlIssue = w.issues[2]!;
+    for (const change of [
+      () => { second.title = "Renamed"; },
+      () => { second.blockedBy = [2]; },
+      () => { second.blockedBy = []; },
+      () => { first.state = "CLOSED"; first.stateReason = "COMPLETED"; },
+      () => { first.stateReason = "NOT_PLANNED"; },
+    ]) {
+      const { version } = await read(w);
+      change();
+      expect(await approveSeen(w, version)).toEqual({ threadId: null, stale: true });
+    }
+    expect(w.spawns).toEqual([]);
+    expect(await approveSeen(w, (await read(w)).version)).toMatchObject({ threadId: "thr_1" });
+  });
+
   it("asks for a reread before approving a subtask of a changed design", async () => {
     const w = world();
     w.issues.push({ number: 2, state: "OPEN", labels: [], parent: 1 });
@@ -2336,6 +2357,9 @@ describe("from an issue's threads", () => {
       w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: "1", id: "3", seen });
     expect(await approveNew(version)).toEqual({ ok: false, stale: true });
     expect((await w.card()).subtasks[1]).toMatchObject({ id: "3", stage: "ready" });
+    const reread = (await read(w)).version;
+    (w.issues[1] as GraphqlIssue).blockedBy = [3];
+    expect(await approveNew(reread)).toEqual({ ok: false, stale: true });
     expect(await approveNew((await read(w)).version)).toEqual({ ok: true });
   });
 });
