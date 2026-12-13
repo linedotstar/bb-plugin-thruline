@@ -19,17 +19,17 @@ const found = <T>(work: Promise<T>): Promise<T | null> =>
   });
 
 export function createWorktrees(bb: BbPluginApi, db: ReturnType<BbPluginApi["storage"]["database"]>) {
-  const rowOf = (repo: string, issue: number) =>
+  const rowOf = (repo: string, issue: string) =>
     db.prepare("SELECT thread_id, environment_id FROM worktrees WHERE repo = ? AND issue = ?").get(repo, issue) as
       | WorktreeRow
       | undefined;
 
   /** Remembers that this thread had the issue's worktree created, unless one is already known. */
-  function created(repo: string, issue: number, threadId: string): void {
+  function created(repo: string, issue: string, threadId: string): void {
     db.prepare("INSERT OR IGNORE INTO worktrees (repo, issue, thread_id) VALUES (?, ?, ?)").run(repo, issue, threadId);
   }
 
-  function forget(repo: string, issue: number): null {
+  function forget(repo: string, issue: string): null {
     db.prepare("DELETE FROM worktrees WHERE repo = ? AND issue = ?").run(repo, issue);
     return null;
   }
@@ -38,7 +38,7 @@ export function createWorktrees(bb: BbPluginApi, db: ReturnType<BbPluginApi["sto
    * The environment to reuse for the issue, or null when the next thread has to
    * create one. Throws while the first one is still being prepared.
    */
-  async function find(repo: string, issue: number, projectId: string): Promise<string | null> {
+  async function find(repo: string, issue: string, projectId: string): Promise<string | null> {
     const row = rowOf(repo, issue);
     if (!row) return null;
     const notReady = () => new Error(`The worktree of #${issue} is not ready yet.`);

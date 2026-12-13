@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { closingIssues } from "../lib/github";
+import { issuesClosedBy } from "../lib/tracker";
 
 describe("the issues a pull request closes", () => {
   it.each([
@@ -8,7 +8,7 @@ describe("the issues a pull request closes", () => {
     "Some text.\n\nFixed me/app#15.",
     "Resolves https://github.com/me/app/issues/15",
   ])("reads %j", (body) => {
-    expect(closingIssues("me/app", body)).toEqual([15]);
+    expect(issuesClosedBy("me/app", body)).toEqual(["15"]);
   });
 
   it.each([
@@ -19,6 +19,6 @@ describe("the issues a pull request closes", () => {
     "Closes https://github.com/me/other/issues/15",
     "A prefix #15",
   ])("ignores %j", (body) => {
-    expect(closingIssues("me/app", body)).toEqual([]);
+    expect(issuesClosedBy("me/app", body)).toEqual([]);
   });
 });

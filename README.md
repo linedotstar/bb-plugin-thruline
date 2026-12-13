@@ -102,6 +102,9 @@ use the Lead's.
 
 ## How it stores things
 
+Code that knows how issues are stored in GitHub is all in `lib/tracker.ts`; pull requests, checks and
+reviews are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
+
 An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`), and its
 subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved builds still waiting, which threads are
