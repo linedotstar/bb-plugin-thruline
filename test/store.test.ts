@@ -294,7 +294,7 @@ describe("when a pull request is read again", () => {
 
   it("is told of Refresh by the store", async () => {
     const calls: string[] = [];
-    const store = createStore({ list: async () => [] }, {
+    const store = createStore(fakeTracker(async () => []), {
       pullRequests: async () => { calls.push("read"); return new Map(); },
       refresh: () => { calls.push("refresh"); },
     });
@@ -308,6 +308,10 @@ describe("when a pull request is read again", () => {
   });
 });
 
+function fakeTracker(list: () => Promise<never[]>) {
+  return { list, projects: async () => ({ byIssue: {}, error: null }), refresh: () => {} };
+}
+
 describe("failing syncs", () => {
   it("doubles the wait up to five minutes, and returns to normal after a success", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: 0 });
@@ -316,7 +320,7 @@ describe("failing syncs", () => {
       if (down) throw new Error("GitHub: rate limited");
       return [];
     };
-    const store = createStore({ list }, { pullRequests: async () => new Map(), refresh: () => {} });
+    const store = createStore(fakeTracker(list), { pullRequests: async () => new Map(), refresh: () => {} });
     for (const wait of [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]) {
       await store.sync("me/app");
       const failed = Date.now();

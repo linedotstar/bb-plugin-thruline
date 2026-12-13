@@ -10,6 +10,7 @@ export interface GraphqlIssue {
   author?: string | null;
   createdAt?: string;
   blockedBy?: number[];
+  projects?: Array<{ id: string; title: string; closed?: boolean }>;
 }
 
 export interface GraphqlPull {
@@ -81,6 +82,23 @@ export function graphql(
         })),
     },
   });
+  const connection = (nodes: object[]) => ({ pageInfo: { hasNextPage: false, endCursor: "" }, nodes });
+  if (value("query")!.includes("projectItems(")) {
+    const size = Number(/projectItems\(first: (\d+)/.exec(value("query")!)![1]);
+    // A cursor is how many came before.
+    const items = (issue: GraphqlIssue, from: number) => ({
+      pageInfo: { hasNextPage: from + size < (issue.projects ?? []).length, endCursor: String(from + size) },
+      nodes: (issue.projects ?? []).slice(from, from + size).map((project) => ({ project: { closed: false, ...project } })),
+    });
+    const repository = value("number")
+      ? { issue: { projectItems: items(issues.find((i) => i.number === Number(value("number")))!, Number(value("cursor"))) } }
+      : {
+          issues: connection(issues
+            .filter((issue) => issue.state === "OPEN")
+            .map((issue) => ({ number: issue.number, projectItems: items(issue, 0) }))),
+        };
+    return JSON.stringify({ data: { repository } });
+  }
   const state = /states: \[(\w+)\]/.exec(value("query")!)?.[1];
   const found = state
     ? { issues: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: issues.filter((i) => i.state === state).map(node) } }

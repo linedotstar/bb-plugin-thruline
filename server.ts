@@ -81,6 +81,8 @@ const card = z.object({
   // The thread a question or a wait on Design is about.
   asking: z.string().nullable(),
   blocked,
+  // The open GitHub projects of an open issue.
+  projects: z.array(z.object({ id: z.string(), title: z.string() })),
   // Sub-issues, once the design is approved. Empty when there are none to show.
   subtasks: z.array(subtask),
 });
@@ -109,6 +111,8 @@ export const rpcContract = defineRpcContract({
       repo: z.string(),
       // When GitHub was last read, and why it could not be since.
       sync: z.object({ syncedAt: z.number(), error: z.string().nullable() }),
+      // Why the GitHub projects of the issues could not be read.
+      projectsError: z.string().nullable(),
       // Open issues in priority order, then closed ones.
       cards: z.array(card),
       // Tracked threads with no issue yet.
@@ -416,7 +420,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       const all = await projects();
       const project = all.find((candidate) => candidate.id === projectId);
       if (!project) throw new Error("That project has no GitHub repository.");
-      const [{ open, closed, pullRequests: prs, syncedAt, error }, threads] = await Promise.all([
+      const [{ open, closed, pullRequests: prs, projects: githubProjects, syncedAt, error }, threads] = await Promise.all([
         store.read(project.repo, refresh),
         allThreads(),
       ]);
@@ -502,7 +506,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         const handled = flow.handles(project.repo, id, stage);
         return [{
           id, title, url, stage, threads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting, asking,
-          blocked, subtasks,
+          blocked, projects: githubProjects.byIssue[id] ?? [], subtasks,
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
@@ -534,7 +538,8 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         return count > 0 ? [{ projectId: other.id, name: other.name, count }] : [];
       });
       const sync = { syncedAt, error };
-      return { repo: project.repo, sync, cards, inbox, issues: importable, offBoard, recent, elsewhere };
+      const projectsError = githubProjects.error;
+      return { repo: project.repo, sync, projectsError, cards, inbox, issues: importable, offBoard, recent, elsewhere };
     }
 
     async function requireProject(repo: string): Promise<void> {
