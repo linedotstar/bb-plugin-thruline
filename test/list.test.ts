@@ -9,16 +9,18 @@ const thread = (state: "waiting" | "failed" | "working" | "idle", role: "design"
   threadId: `thr_${role}`, title: role, state, role,
 });
 const work = (patch: Partial<Subtask> = {}): Subtask => ({
-  id: "1", name: "Part", stage: "building", queued: null, threads: [], pr: null, blocker: null, waiting: null, reviewPassed: false, ...patch,
+  id: "1", name: "Part", stage: "building", approved: false, threads: [], pr: null, blocker: null, waiting: null,
+  reviewPassed: false, ...patch,
 });
 const row = (patch: Partial<Subtask> = {}) => rowOf({ title: "Dark mode", url: "u", ...work(patch) });
 const need = (patch: Partial<Subtask>) => needsYou([row(patch)]).map(({ action, reason }) => ({ action, reason }));
 
 describe("needs you", () => {
-  it("offers approval until the design is queued", () => {
+  it("offers approval until the design is approved", () => {
     expect(need({ stage: "ready" })).toEqual([{ action: { kind: "approve" }, reason: "Design is ready" }]);
-    expect(need({ stage: "ready", queued: 1 })).toEqual([]);
-    expect(rowStatus(row({ stage: "ready", queued: 1 })).label).toBe("Queued, next");
+    expect(need({ stage: "ready", approved: true })).toEqual([]);
+    expect(rowStatus(row({ stage: "ready", approved: true })).label).toBe("Starting");
+    expect(rowStatus(row({ stage: "ready", approved: true, waiting: "Waits on #4" })).label).toBe("Waits on #4");
   });
 
   it("names the pull request that is waiting", () => {

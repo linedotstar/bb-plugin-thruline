@@ -26,8 +26,11 @@ export function graphql(args: string[], issues: GraphqlIssue[]): string {
     stateReason: issue.stateReason ?? null,
     repository,
   });
+  const blockedBy = (issue: GraphqlIssue) =>
+    ({ pageInfo: { hasNextPage: false }, nodes: (issue.blockedBy ?? []).map((n) => ref(find(n))) });
   const node = (issue: GraphqlIssue) => ({
     ...ref(issue),
+    blockedBy: blockedBy(issue),
     title: issue.title ?? "Dark mode",
     url: `https://github.com/${repo}/issues/${issue.number}`,
     author: issue.author === null ? null : { login: issue.author ?? "octocat" },
@@ -43,7 +46,7 @@ export function graphql(args: string[], issues: GraphqlIssue[]): string {
           ...ref(sub),
           title: sub.title ?? "Part",
           url: `https://github.com/${repo}/issues/${sub.number}`,
-          blockedBy: { pageInfo: { hasNextPage: false }, nodes: (sub.blockedBy ?? []).map((n) => ref(find(n))) },
+          blockedBy: blockedBy(sub),
         })),
     },
   });

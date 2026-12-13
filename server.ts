@@ -10,6 +10,7 @@ import {
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { MIGRATIONS, createFlow } from "./lib/flow";
 import { createQueue } from "./lib/queue";
+import { waitsNote } from "./lib/subtasks";
 import { createReads, execGh, type RunGh } from "./lib/gh";
 import { githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
 
@@ -36,7 +37,7 @@ const subtask = z.object({
   id: z.string(),
   name: z.string(),
   stage: z.enum([...OPEN_STAGES, "done"]),
-  queued: z.number().nullable(),
+  approved: z.boolean(),
   threads: z.array(cardThread),
   pr: pullRequest.nullable(),
   // The commit last handed to review passed it.
@@ -55,8 +56,10 @@ const card = z.object({
   reviewPassed: z.boolean(),
   // Why the card needs the user, when the automation is stuck.
   blocker: z.string().nullable(),
-  // Place in the build queue, 1 being next.
-  queued: z.number().nullable(),
+  // In Ready and approved: the work has not started yet.
+  approved: z.boolean(),
+  // Why it has not, when that needs nothing from the user.
+  waiting: z.string().nullable(),
   // Sub-issues, once the design is approved. Empty when there are none to show.
   subtasks: z.array(subtask),
 });
@@ -116,7 +119,7 @@ export const rpcContract = defineRpcContract({
   },
   approve: {
     input: z.object({ projectId: z.string(), id: issueId }),
-    // Null while the build waits in the queue for a slot.
+    // Null while the issue is blocked.
     output: z.object({ threadId: z.string().nullable() }),
   },
   // Importing an issue written outside Thruline.
@@ -171,12 +174,6 @@ export function createThruline(runGh: RunGh) {
       ...MIGRATIONS,
     ]);
     const settings = bb.settings.define({
-      buildLimit: {
-        type: "number",
-        label: "Builds at a time",
-        description: "How many approved issues are built at once in each repository.",
-        default: 1,
-      },
       buildProvider: {
         type: "string",
         label: "Build provider",
@@ -287,9 +284,6 @@ export function createThruline(runGh: RunGh) {
     const queue = createQueue(db);
     const flow = createFlow({
       queue,
-      async buildLimit() {
-        return Math.max(1, Math.floor((await settings.get()).buildLimit) || 1);
-      },
       bb,
       tracker,
       codeHost,
@@ -365,8 +359,7 @@ export function createThruline(runGh: RunGh) {
       const issues = top(open);
       queue.rank(project.repo, issues.filter((issue) => issue.onBoard).map((issue) => issue.id));
       const rank = new Map(queue.order(project.repo).map((id, index) => [id, index]));
-      const ready = new Set(issues.filter((issue) => issue.stage === "ready").map((issue) => issue.id));
-      const waiting = queue.approved(project.repo).map((approval) => approval.issue).filter((id) => ready.has(id));
+      const approvals = new Set(queue.approved(project.repo).map((approval) => approval.issue));
       const ordered = [...issues].sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
       /** The issue's sub-issues, once there is an approval for them to show. */
       const subtasksOf = (issue: IssueData) => {
@@ -376,7 +369,7 @@ export function createThruline(runGh: RunGh) {
           const pr = prs.get(sub.id);
           return {
             ...flow.lead.subtaskState(project.repo, issue.id, sub, pr, live),
-            queued: null,
+            approved: false,
             threads: linked(sub.id),
             pr: pr ?? null,
             reviewPassed: flow.reviewPassed(project.repo, sub.id),
@@ -389,11 +382,14 @@ export function createThruline(runGh: RunGh) {
         if (!stage) return [];
         const pr = prs.get(id);
         const blocker = flow.cardBlocker(project.repo, issue, stage, pr, live);
-        const queued = waiting.includes(id) ? waiting.indexOf(id) + 1 : null;
+        const approved = stage === "ready" && approvals.has(id);
+        const waiting = approved ? waitsNote(issue.waitsOn) : null;
         const subtasks = subtasksOf(issue);
         const reviewPassed = flow.reviewPassed(project.repo, id);
         const threads = linked(id);
-        return [{ id, title, url, stage, threads, pr: pr ?? null, reviewPassed, blocker, queued, subtasks }];
+        return [{
+          id, title, url, stage, threads, pr: pr ?? null, reviewPassed, blocker, approved, waiting, subtasks,
+        }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
       const inbox = rows.flatMap((row) => {
@@ -529,8 +525,6 @@ export function createThruline(runGh: RunGh) {
         await requireProject(repo);
         queue.move(repo, id, target);
         changed();
-        // A build that keeps failing can be moved down to let the others start.
-        await flow.startNext(repo);
         return { ok: true as const };
       },
     });

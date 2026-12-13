@@ -27,6 +27,7 @@ describe("the issues a pull request closes", () => {
 describe("REST reads", () => {
   const raw = (number: number, labels: string[], parent?: string) => ({
     number, title: `Issue ${number}`, html_url: `u${number}`, state: "open", state_reason: null,
+    issue_dependencies_summary: { total_blocked_by: 0 },
     user: { login: "someone" }, created_at: "2026-02-03T04:05:06Z", labels: labels.map((name) => ({ name })),
     ...(parent && { parent_issue_url: `https://api.github.com/repos/${parent}` }),
   });

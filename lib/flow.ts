@@ -1,4 +1,4 @@
-// The automatic part of Thruline: approve, queue, start the Lead, build, review
+// The automatic part of Thruline: approve, start the Lead, build, review
 // each commit before it is pushed and send findings back. GitHub owns the stage
 // and the subtasks; the tables here only record what was already started or acted
 // on, so a repeated trigger or a restart does nothing twice. A unit of work is one sub-issue, or an issue that
@@ -93,7 +93,7 @@ export const MIGRATIONS = [
     position INTEGER NOT NULL,
     PRIMARY KEY (repo, issue)
   )`,
-  // Designs the user approved whose build has not started yet.
+  // Designs the user approved whose work has not started yet.
   `CREATE TABLE approvals (
     repo TEXT NOT NULL,
     issue INTEGER NOT NULL,
@@ -243,8 +243,6 @@ interface FlowDeps {
   allThreads(): Promise<Array<{ id: string }>>;
   changed(): void;
   queue: ReturnType<typeof createQueue>;
-  /** How many builds may run at once in one repository. */
-  buildLimit(): Promise<number>;
   builder(): Promise<{ providerId: string; model: string }>;
   reviewer(): Promise<{ providerId: string; model: string }>;
   leader(): Promise<{ providerId: string; model: string }>;
@@ -300,7 +298,7 @@ const stalled = (thread: LiveThread, since: number) =>
   thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
 
 export function createFlow({
-  bb, tracker, codeHost, db, projects, allThreads, changed, queue, buildLimit, builder, reviewer, leader,
+  bb, tracker, codeHost, db, projects, allThreads, changed, queue, builder, reviewer, leader,
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
@@ -309,7 +307,7 @@ export function createFlow({
   const keyOf = (repo: string, id: string) => `${repo}#${id}`;
   const leadKey = (repo: string, id: string) => `${keyOf(repo, id)}:lead`;
 
-  /** Runs one piece of work at a time for a card, a repository's queue or an issue's worktree. */
+  /** Runs one piece of work at a time for a card, the outbox or an issue's worktree. */
   function serial<T>(repo: string, id: string | "queue" | `worktree:${string}`, work: () => Promise<T>): Promise<T> {
     const key = `${repo}#${id}`;
     const next = (chains.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
@@ -610,77 +608,56 @@ export function createFlow({
     changed();
   }
 
+  const approval = (repo: string, id: string) => queue.approved(repo).find((found) => found.issue === id);
+
   /**
-   * Starts approved issues from the top of the queue while a build slot is free.
-   * An issue holds its slot while it is in Building and its Lead or a Build thread exists.
-   * A build that cannot start is retried before anything below it starts.
+   * Starts an approved issue unless it is blocked, which keeps the approval for a
+   * later check. Returns what went wrong with a start that failed, which the next
+   * check retries. Runs inside the card's chain.
    */
-  function startQueued(repo: string): Promise<{ id: string; error: unknown } | null> {
-    return serial(repo, "queue", async () => {
-      if (queue.approved(repo).length === 0) return null;
-      const limit = await buildLimit();
-      const [open, threads] = await Promise.all([tracker.list(repo, "open", 200), allThreads()]);
-      const alive = new Set(threads.map((thread) => thread.id));
-      const working = db.prepare(
-        `SELECT thread_id FROM leads WHERE repo = ? AND issue = ?
-         UNION ALL SELECT thread_id FROM builds WHERE repo = ? AND (issue = ? OR parent = ?)`,
-      );
-      let running = open.filter((issue) => {
-        if (issue.stage !== "building") return false;
-        const threadIds = working.all(repo, issue.id, repo, issue.id, issue.id) as Array<{ thread_id: string }>;
-        return threadIds.some((row) => alive.has(row.thread_id));
-      }).length;
-      // A thread started just before a failure is already working, so it goes first.
-      const halfStarted = ({ issue }: Approval) => lead.leadRow(repo, issue)?.state === "spawned";
-      const approvals = queue.approved(repo).sort((a, b) => Number(halfStarted(b)) - Number(halfStarted(a)));
-      for (const approval of approvals) {
-        const id = approval.issue;
-        try {
-          await serial(repo, id, async () => {
-            const issue = await tracker.view(repo, id);
-            // Closed, moved out of Ready or made a sub-issue since it was approved.
-            if (issue.stage !== "ready" || issue.parent !== null) {
-              queue.unapprove(repo, id);
-              errors.delete(keyOf(repo, id));
-              changed();
-            } else if (running < limit || halfStarted(approval)) {
-              await start(approval, repo, issue);
-              running++;
-            }
-          });
-        } catch (error) {
-          bb.log.warn(`build of ${keyOf(repo, id)} did not start: ${String(error)}`);
-          errors.set(keyOf(repo, id), "Build could not start, retrying");
-          changed();
-          return { id, error };
-        }
+  async function tryStart(repo: string, id: string): Promise<{ error: unknown } | null> {
+    const approved = approval(repo, id);
+    if (!approved) return null;
+    const key = keyOf(repo, id);
+    try {
+      const issue = await tracker.view(repo, id);
+      // Closed, moved out of Ready or made a sub-issue since it was approved.
+      if (issue.stage !== "ready" || issue.parent !== null) {
+        queue.unapprove(repo, id);
+        errors.delete(key);
+        changed();
+      } else if (issue.waitsOn.length === 0) {
+        await start(approved, repo, issue);
+      } else if (errors.delete(key)) {
+        changed();
       }
       return null;
-    });
+    } catch (error) {
+      bb.log.warn(`work on ${key} did not start: ${String(error)}`);
+      const reason = (error instanceof Error ? error.message : String(error)).split("\n")[0]!.slice(0, 200);
+      errors.set(key, `Build could not start, retrying: ${reason}`);
+      changed();
+      return { error };
+    }
   }
 
-  /** For callers whose own work has already succeeded: the next check retries. */
-  const startNext = (repo: string) =>
-    startQueued(repo).catch((error) => bb.log.warn(`queue of ${repo} not started: ${String(error)}`));
-
-  /** Approving queues the card. Returns its Lead thread once that has been started. */
+  /** Approving starts the work at once. Returns the Lead thread, or null while the issue is blocked. */
   async function approve(projectId: string, repo: string, id: string): Promise<{ threadId: string | null }> {
-    await serial(repo, id, async () => {
+    const failure = await serial(repo, id, async () => {
       const issue = await tracker.view(repo, id);
       const stage = issue.stage;
       // A second click arrives after the first one has moved the card.
-      if (stage === "building" && ((await lead.liveLead(repo, id)) || (await liveBuild(repo, id)))) return;
+      if (stage === "building" && ((await lead.liveLead(repo, id)) || (await liveBuild(repo, id)))) return null;
       if (stage !== "ready") throw new Error(`#${id} is not in Ready.`);
       if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}. Approve that one.`);
       lead.approveSubtasks(repo, issue);
       queue.approve(repo, id, projectId);
       errors.delete(keyOf(repo, id));
       changed();
+      return tryStart(repo, id);
     });
-    const failure = await startQueued(repo);
-    if (failure?.id === id) throw failure.error;
-    const waiting = queue.approved(repo).some((approval) => approval.issue === id);
-    return { threadId: waiting ? null : lead.leadRow(repo, id)?.thread_id ?? null };
+    if (failure) throw failure.error;
+    return { threadId: approval(repo, id) ? null : lead.leadRow(repo, id)?.thread_id ?? null };
   }
 
   /** Approves one subtask: added since the approval, or with a changed design. */
@@ -691,14 +668,13 @@ export function createFlow({
       .catch((error) => bb.log.warn(`${keyOf(repo, parent)} not advanced yet: ${String(error)}`));
   }
 
-  /** Moves a card by hand. Leaving Ready takes it out of the queue. */
+  /** Moves a card by hand. Leaving Ready withdraws an approval that has not started. */
   async function move(repo: string, id: string, stage: OpenStage): Promise<void> {
     await serial(repo, id, async () => {
       await tracker.setStage(repo, id, stage);
-      if (stage !== "ready") queue.unapprove(repo, id);
+      if (stage !== "ready" && queue.unapprove(repo, id)) errors.delete(keyOf(repo, id));
       changed();
     });
-    await startNext(repo);
   }
 
   /** Acts on a recorded verdict. Left unapplied when this throws, so the next check retries. */
@@ -895,8 +871,9 @@ export function createFlow({
           if (issue) await attempt(leadKey(repo, id), id, () => lead.tick(repo, issue));
         }
         await lead.flush();
-        // After the cards have moved, so freed slots are filled at once.
-        await startQueued(repo);
+        // All at once, so one slow or failing start holds back no other. After the
+        // cards have moved, so an issue they unblocked starts now.
+        await Promise.all(queue.approved(repo).map(({ issue }) => serial(repo, issue, () => tryStart(repo, issue))));
       } catch (error) {
         // Rate limits and outages: try again on the next run.
         bb.log.warn(`check of ${repo} failed: ${String(error)}`);
@@ -961,7 +938,8 @@ export function createFlow({
   }
 
   return {
-    ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, move, startNext, submit, verdict, reviewPassed, check, cardBlocker, sendRole, adoptBuild, liveBuild, serial,
+    ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, move, submit, verdict, reviewPassed, check,
+    cardBlocker, sendRole, adoptBuild, liveBuild, serial,
     lead,
   };
 }

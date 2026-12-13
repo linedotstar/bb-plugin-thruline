@@ -19,6 +19,8 @@ export interface IssueData {
   onBoard: boolean;
   /** The issue of this repository it is a sub-issue of, when that one is on the board. */
   parent: string | null;
+  /** What "blocked by" still waits on, such as "#12". */
+  waitsOn: string[];
   /** In the order the tracker keeps them. */
   subIssues: SubIssue[];
 }
@@ -122,12 +124,14 @@ const subState = (state: string, stateReason: string | null): SubIssue["state"] 
 // Reading. `gh issue` has no fields for sub-issues, so GraphQL and REST are used.
 
 const BLOCKER_LIMIT = 20;
+const BLOCKED_BY = `blockedBy(first: ${BLOCKER_LIMIT}) { pageInfo { hasNextPage } nodes { number state stateReason repository { nameWithOwner } } }`;
 const ISSUE_FIELDS = `number title url state stateReason createdAt author { login }
+  ${BLOCKED_BY}
   labels(first: 50) { nodes { name } }
   parent { number repository { nameWithOwner } labels(first: 50) { nodes { name } } }
   subIssues(first: 100) { nodes {
     number title url state stateReason repository { nameWithOwner }
-    blockedBy(first: ${BLOCKER_LIMIT}) { pageInfo { hasNextPage } nodes { number state stateReason repository { nameWithOwner } } }
+    ${BLOCKED_BY}
   } }`;
 
 interface Labels {
@@ -141,6 +145,11 @@ interface RawRef {
   repository: { nameWithOwner: string };
 }
 
+interface RawBlockers {
+  pageInfo: { hasNextPage: boolean };
+  nodes: RawRef[];
+}
+
 interface RawIssue {
   number: number;
   title: string;
@@ -151,12 +160,13 @@ interface RawIssue {
   state: "OPEN" | "CLOSED";
   stateReason: string | null;
   labels: Labels;
+  blockedBy: RawBlockers;
   parent: { number: number; repository: { nameWithOwner: string }; labels: Labels } | null;
   subIssues: {
     nodes: Array<RawRef & {
       title: string;
       url: string;
-      blockedBy: { pageInfo: { hasNextPage: boolean }; nodes: RawRef[] };
+      blockedBy: RawBlockers;
     }>;
   };
 }
@@ -175,7 +185,20 @@ interface RestIssue {
   repository?: { full_name?: string } | null;
   pull_request?: unknown;
   sub_issues_summary?: { total?: number };
+  issue_dependencies_summary?: { total_blocked_by?: number } | null;
 }
+
+interface RestBlocker {
+  number: number;
+  state: "open" | "closed";
+  state_reason?: string | null;
+  repository?: { full_name?: string } | null;
+  repository_url?: string;
+}
+
+// What REST returns for one page.
+const REST_PAGE = 100;
+const UNREADABLE = "unreadable links";
 
 const sameRepo = (repo: string, other: string) => other.toLowerCase() === repo.toLowerCase();
 
@@ -184,22 +207,28 @@ const DELETED_AUTHOR = "ghost";
 
 const names = (labels: Labels) => labels.nodes.map((label) => label.name);
 
-function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): SubIssue {
-  const waitsOn = raw.blockedBy.nodes
+/** The blockers not yet closed as completed, such as "#12" or "other/repo#3". */
+const openBlockers = (repo: string, blockers: RawRef[]): string[] =>
+  blockers
     .filter((blocker) => !(blocker.state === "CLOSED" && blocker.stateReason === "COMPLETED"))
     .map((blocker) => {
       const other = blocker.repository.nameWithOwner;
       return `${sameRepo(repo, other) ? "" : other}#${blocker.number}`;
     });
+
+function waitsOnOf(repo: string, { pageInfo, nodes }: RawBlockers): string[] {
   // Links that were not read must not count as unblocked.
-  if (raw.blockedBy.pageInfo.hasNextPage) waitsOn.push("more issues");
+  return [...openBlockers(repo, nodes), ...(pageInfo.hasNextPage ? ["more issues"] : [])];
+}
+
+function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): SubIssue {
   return {
     id: String(raw.number),
     title: raw.title,
     url: raw.url,
     state: subState(raw.state, raw.stateReason),
     local: sameRepo(repo, raw.repository.nameWithOwner),
-    waitsOn,
+    waitsOn: waitsOnOf(repo, raw.blockedBy),
   };
 }
 
@@ -217,24 +246,40 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     stage: stageOf(labels, open, raw.stateReason ?? ""),
     onBoard: isOnBoard(labels),
     parent: parent && isOnBoard(names(parent.labels)) ? String(parent.number) : null,
+    waitsOn: waitsOnOf(repo, raw.blockedBy),
     subIssues: raw.subIssues.nodes.map((node) => toSubIssue(repo, node)),
   };
 }
 
 const PARENT_URL = /\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/;
 
-function restSubIssue(repo: string, raw: RestIssue, waitsOn: number[]): SubIssue {
+const restRepository = (repo: string, raw: { repository?: { full_name?: string } | null; repository_url?: string }) =>
+  raw.repository?.full_name ?? /\/repos\/([^/]+\/[^/]+)$/.exec(raw.repository_url ?? "")?.[1] ?? repo;
+
+// REST spells in lower case what GraphQL, and so the rest of the module, spells in upper.
+const restState = (raw: { state: "open" | "closed"; state_reason?: string | null }) => ({
+  state: raw.state.toUpperCase() as RawRef["state"],
+  stateReason: raw.state_reason?.toUpperCase() ?? "",
+});
+
+const isBlocker = (value: unknown): value is RestBlocker => {
+  const blocker = value as Partial<RestBlocker> | null;
+  return typeof blocker?.number === "number" && (blocker.state === "open" || blocker.state === "closed");
+};
+
+function restSubIssue(repo: string, raw: RestIssue, waitsOn: string[]): SubIssue {
+  const { state, stateReason } = restState(raw);
   return {
     id: String(raw.number),
     title: raw.title,
     url: raw.html_url,
-    state: subState(raw.state.toUpperCase(), raw.state_reason),
+    state: subState(state, stateReason),
     local: sameRepo(repo, raw.repository?.full_name ?? repo),
-    waitsOn: waitsOn.map((number) => `#${number}`),
+    waitsOn,
   };
 }
 
-function restIssue(raw: RestIssue, subIssues: SubIssue[]): Omit<IssueData, "parent"> {
+function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Omit<IssueData, "parent"> {
   const labels = raw.labels.map((label) => label.name);
   const open = raw.state === "open";
   return {
@@ -244,8 +289,9 @@ function restIssue(raw: RestIssue, subIssues: SubIssue[]): Omit<IssueData, "pare
     author: raw.user?.login ?? DELETED_AUTHOR,
     createdAt: raw.created_at,
     open,
-    stage: stageOf(labels, open, raw.state_reason ?? ""),
+    stage: stageOf(labels, open, restState(raw).stateReason),
     onBoard: isOnBoard(labels),
+      waitsOn,
     subIssues,
   };
 }
@@ -270,6 +316,26 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     return (JSON.parse(out) as { data: { repository: T } }).data.repository;
   }
 
+  /** What an open issue still waits on. Links that cannot be read count as a blocker. */
+  async function restWaitsOn(repo: string, issue: RestIssue): Promise<string[]> {
+    const total = issue.issue_dependencies_summary?.total_blocked_by;
+    if (issue.state !== "open" || total === 0) return [];
+    try {
+      const out = await run(["api", `repos/${repo}/issues/${issue.number}/dependencies/blocked_by?per_page=${REST_PAGE}`]);
+      const found: unknown = JSON.parse(out);
+      if (!Array.isArray(found) || !found.every(isBlocker)) return [UNREADABLE];
+      const refs = found.map((blocker) => {
+        const { state, stateReason } = restState(blocker);
+        return { number: blocker.number, state, stateReason, repository: { nameWithOwner: restRepository(repo, blocker) } };
+      });
+      // Without a total to compare with, a full page may not be the last.
+      const unread = total === undefined ? found.length === REST_PAGE : found.length < total;
+      return [...openBlockers(repo, refs), ...(unread ? [UNREADABLE] : [])];
+    } catch {
+      return [UNREADABLE];
+    }
+  }
+
   /** REST avoids the expensive GraphQL connection-cost calculation. */
   async function restList(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[] | null> {
     const found: Array<Omit<IssueData, "parent">> = [];
@@ -284,9 +350,10 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
       if (!Array.isArray(raw)) return null;
       const issues = raw.filter((issue) => !issue.pull_request);
       const converted = await Promise.all(issues.map(async (issue) => {
-        if (!(issue.sub_issues_summary?.total ?? 0)) return restIssue(issue, []);
+        const waitsOn = await restWaitsOn(repo, issue);
+        if (!(issue.sub_issues_summary?.total ?? 0)) return restIssue(issue, waitsOn, []);
         const subIssues = await restSubIssues(repo, issue.number);
-        return subIssues && restIssue(issue, subIssues);
+        return subIssues && restIssue(issue, waitsOn, subIssues);
       }));
       if (converted.some((issue) => issue === null)) return null;
       found.push(...converted as Array<Omit<IssueData, "parent">>);
@@ -322,10 +389,9 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     try { subs = JSON.parse(out) as RestIssue[]; } catch { return null; }
     if (!Array.isArray(subs)) return null;
     return Promise.all(subs.map(async (sub) => {
-      const blockedOut = await run(["api", `repos/${repo}/issues/${sub.number}/dependencies/blocked_by`]);
-      let blocked: Array<{ number: number }>;
-      try { blocked = JSON.parse(blockedOut) as Array<{ number: number }>; } catch { blocked = []; }
-      return restSubIssue(repo, sub, blocked.map((blocker) => blocker.number));
+      // One in another repository waits for that reason alone, so its links are not read.
+      const local = sameRepo(repo, sub.repository?.full_name ?? repo);
+      return restSubIssue(repo, sub, local ? await restWaitsOn(repo, sub) : []);
     }));
   }
 
@@ -338,9 +404,11 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     try { issue = JSON.parse(out) as RestIssue; } catch { return null; }
     if (!issue || typeof issue.number !== "number") return null;
     const subIssues = await restSubIssues(repo, issue.number);
-    const parents = subIssues && (await restParents(repo, [issue]));
+    if (!subIssues) return null;
+    const waitsOn = await restWaitsOn(repo, issue);
+    const parents = await restParents(repo, [issue]);
     return parents && {
-      issue: { ...restIssue(issue, subIssues), parent: parents[0]! },
+      issue: { ...restIssue(issue, waitsOn, subIssues), parent: parents[0]! },
       labels: issue.labels.map((label) => label.name),
     };
   }

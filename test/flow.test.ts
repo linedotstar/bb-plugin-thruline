@@ -23,7 +23,8 @@ function world(stage = "ready", count = 1) {
   };
   const pr = prFor(1);
   const gh = { down: false, editsFail: false };
-  const bbState = { spawnFails: false, sendFails: false };
+  // `failing` and `held` are the issues whose threads fail to start, or take until released.
+  const bbState = { spawnFails: false, sendFails: false, failing: new Set<string>(), held: new Map<string, Promise<void>>() };
   const threads = [makeThreadResponse({ id: "thr_design", projectId: "proj_1", title: "Design chat" })];
   const metadata = new Map<string, Record<string, unknown>>();
   const environments = new Map<string, any>();
@@ -100,7 +101,8 @@ function world(stage = "ready", count = 1) {
       getPluginMetadata: async ({ threadId }: { threadId: string }) =>
         (metadata.get(threadId) ?? {}) as never,
       spawn: async (args: any) => {
-        if (bbState.spawnFails) throw new Error("no such provider");
+        await bbState.held.get(args.pluginMetadata.issue);
+        if (bbState.spawnFails || bbState.failing.has(args.pluginMetadata.issue)) throw new Error("no such provider");
         spawns.push(args);
         const thread = makeThreadResponse({
           id: `thr_${spawns.length}`, projectId: args.projectId, title: args.title, originPluginId: "thruline",
@@ -153,7 +155,7 @@ function world(stage = "ready", count = 1) {
   const stageNow = (number = 1) => issues[number - 1]!.labels[0]!.replace("thruline:", "");
   const reorder = (number: number, target: number) =>
     harness.behavior.callRpc("reorder", { repo: "me/app", id: String(number), target: String(target) });
-  /** The issues the queue has started, in order. */
+  /** The issues whose Leads were started, in order. */
   const started = () => spawns.filter((s) => s.pluginMetadata.role === "lead").map((s) => s.pluginMetadata.issue);
   /** The unit's Build thread hands commit `n` to review. */
   const submit = (n: number, number = 1, threadId = threadOf("build", number)!) =>
@@ -368,7 +370,6 @@ describe("the issue's worktree", () => {
 
   it("is not shared between issues", async () => {
     const w = world("ready", 2);
-    await w.harness.behavior.setSettings({ buildLimit: 2 });
     await w.approve(1);
     await w.approve(2);
     expect(where(w)).toEqual(["new", "env_1", "new", "env_2"]);
@@ -746,82 +747,98 @@ describe("priority", () => {
   });
 });
 
-describe("build queue", () => {
-  const queued = async (w: ReturnType<typeof world>) =>
-    Object.fromEntries((await w.cards()).map((c: any) => [c.id, c.queued]));
+describe("starting approved work", () => {
+  const seen = async (w: ReturnType<typeof world>) =>
+    Object.fromEntries((await w.cards()).map((c: any) => [c.id, [c.stage, c.approved, c.waiting]]));
+  const blockers = async (w: ReturnType<typeof world>) =>
+    Object.fromEntries((await w.cards()).map((c: any) => [c.id, c.blocker]));
+  const reload = (w: ReturnType<typeof world>) => w.harness.lifecycle.reload(createThruline(w.runGh));
 
-  /** #1 building, #2 and #3 approved and waiting. */
-  async function busy() {
+  it("starts every approved issue at once", async () => {
     const w = world("ready", 3);
-    await w.approve(1);
-    expect(await w.approve(2)).toEqual({ threadId: null });
-    await w.approve(3);
-    return w;
-  }
-
-  it("builds one at a time and starts from the top when the slot frees", async () => {
-    const w = await busy();
-    expect(w.started()).toEqual(["1"]);
-    expect(w.stageNow(2)).toBe("ready");
-    expect(await queued(w)).toEqual({ 1: null, 2: 1, 3: 2 });
-    await w.reorder(3, 2);
-    expect(await queued(w)).toEqual({ 1: null, 2: 2, 3: 1 });
-    await w.check();
-    expect(w.started()).toEqual(["1"]);
-    await w.round(1, "pass");
-    expect(w.started()).toEqual(["1", "3"]);
-    expect(w.stageNow(3)).toBe("building");
-    expect(w.stageNow(2)).toBe("ready");
+    for (const number of [3, 1, 2]) expect((await w.approve(number)).threadId).not.toBeNull();
+    expect(w.started()).toEqual(["3", "1", "2"]);
+    expect([1, 2, 3].map((number) => w.stageNow(number))).toEqual(["building", "building", "building"]);
   });
 
-  it("starts by priority, not by approval order", async () => {
+  it("starts each issue once however often it is approved and checked", async () => {
     const w = world("ready", 3);
-    await w.cards();
-    await w.approve(3);
+    await Promise.all([1, 2, 3, 1, 2, 3].map((number) => w.approveOnly(number)));
+    await Promise.all([w.check(), w.check()]);
     await w.approve(2);
-    await w.approve(1);
-    w.issues[2]!.state = "CLOSED";
-    await w.check();
-    expect(w.started()).toEqual(["3", "1"]);
+    expect(w.started().sort()).toEqual(["1", "2", "3"]);
+    expect(w.spawned("build")).toHaveLength(3);
   });
 
-  it("builds as many at once as the setting allows", async () => {
+  it("starts the others while one start fails, says why, and retries it", async () => {
     const w = world("ready", 3);
-    await w.harness.behavior.setSettings({ buildLimit: 2 });
-    await Promise.all([w.approve(1), w.approve(2), w.approve(3)]);
+    w.bbState.failing.add("1");
+    await expect(w.approve(1)).rejects.toThrow("no such provider");
+    await w.approve(2);
+    await w.approve(3);
+    expect(w.started()).toEqual(["2", "3"]);
     await w.check();
-    expect(w.started()).toHaveLength(2);
-    expect(Object.values(await queued(w)).filter((place) => place !== null)).toEqual([1]);
+    expect(await blockers(w)).toEqual({ 1: "Build could not start, retrying: no such provider", 2: null, 3: null });
+    expect((await seen(w))[1]).toEqual(["ready", true, null]);
+    w.bbState.failing.clear();
+    await w.check();
+    expect(w.started()).toEqual(["2", "3", "1"]);
+    expect((await blockers(w))[1]).toBeNull();
   });
 
-  it("starts each approved issue once across repeated checks and a reload", async () => {
-    const w = await busy();
-    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
-    w.issues[0]!.state = "CLOSED";
-    await Promise.all([next.harness.behavior.runSchedule("check"), next.harness.behavior.runSchedule("check")]);
-    await next.harness.behavior.runSchedule("check");
-    expect(w.started()).toEqual(["1", "2"]);
+  it("does not make other starts wait for a slow one", async () => {
+    const w = world("ready", 2);
+    let release = () => {};
+    w.bbState.held.set("1", new Promise<void>((resolve) => (release = resolve)));
+    const slow = w.approveOnly(1);
+    expect((await w.approveOnly(2)).threadId).not.toBeNull();
+    expect(w.started()).toEqual(["2"]);
+    release();
+    await slow;
+    expect(w.started()).toEqual(["2", "1"]);
   });
 
-  it("drops the approval of a card moved out of Ready", async () => {
-    const w = await busy();
-    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "2", stage: "talking" });
-    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "2", stage: "ready" });
-    expect(await queued(w)).toEqual({ 1: null, 2: null, 3: 1 });
-    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "1", stage: "review" });
-    expect(w.started()).toEqual(["1", "3"]);
-  });
-
-  it("holds the queue behind a build that cannot start until it is moved down or retried", async () => {
+  it("retries every failed start after a restart, each once", async () => {
     const w = world("ready", 2);
     w.bbState.spawnFails = true;
     await expect(w.approve(1)).rejects.toThrow("no such provider");
-    expect(await w.approve(2)).toEqual({ threadId: null });
-    expect((await w.card()).blocker).toBe("Build could not start, retrying");
+    await expect(w.approve(2)).rejects.toThrow("no such provider");
+    const next = await reload(w);
     w.bbState.spawnFails = false;
+    await Promise.all([next.harness.behavior.runSchedule("check"), next.harness.behavior.runSchedule("check")]);
+    await next.harness.behavior.runSchedule("check");
+    expect(w.started().sort()).toEqual(["1", "2"]);
+  });
+
+  it("holds a blocked issue, and only that one, until its blocker is completed", async () => {
+    const w = world("ready", 3);
+    w.issues[0]!.blockedBy = [3];
+    expect(await w.approve(1)).toEqual({ threadId: null });
+    await w.approve(2);
     await w.check();
-    expect(w.started()).toEqual(["1"]);
-    expect((await w.card()).blocker).toBeNull();
+    expect(w.started()).toEqual(["2"]);
+    expect((await seen(w))[1]).toEqual(["ready", true, "Waits on #3"]);
+    // Closed as not planned still blocks.
+    Object.assign(w.issues[2]!, { state: "CLOSED", stateReason: "NOT_PLANNED" });
+    const next = await reload(w);
+    await next.harness.behavior.runSchedule("check");
+    expect(w.started()).toEqual(["2"]);
+    w.issues[2]!.stateReason = "COMPLETED";
+    await next.harness.behavior.runSchedule("check");
+    expect(w.started()).toEqual(["2", "1"]);
+    expect(w.stageNow(1)).toBe("building");
+  });
+
+  it("drops the approval and the error of a card moved out of Ready", async () => {
+    const w = world();
+    w.bbState.spawnFails = true;
+    await expect(w.approve()).rejects.toThrow("no such provider");
+    w.bbState.spawnFails = false;
+    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "1", stage: "talking" });
+    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "1", stage: "ready" });
+    await w.check();
+    expect(w.spawns).toEqual([]);
+    expect(await w.card()).toMatchObject({ approved: false, blocker: null });
   });
 
   it("tells an attached Build thread once when moving its card fails", async () => {
@@ -965,7 +982,7 @@ describe("subtasks", () => {
     await w.merge(2);
     expect((await w.cli(w.lead(), "start", "3")).stderr).toContain("waits for the user's approval");
     expect(w.issue.state).toBe("OPEN");
-    expect((await w.subtasks())[1]).toMatchObject({ id: "3", stage: "ready", queued: null });
+    expect((await w.subtasks())[1]).toMatchObject({ id: "3", stage: "ready", approved: false });
     w.sent.length = 0;
     await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: "1", id: "3" });
     expect(w.sentTo(w.lead())).toEqual([expect.stringContaining("#3 can be started now")]);
@@ -1303,7 +1320,7 @@ describe("importing an issue written outside Thruline", () => {
     await Promise.all([call(w, "readyAsIs"), call(w, "readyAsIs")]);
     await call(w, "readyAsIs");
     expect(w.spawns).toEqual([]);
-    expect(await w.card()).toMatchObject({ stage: "ready", queued: null });
+    expect(await w.card()).toMatchObject({ stage: "ready", approved: false });
     expect(await listed(w)).toEqual([]);
     await expect(call(w, "design")).rejects.toThrow("already in Ready");
     await w.approve();
