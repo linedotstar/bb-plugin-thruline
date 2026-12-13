@@ -66,6 +66,16 @@ describe("blocked-by links read over REST", () => {
     expect(await waitsOn()).toEqual([["unreadable links"], ["unreadable links"]]);
   });
 
+  it.each([
+    ["all of the reported total", { total_blocked_by: 100 }, []],
+    ["short of a larger total", { total_blocked_by: 101 }, ["unreadable links"]],
+    ["without a total", null, ["unreadable links"]],
+  ])("reads a full page that is %s", async (_, summary, expected) => {
+    const full = Array.from({ length: 100 }, (_, i) => blocker(i + 3, "closed", "completed"));
+    const { waitsOn } = rest(() => JSON.stringify(full), { issue_dependencies_summary: summary });
+    expect(await waitsOn()).toEqual([expected, expected]);
+  });
+
   it("reads no links for an issue that has none", async () => {
     const { waitsOn, calls } = rest(() => "[]", { issue_dependencies_summary: { total_blocked_by: 0 } });
     expect(await waitsOn()).toEqual([[], []]);

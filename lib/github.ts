@@ -273,7 +273,8 @@ export function github(run: RunGh, useRest = run === execGh) {
         const { state, stateReason } = restState(blocker);
         return { number: blocker.number, state, stateReason, repository: { nameWithOwner: restRepository(repo, blocker) } };
       });
-      const unread = found.length === REST_PAGE || found.length < (total ?? 0);
+      // Without a total to compare with, a full page may not be the last.
+      const unread = total === undefined ? found.length === REST_PAGE : found.length < total;
       return [...openBlockers(repo, refs), ...(unread ? [UNREADABLE] : [])];
     } catch {
       return [UNREADABLE];
