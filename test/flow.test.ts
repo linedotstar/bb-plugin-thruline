@@ -1261,6 +1261,19 @@ describe("starting approved work", () => {
     expect(w.started().sort()).toEqual(["1", "2"]);
   });
 
+  it("shows what blocks a row before approval, until the blocker is completed", async () => {
+    const w = world("ready", 2);
+    const blocked = async () => (await w.cards()).find((c: any) => c.id === "1").blocked;
+    w.issues[0]!.blockedBy = [2];
+    const link = { by: [{ name: "#2", url: "https://github.com/me/app/issues/2", local: true }], unread: false };
+    expect(await blocked()).toEqual(link);
+    // Closed as not planned still blocks.
+    Object.assign(w.issues[1]!, { state: "CLOSED", stateReason: "NOT_PLANNED" });
+    expect(await blocked()).toEqual(link);
+    w.issues[1]!.stateReason = "COMPLETED";
+    expect(await blocked()).toBeNull();
+  });
+
   it("holds a blocked issue, and only that one, until its blocker is completed", async () => {
     const w = world("ready", 3);
     w.issues[0]!.blockedBy = [3];
@@ -1459,7 +1472,9 @@ describe("subtasks", () => {
     await w.approve();
     expect(w.spawns[0].prompt).toContain("Start #3 now.");
     expect((await w.cli(w.lead(), "start", "2")).stderr).toContain("waits on #3");
-    expect((await w.subtasks())[0]).toMatchObject({ id: "2", waiting: "Waits on #3" });
+    expect((await w.subtasks())[0]).toMatchObject({
+      id: "2", waiting: "Waits on #3", url: "https://github.com/me/app/issues/2", blocked: { by: [{ name: "#3" }] },
+    });
     await w.build(3);
     await w.merge(3);
     expect(w.sentTo(w.lead())).toEqual([expect.stringContaining("#2 can be started now")]);

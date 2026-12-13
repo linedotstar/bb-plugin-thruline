@@ -15,7 +15,7 @@ import { createQueue } from "./lib/queue";
 import { waitsNote } from "./lib/subtasks";
 import { createReads, execGh, type RunGh } from "./lib/gh";
 import { POLL_MS, conditionalReads, createStore } from "./lib/store";
-import { githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
+import { blockedOf, githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
 const MAX_FINDINGS = 30_000;
@@ -39,6 +39,11 @@ const pullRequest = z.object({
   mergeable: z.enum(["clean", "conflicting", "unknown"]),
   checkRuns: z.array(z.object({ name: z.string(), url: z.string(), finished: z.boolean(), failed: z.boolean() })).nullable(),
 });
+// The open "blocked by" links, approved or not; null when nothing blocks.
+const blocked = z.object({
+  by: z.array(z.object({ name: z.string(), url: z.string(), local: z.boolean() })),
+  unread: z.boolean(),
+}).nullable();
 const subtask = z.object({
   id: z.string(),
   name: z.string(),
@@ -55,6 +60,8 @@ const subtask = z.object({
   waiting: z.string().nullable(),
   // The thread a question or a wait on Design is about.
   asking: z.string().nullable(),
+  url: z.string(),
+  blocked,
 });
 const card = z.object({
   id: z.string(),
@@ -73,6 +80,7 @@ const card = z.object({
   waiting: z.string().nullable(),
   // The thread a question or a wait on Design is about.
   asking: z.string().nullable(),
+  blocked,
   // Sub-issues, once the design is approved. Empty when there are none to show.
   subtasks: z.array(subtask),
 });
@@ -468,6 +476,8 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
             approved: false,
             threads: linked(sub.id),
             pr: pr ?? null,
+            url: sub.url,
+            blocked: sub.state === "open" ? blockedOf(project.repo, sub.waitsOn) : null,
             handled: flow.handles(project.repo, sub.id, issue.stage),
             reviewPassed: flow.reviewPassed(project.repo, sub.id),
           };
@@ -485,13 +495,14 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
           : null;
         const waiting = approved ? waitsNote(issue.waitsOn) : pending?.waiting ?? null;
         const asking = pending?.asking ?? null;
+        const blocked = issue.open ? blockedOf(project.repo, issue.waitsOn) : null;
         const subtasks = subtasksOf(issue);
         const reviewPassed = flow.reviewPassed(project.repo, id);
         const threads = linked(id);
         const handled = flow.handles(project.repo, id, stage);
         return [{
           id, title, url, stage, threads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting, asking,
-          subtasks,
+          blocked, subtasks,
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.

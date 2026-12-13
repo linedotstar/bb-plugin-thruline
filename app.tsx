@@ -1,5 +1,5 @@
 // Thruline frontend: the Track button on threads and the list page.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent, FormEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { Card, ThreadRef, rpcContract } from "./server";
@@ -13,6 +13,7 @@ import {
   type IssueRow, type ListThread, type Need, type Subtask,
 } from "./lib/list";
 import { isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
+import type { Blocked } from "./lib/tracker";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
@@ -302,7 +303,7 @@ function Threads({ threads }: { threads: ListThread[] }) {
 
 function Toggle({ open, onToggle, children }: { open: boolean; onToggle: () => void; children: ReactNode }) {
   return (
-    <button type="button" className="min-w-0 flex-1 text-left font-medium" aria-expanded={open} onClick={onToggle}>
+    <button type="button" className="min-w-0 flex-1 basis-48 text-left font-medium" aria-expanded={open} onClick={onToggle}>
       <span aria-hidden className="mr-1 text-muted-foreground">
         {open ? "▾" : "▸"}
       </span>
@@ -406,15 +407,73 @@ function Flow({ name, steps }: { name: string; steps: Step[] }) {
   );
 }
 
+// The row of an issue in this list, found by its page.
+const rowOfIssue = (url: string) => document.querySelector<HTMLElement>(`[data-issue="${url}" i]`);
+const highlight = (url: string, on: boolean) => rowOfIssue(url)?.toggleAttribute("data-hot", on);
+const hotClass = "data-[hot]:ring-2 data-[hot]:ring-timeline-accent";
+const HOT_MS = 1500;
+
+// One blocker. With a row in the list it points there; otherwise, and from another repository, to GitHub.
+function Blocker({ blocker: { name, url, local } }: { blocker: Blocked["by"][number] }) {
+  const light = (on: boolean) => {
+    if (local) highlight(url, on);
+  };
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+      draggable={false}
+      className="underline underline-offset-2"
+      onMouseEnter={() => light(true)}
+      onMouseLeave={() => light(false)}
+      onFocus={() => light(true)}
+      onBlur={() => light(false)}
+      onClick={(event) => {
+        const row = local ? rowOfIssue(url) : null;
+        // A modified click still opens the issue.
+        if (!row || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        event.preventDefault();
+        row.scrollIntoView({ block: "center", behavior: "smooth" });
+        highlight(url, true);
+        // The row may move from under the pointer, which ends the hover.
+        setTimeout(() => highlight(url, false), HOT_MS);
+      }}
+    >
+      {name}
+      {local ? null : " ↗"}
+    </a>
+  );
+}
+
+function BlockedBadge({ blocked: { by, unread } }: { blocked: Blocked }) {
+  return (
+    <p className="inline-flex flex-wrap items-center gap-1 rounded-full border border-warning bg-warning/10 px-2 py-0.5 text-xs">
+      <span aria-hidden>⊘</span>
+      <span>
+        {by.length === 0 ? "Blocked: links unreadable" : "Blocked by "}
+        {by.map((blocker, index) => (
+          <Fragment key={blocker.name}>
+            {index > 0 ? ", " : ""}
+            <Blocker blocker={blocker} />
+          </Fragment>
+        ))}
+        {by.length > 0 && unread ? ", and more" : ""}
+      </span>
+    </p>
+  );
+}
+
 // `steps` is null under Done, which shows words instead.
 function SubtaskItem({ subtask, steps }: { subtask: Subtask; steps: Step[] | null }) {
   const [open, setOpen] = useState(false);
   return (
-    <li className="space-y-2 border-l border-border pl-3">
+    <li data-issue={subtask.url} className={`space-y-2 border-l border-border pl-3 ${hotClass}`}>
       <div className="flex flex-wrap items-center gap-2">
         <Toggle open={open} onToggle={() => setOpen(!open)}>
           {subtask.name}
         </Toggle>
+        {subtask.blocked ? <BlockedBadge blocked={subtask.blocked} /> : null}
         {steps ? null : (
           <>
             <StatusBadge status={subtaskStatus(subtask)} />
@@ -521,7 +580,8 @@ function IssueItem({
   const droppable = ordering && ordering.dragging !== null && ordering.dragging !== row.id;
   return (
     <li
-      className={`${cardClass} ${needs.length > 0 ? "border-l-4 border-l-primary" : ""} ${over && droppable ? "outline-dashed outline-1 outline-primary" : ""} ${ordering ? "cursor-grab active:cursor-grabbing" : ""}`}
+      data-issue={row.url}
+      className={`${cardClass} ${hotClass} ${needs.length > 0 ? "border-l-4 border-l-primary" : ""} ${over && droppable ? "outline-dashed outline-1 outline-primary" : ""} ${ordering ? "cursor-grab active:cursor-grabbing" : ""}`}
       draggable={Boolean(ordering)}
       onDragStart={(event: DragEvent) => {
         event.dataTransfer.effectAllowed = "move";
@@ -549,6 +609,7 @@ function IssueItem({
         <Toggle open={open} onToggle={() => setOpen(!open)}>
           <span className="text-muted-foreground">#{row.id}</span> {row.title}
         </Toggle>
+        {row.blocked ? <BlockedBadge blocked={row.blocked} /> : null}
         {flowing ? null : (
           <>
             <span className="text-xs text-muted-foreground">

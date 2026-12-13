@@ -38,6 +38,18 @@ export interface SubIssue {
   waitsOn: string[];
 }
 
+/** The open "blocked by" links of an issue, to show on its row. */
+export interface Blocked {
+  by: Array<{
+    /** Such as "#12", or "other/repo#3" when it is another repository's. */
+    name: string;
+    url: string;
+    local: boolean;
+  }>;
+  /** There are links beyond these that were not read. */
+  unread: boolean;
+}
+
 export interface IssueRef {
   repo: string;
   id: string;
@@ -240,6 +252,9 @@ const DELETED_AUTHOR = "ghost";
 
 const names = (labels: Labels) => labels.nodes.map((label) => label.name);
 
+/** How `openBlockers` names one. */
+const BLOCKER = /^([\w.-]+\/[\w.-]+)?#(\d+)$/;
+
 /** The blockers not yet closed as completed, such as "#12" or "other/repo#3". */
 const openBlockers = (repo: string, blockers: RawRef[]): string[] =>
   blockers
@@ -252,6 +267,17 @@ const openBlockers = (repo: string, blockers: RawRef[]): string[] =>
 function waitsOnOf(repo: string, { pageInfo, nodes }: RawBlockers): string[] {
   // Links that were not read must not count as unblocked.
   return [...openBlockers(repo, nodes), ...(pageInfo.hasNextPage ? ["more issues"] : [])];
+}
+
+/** A `waitsOn` list as links, or null when nothing blocks. */
+export function blockedOf(repo: string, waitsOn: string[]): Blocked | null {
+  if (waitsOn.length === 0) return null;
+  const by = waitsOn.flatMap((name) => {
+    const [, other, number] = BLOCKER.exec(name) ?? [];
+    return number ? [{ name, url: `https://github.com/${other ?? repo}/issues/${number}`, local: !other }] : [];
+  });
+  // What is not an issue's name stands for links that were not read.
+  return { by, unread: by.length < waitsOn.length };
 }
 
 function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): SubIssue {
