@@ -1,0 +1,381 @@
+// The issue tracker: GitHub Issues. Only this module knows how issues are stored
+// there, including stages (labels), sub-issues, "blocked by" links, and the
+// commands and closing keywords that threads are told to use. The rest of the
+// plugin treats an issue ID as opaque text.
+import { OPEN_STAGES, type OpenStage, type Stage } from "./board";
+import type { Reads, RunGh } from "./gh";
+
+export interface IssueData {
+  id: string;
+  title: string;
+  url: string;
+  open: boolean;
+  /** Null when the issue is not shown in the list. */
+  stage: Stage | null;
+  /** Thruline manages it, whether or not it has a stage to show. */
+  onBoard: boolean;
+  /** The issue of this repository it is a sub-issue of, when that one is on the board. */
+  parent: string | null;
+  /** In the order the tracker keeps them. */
+  subIssues: SubIssue[];
+}
+
+/** A subtask: one sub-issue, worked in one pull request. */
+export interface SubIssue {
+  id: string;
+  title: string;
+  url: string;
+  /** "dropped" is closed without being done. */
+  state: "open" | "completed" | "dropped";
+  /** False when it lives in another repository, where nothing can be built for it. */
+  local: boolean;
+  /** What "blocked by" still waits on, such as "#12". */
+  waitsOn: string[];
+}
+
+export interface IssueRef {
+  repo: string;
+  id: string;
+}
+
+// Issue IDs.
+
+export const isIssueId = (value: string): boolean => /^[1-9]\d*$/.test(value);
+
+/** The ID a person or agent typed, such as "#12", or null. */
+export function parseIssueId(value: string): string | null {
+  const number = Number(value.replace(/^#/, ""));
+  return Number.isSafeInteger(number) && number > 0 ? String(number) : null;
+}
+
+/** Oldest first. */
+export const compareIds = (a: string, b: string): number => a.localeCompare(b, "en", { numeric: true });
+
+// What is written into issues, and what threads are told to do with them.
+
+const THREAD_NOTE_PREFIX = "bb thread:";
+
+/** How an issue records which bb thread it came from. */
+export const threadNote = (threadId: string): string =>
+  `${THREAD_NOTE_PREFIX} ${threadId}\n<!-- thruline:thread ${threadId} -->`;
+
+export const keepThreadNotes = `Keep any "${THREAD_NOTE_PREFIX}" lines already in the issue.`;
+
+export const SUB_ISSUES = "GitHub sub-issues";
+
+export const readCommand = ({ repo, id }: IssueRef): string => `gh issue view ${id} --repo ${repo} --comments`;
+
+export const editCommand = ({ repo, id }: IssueRef): string => `gh issue edit ${id} --repo ${repo} --body-file -`;
+
+export const splitInstructions = ({ repo, id }: IssueRef): string =>
+  `If it needs more than one pull request, split it into ${SUB_ISSUES}, one per pull request, in the order they should be built. Create each with \`gh issue create --repo ${repo}\`, then add it with \`gh api repos/${repo}/issues/${id}/sub_issues -F sub_issue_id="$(gh api repos/${repo}/issues/<new number> --jq .id)"\`. An issue that needs only one has no sub-issues.`;
+
+/** The words that make a pull request close the issue. */
+export const closingKeyword = (id: string): string => `Closes #${id}`;
+
+// Which issues a pull request closes.
+
+/** Read from the description, for when GitHub's own answer is not available. */
+export function issuesClosedBy(repo: string, body: string | null): string[] {
+  if (!body) return [];
+  const ids = new Set<string>();
+  const keyword = /(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:(?:[\w.-]+\/[\w.-]+)#)?(\d+)/gi;
+  for (const match of body.matchAll(keyword)) ids.add(String(Number(match[1])));
+  const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const match of body.matchAll(new RegExp(`github\\.com/${escaped}/issues/(\\d+)`, "gi"))) {
+    ids.add(String(Number(match[1])));
+  }
+  return [...ids];
+}
+
+/** The ID behind one of GitHub's closing references, or null when it is another repository's. */
+export function referencedIssue(repo: string, reference: { number: number; url: string }): string | null {
+  return reference.url.toLowerCase().startsWith(`https://github.com/${repo}/issues/`.toLowerCase())
+    ? String(reference.number)
+    : null;
+}
+
+// Stages are labels.
+
+const LABEL_PREFIX = "thruline:";
+const stageLabel = (stage: OpenStage): string => `${LABEL_PREFIX}${stage}`;
+
+const isOnBoard = (labels: string[]): boolean => labels.some((label) => label.startsWith(LABEL_PREFIX));
+
+/** The stage an issue is in, or null when it is not shown. */
+export function stageOf(labels: string[], open: boolean, stateReason: string): Stage | null {
+  if (!isOnBoard(labels)) return null;
+  if (!open) return stateReason === "NOT_PLANNED" ? null : "done";
+  // With more than one stage label, the furthest along wins.
+  return [...OPEN_STAGES].reverse().find((stage) => labels.includes(stageLabel(stage))) ?? null;
+}
+
+const subState = (state: string, stateReason: string | null): SubIssue["state"] =>
+  state === "OPEN" ? "open" : stateReason === "COMPLETED" ? "completed" : "dropped";
+
+// Reading. `gh issue` has no fields for sub-issues, so GraphQL and REST are used.
+
+const BLOCKER_LIMIT = 20;
+const ISSUE_FIELDS = `number title url state stateReason
+  labels(first: 50) { nodes { name } }
+  parent { number repository { nameWithOwner } labels(first: 50) { nodes { name } } }
+  subIssues(first: 100) { nodes {
+    number title url state stateReason repository { nameWithOwner }
+    blockedBy(first: ${BLOCKER_LIMIT}) { pageInfo { hasNextPage } nodes { number state stateReason repository { nameWithOwner } } }
+  } }`;
+
+interface Labels {
+  nodes: Array<{ name: string }>;
+}
+
+interface RawRef {
+  number: number;
+  state: "OPEN" | "CLOSED";
+  stateReason: string | null;
+  repository: { nameWithOwner: string };
+}
+
+interface RawIssue {
+  number: number;
+  title: string;
+  url: string;
+  state: "OPEN" | "CLOSED";
+  stateReason: string | null;
+  labels: Labels;
+  parent: { number: number; repository: { nameWithOwner: string }; labels: Labels } | null;
+  subIssues: {
+    nodes: Array<RawRef & {
+      title: string;
+      url: string;
+      blockedBy: { pageInfo: { hasNextPage: boolean }; nodes: RawRef[] };
+    }>;
+  };
+}
+
+interface RestIssue {
+  number: number;
+  title: string;
+  html_url: string;
+  url: string;
+  state: "open" | "closed";
+  state_reason: string | null;
+  labels: Array<{ name: string }>;
+  parent_issue_url?: string | null;
+  repository?: { full_name?: string } | null;
+  pull_request?: unknown;
+  sub_issues_summary?: { total?: number };
+}
+
+const sameRepo = (repo: string, other: string) => other.toLowerCase() === repo.toLowerCase();
+
+const names = (labels: Labels) => labels.nodes.map((label) => label.name);
+
+function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): SubIssue {
+  const waitsOn = raw.blockedBy.nodes
+    .filter((blocker) => !(blocker.state === "CLOSED" && blocker.stateReason === "COMPLETED"))
+    .map((blocker) => {
+      const other = blocker.repository.nameWithOwner;
+      return `${sameRepo(repo, other) ? "" : other}#${blocker.number}`;
+    });
+  // Links that were not read must not count as unblocked.
+  if (raw.blockedBy.pageInfo.hasNextPage) waitsOn.push("more issues");
+  return {
+    id: String(raw.number),
+    title: raw.title,
+    url: raw.url,
+    state: subState(raw.state, raw.stateReason),
+    local: sameRepo(repo, raw.repository.nameWithOwner),
+    waitsOn,
+  };
+}
+
+function toIssue(repo: string, raw: RawIssue): IssueData {
+  const parent = raw.parent && sameRepo(repo, raw.parent.repository.nameWithOwner) ? raw.parent : null;
+  const labels = names(raw.labels);
+  const open = raw.state === "OPEN";
+  return {
+    id: String(raw.number),
+    title: raw.title,
+    url: raw.url,
+    open,
+    stage: stageOf(labels, open, raw.stateReason ?? ""),
+    onBoard: isOnBoard(labels),
+    parent: parent && isOnBoard(names(parent.labels)) ? String(parent.number) : null,
+    subIssues: raw.subIssues.nodes.map((node) => toSubIssue(repo, node)),
+  };
+}
+
+const idFromUrl = (url: string | null | undefined): string | null =>
+  (url && /\/issues\/(\d+)$/.exec(url)?.[1]) || null;
+
+function restSubIssue(repo: string, raw: RestIssue, waitsOn: number[]): SubIssue {
+  return {
+    id: String(raw.number),
+    title: raw.title,
+    url: raw.html_url,
+    state: subState(raw.state.toUpperCase(), raw.state_reason),
+    local: sameRepo(repo, raw.repository?.full_name ?? repo),
+    waitsOn: waitsOn.map((number) => `#${number}`),
+  };
+}
+
+function restIssue(raw: RestIssue, subIssues: SubIssue[]): IssueData {
+  const labels = raw.labels.map((label) => label.name);
+  const open = raw.state === "open";
+  return {
+    id: String(raw.number),
+    title: raw.title,
+    url: raw.html_url,
+    open,
+    stage: stageOf(labels, open, raw.state_reason ?? ""),
+    onBoard: isOnBoard(labels),
+    parent: idFromUrl(raw.parent_issue_url),
+    subIssues,
+  };
+}
+
+/** `rest` chooses the REST reads, which the real `gh` uses. */
+export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
+  const labelled = new Set<string>();
+
+  async function ensureLabels(repo: string): Promise<void> {
+    if (labelled.has(repo)) return;
+    for (const stage of OPEN_STAGES) {
+      await run(["label", "create", stageLabel(stage), "--repo", repo, "--color", "5319e7", "--force"]);
+    }
+    labelled.add(repo);
+  }
+
+  async function query<T>(repo: string, document: string, variables: string[]): Promise<T> {
+    const [owner, name] = repo.split("/") as [string, string];
+    const out = await run([
+      "api", "graphql", "-f", `query=${document}`, "-f", `owner=${owner}`, "-f", `name=${name}`, ...variables,
+    ]);
+    return (JSON.parse(out) as { data: { repository: T } }).data.repository;
+  }
+
+  /** REST avoids the expensive GraphQL connection-cost calculation. */
+  async function restList(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[] | null> {
+    const found: IssueData[] = [];
+    for (let page = 1; found.length < limit; page++) {
+      const size = Math.min(100, limit - found.length);
+      const out = await run([
+        "api", "-X", "GET", `repos/${repo}/issues`, "-f", `state=${state}`, "-f", `per_page=${size}`, "-f", `page=${page}`,
+      ]);
+      let raw: RestIssue[];
+      try { raw = JSON.parse(out) as RestIssue[]; } catch { return null; }
+      if (!Array.isArray(raw)) return null;
+      const issues = raw.filter((issue) => !issue.pull_request);
+      const converted = await Promise.all(issues.map(async (issue) => {
+        if (!(issue.sub_issues_summary?.total ?? 0)) return restIssue(issue, []);
+        const subIssues = await restSubIssues(repo, issue.number);
+        return subIssues && restIssue(issue, subIssues);
+      }));
+      if (converted.some((issue) => issue === null)) return null;
+      found.push(...converted as IssueData[]);
+      if (raw.length < size) break;
+    }
+    return found.slice(0, limit);
+  }
+
+  async function restSubIssues(repo: string, number: number): Promise<SubIssue[] | null> {
+    const out = await run(["api", `repos/${repo}/issues/${number}/sub_issues`]);
+    let subs: RestIssue[];
+    try { subs = JSON.parse(out) as RestIssue[]; } catch { return null; }
+    if (!Array.isArray(subs)) return null;
+    return Promise.all(subs.map(async (sub) => {
+      const blockedOut = await run(["api", `repos/${repo}/issues/${sub.number}/dependencies/blocked_by`]);
+      let blocked: Array<{ number: number }>;
+      try { blocked = JSON.parse(blockedOut) as Array<{ number: number }>; } catch { blocked = []; }
+      return restSubIssue(repo, sub, blocked.map((blocker) => blocker.number));
+    }));
+  }
+
+  /** An issue, with the labels its stage is read from. */
+  type Loaded = { issue: IssueData; labels: string[] };
+
+  async function restView(repo: string, id: string): Promise<Loaded | null> {
+    const out = await run(["api", `repos/${repo}/issues/${id}`]);
+    let issue: RestIssue;
+    try { issue = JSON.parse(out) as RestIssue; } catch { return null; }
+    if (!issue || typeof issue.number !== "number") return null;
+    const subIssues = await restSubIssues(repo, issue.number);
+    return subIssues && { issue: restIssue(issue, subIssues), labels: issue.labels.map((label) => label.name) };
+  }
+
+  /** Newest first. */
+  async function list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]> {
+    return reads.cached(`${repo}:list:${state}:${limit}`, async () => {
+      const fromRest = rest ? await restList(repo, state, limit) : null;
+      if (fromRest) return fromRest;
+      const found: IssueData[] = [];
+      let cursor: string | null = null;
+      do {
+        const size = Math.min(100, limit - found.length);
+        const page: { issues: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawIssue[] } } = await query(
+          repo,
+          `query($owner: String!, $name: String!, $size: Int!, $cursor: String) { repository(owner: $owner, name: $name) {
+            issues(first: $size, after: $cursor, states: [${state.toUpperCase()}], orderBy: { field: CREATED_AT, direction: DESC }) {
+              pageInfo { hasNextPage endCursor }
+              nodes { ${ISSUE_FIELDS} }
+            } } }`,
+          ["-F", `size=${size}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])],
+        );
+        found.push(...page.issues.nodes.map((raw) => toIssue(repo, raw)));
+        cursor = page.issues.pageInfo.hasNextPage ? page.issues.pageInfo.endCursor : null;
+      } while (cursor && found.length < limit);
+      return found;
+    });
+  }
+
+  async function load(repo: string, id: string): Promise<Loaded> {
+    return reads.cached(`${repo}:view:${id}`, async () => {
+      const fromRest = rest ? await restView(repo, id) : null;
+      if (fromRest) return fromRest;
+      const found = await query<{ issue: RawIssue }>(
+        repo,
+        `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
+          issue(number: $number) { ${ISSUE_FIELDS} } } }`,
+        ["-F", `number=${id}`],
+      );
+      return { issue: toIssue(repo, found.issue), labels: names(found.issue.labels) };
+    });
+  }
+
+  const view = async (repo: string, id: string): Promise<IssueData> => (await load(repo, id)).issue;
+
+  async function close(repo: string, id: string): Promise<void> {
+    await run(["issue", "close", id, "--repo", repo, "--reason", "completed"]);
+    reads.invalidate(repo);
+  }
+
+  /** Creates an issue in Talking. */
+  async function create(repo: string, title: string, body: string): Promise<string> {
+    await ensureLabels(repo);
+    const out = await run([
+      "issue", "create", "--repo", repo, `--title=${title}`, `--body=${body}`, "--label", stageLabel("talking"),
+    ]);
+    const match = /\/issues\/(\d+)\s*$/.exec(out.trim());
+    if (!match) throw new Error(`GitHub: could not read the new issue number from "${out.trim()}"`);
+    reads.invalidate(repo);
+    return match[1]!;
+  }
+
+  async function setStage(repo: string, id: string, stage: OpenStage): Promise<void> {
+    await ensureLabels(repo);
+    const current = (await load(repo, id)).labels;
+    const stale = current.filter((label) => label.startsWith(LABEL_PREFIX) && label !== stageLabel(stage));
+    await run([
+      "issue", "edit", id, "--repo", repo, "--add-label", stageLabel(stage),
+      ...stale.flatMap((label) => ["--remove-label", label]),
+    ]);
+    reads.invalidate(repo);
+  }
+
+  async function comment(repo: string, id: string, body: string): Promise<void> {
+    await run(["issue", "comment", id, "--repo", repo, `--body=${body}`]);
+    reads.invalidate(repo);
+  }
+
+  return { list, view, create, setStage, comment, close };
+}
