@@ -5,6 +5,7 @@ import {
 } from "./board";
 import type { PullRequest } from "./codehost";
 import { QUESTION, WAITING_ON_DESIGN } from "./labels";
+import type { Blocked } from "./tracker";
 
 export interface ListThread {
   threadId: string;
@@ -32,6 +33,10 @@ export interface Subtask {
   waiting: string | null;
   /** The thread a question or a wait on Design is about. */
   asking?: string | null;
+  /** The sub-issue's page, when it is one. */
+  url?: string;
+  /** What "blocked by" holds it, approved or not. */
+  blocked?: Blocked | null;
 }
 
 export interface IssueRow {
@@ -47,6 +52,7 @@ export interface IssueRow {
   /** Why the issue itself needs the user, apart from its subtasks. */
   blocker: string | null;
   asking?: string | null;
+  blocked?: Blocked | null;
   subtasks: Subtask[];
 }
 
@@ -58,8 +64,8 @@ interface CardData extends Omit<Subtask, "name"> {
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
 export function rowOf({ title, url, subtasks = [], ...work }: CardData): IssueRow {
-  const { id, stage, approved, waiting, threads, blocker, asking } = work;
-  const row = { id, title, url, stage, approved, waiting, asking };
+  const { id, stage, approved, waiting, threads, blocker, asking, blocked } = work;
+  const row = { id, title, url, stage, approved, waiting, asking, blocked };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };

@@ -1,7 +1,7 @@
 // The REST reader, which the GraphQL-shaped fakes of the other tests do not reach.
 import { describe, expect, it } from "vitest";
 import { createReads } from "../lib/gh";
-import { githubTracker } from "../lib/tracker";
+import { blockedOf, githubTracker } from "../lib/tracker";
 
 const issue = (number: number, patch: object = {}) => ({
   number,
@@ -38,7 +38,9 @@ function rest(links: (number: number) => string, patch: object = {}) {
     expect(listed).toEqual(viewed);
     return [viewed.waitsOn, viewed.subIssues[0]!.waitsOn];
   };
-  return { tracker, calls, waitsOn };
+  /** The links the issue's row shows. */
+  const blocked = async () => blockedOf("me/app", (await waitsOn())[0]!);
+  return { tracker, calls, waitsOn, blocked };
 }
 
 describe("blocked-by links read over REST", () => {
@@ -54,6 +56,26 @@ describe("blocked-by links read over REST", () => {
     );
     const open = ["#4", "#5", "other/lib#6"];
     expect(await waitsOn()).toEqual([open, open]);
+  });
+
+  it("links each blocker, saying which are another repository's", async () => {
+    const { blocked } = rest(
+      () => JSON.stringify([blocker(4, "closed", "not_planned"), blocker(6, "open", null, "other/lib")]),
+      { issue_dependencies_summary: { total_blocked_by: 2 } },
+    );
+    expect(await blocked()).toEqual({
+      by: [
+        { name: "#4", url: "https://github.com/me/app/issues/4", local: true },
+        { name: "other/lib#6", url: "https://github.com/other/lib/issues/6", local: false },
+      ],
+      unread: false,
+    });
+  });
+
+  it("says that links could not be read, alone or beside the ones that were", async () => {
+    expect(await rest(() => "<html>").blocked()).toEqual({ by: [], unread: true });
+    const some = rest(() => JSON.stringify([blocker(3, "open")]), { issue_dependencies_summary: { total_blocked_by: 2 } });
+    expect(await some.blocked()).toMatchObject({ by: [{ name: "#3" }], unread: true });
   });
 
   it.each([

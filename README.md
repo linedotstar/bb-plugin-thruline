@@ -34,7 +34,11 @@ data is deleted.
 Approving a design starts the work at once, however many issues are already running. The order of the
 list does not decide what starts. An issue with a GitHub "blocked by" link waits, showing
 "Waits on #N", until every blocker is closed as completed; links that cannot be read count as
-blocking. A start that fails shows why on its row and is retried on the next check, without holding
+blocking.
+
+A blocked row, or subtask row, says "Blocked by #N" beside its title, approved or not. Hovering or
+focusing a number highlights that issue's row and clicking it scrolls there; a blocker with no row
+here, or in another repository, opens on GitHub. A start that fails shows why on its row and is retried on the next check, without holding
 back other issues.
 
 ## Issues written outside Thruline
