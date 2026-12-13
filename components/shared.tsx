@@ -1,0 +1,184 @@
+// Controls shared by the list page, the banner and the design tab.
+import { useState } from "react";
+import type { FormEvent, ReactNode } from "react";
+import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import type { ThreadRef, rpcContract } from "../server";
+import { LINK_ROLES, ROLE_TITLES, type LinkRole } from "../lib/board";
+import type { Need } from "../lib/list";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+
+export type Act = (work: () => Promise<unknown>) => Promise<boolean>;
+
+export const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
+export const fieldClass = "w-full rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground";
+
+export const chipClass =
+  "inline-flex max-w-full items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs hover:bg-muted";
+
+export function LinkChip({ href, children }: { href: string; children: ReactNode }) {
+  return (
+    <a href={href} target="_blank" rel="noreferrer" draggable={false} className={chipClass}>
+      {children}
+    </a>
+  );
+}
+
+/** New issue, Attach and Dismiss, for a tracked thread with no issue. */
+export function InboxActions({ thread, projectId, attachable, act }: {
+  thread: ThreadRef;
+  projectId: string;
+  attachable: Array<{ id: string; title: string }>;
+  act: Act;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [mode, setMode] = useState<"idle" | "promote" | "attach">("idle");
+  const [title, setTitle] = useState(thread.title.slice(0, 200));
+  const [body, setBody] = useState("");
+  const [pending, setPending] = useState(false);
+  const [role, setRole] = useState<LinkRole>("design");
+  const run = async (work: () => Promise<unknown>) => {
+    setPending(true);
+    await act(work);
+    setPending(false);
+  };
+  const promote = (event: FormEvent) => {
+    event.preventDefault();
+    void run(() => rpc.call("promote", { threadId: thread.threadId, projectId, title, body }));
+  };
+  return mode === "promote" ? (
+    <form className="space-y-2" onSubmit={promote}>
+      <Input value={title} onChange={(e) => setTitle(e.target.value)} aria-label="Issue title" />
+      <textarea
+        className={fieldClass}
+        rows={4}
+        value={body}
+        onChange={(e) => setBody(e.target.value)}
+        placeholder="What was decided (optional)"
+        aria-label="Issue description"
+      />
+      <div className="flex gap-2">
+        <Button size="sm" type="submit" disabled={pending || title.trim() === ""}>
+          {pending ? "Creating…" : "Create issue"}
+        </Button>
+        <Button size="sm" variant="ghost" type="button" onClick={() => setMode("idle")}>
+          Cancel
+        </Button>
+      </div>
+    </form>
+  ) : mode === "attach" ? (
+    <div className="space-y-2">
+      <select
+        className={fieldClass}
+        aria-label="Role of this thread"
+        value={role}
+        onChange={(e) => setRole(e.target.value as LinkRole)}
+      >
+        {LINK_ROLES.map((option) => (
+          <option key={option} value={option}>
+            {ROLE_TITLES[option]} thread
+          </option>
+        ))}
+      </select>
+      <select
+        className={fieldClass}
+        aria-label="Issue to attach to"
+        disabled={pending}
+        value=""
+        onChange={(e) =>
+          void run(() => rpc.call("attach", { threadId: thread.threadId, projectId, id: e.target.value, role }))
+        }
+      >
+        <option value="" disabled>
+          {attachable.length === 0 ? "No open issues" : "Choose an issue…"}
+        </option>
+        {attachable.map((issue) => (
+          <option key={issue.id} value={issue.id}>
+            #{issue.id} {issue.title}
+          </option>
+        ))}
+      </select>
+      <Button size="sm" variant="ghost" onClick={() => setMode("idle")}>
+        Cancel
+      </Button>
+    </div>
+  ) : (
+    <div className="flex flex-wrap gap-1">
+      <Button size="sm" variant="outline" onClick={() => setMode("promote")}>
+        New issue
+      </Button>
+      <Button size="sm" variant="outline" onClick={() => setMode("attach")}>
+        Attach
+      </Button>
+      <Button
+        size="sm"
+        variant="ghost"
+        disabled={pending}
+        onClick={() => void run(() => rpc.call("dismiss", { threadId: thread.threadId }))}
+      >
+        Dismiss
+      </Button>
+    </div>
+  );
+}
+
+// With `subtask`, approves that sub-issue of issue `id` only.
+export function ApproveButton({ id, projectId, act, repo, subtask, seen, disabled, onStale }: {
+  id: string;
+  projectId: string;
+  act: Act;
+  repo?: string;
+  subtask?: string;
+  /** The version of the design read, which must still be the one approved. */
+  seen?: string;
+  disabled?: boolean;
+  onStale?: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [approving, setApproving] = useState(false);
+  const approve = async () => {
+    setApproving(true);
+    await act(async () => {
+      const result = subtask === undefined
+        ? await rpc.call("approve", { projectId, id, seen })
+        : await rpc.call("approveSubtask", { repo: repo!, parent: id, id: subtask, seen });
+      if (result.stale) onStale?.();
+    });
+    setApproving(false);
+  };
+  const label = subtask === undefined ? "Approve design" : `Approve #${subtask}`;
+  return (
+    <Button size="sm" disabled={approving || disabled} onClick={() => void approve()}>
+      {approving ? "Approving…" : label}
+    </Button>
+  );
+}
+
+/** The button that deals with what is waiting on the user. `here` is the thread it is shown on. */
+export function NeedAction({ need, issueUrl, projectId, repo, act, here }: {
+  need: Need;
+  issueUrl: string;
+  projectId: string;
+  repo: string;
+  act: Act;
+  here?: string;
+}) {
+  const navigate = useBbNavigate();
+  const { action } = need;
+  if (action.kind === "approve") {
+    return <ApproveButton id={need.id} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />;
+  }
+  if (action.kind === "thread") {
+    return action.threadId === here ? null : (
+      <Button size="sm" variant="outline" onClick={() => navigate.toThread(action.threadId)}>
+        Open thread
+      </Button>
+    );
+  }
+  return (
+    <LinkChip href={action.kind === "pr" ? action.url : issueUrl}>
+      {action.kind === "pr" ? "Open PR" : "Open issue"}
+    </LinkChip>
+  );
+}

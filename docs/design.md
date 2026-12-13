@@ -72,7 +72,7 @@ Nothing merges without you.
 3. Approve button, build thread and review thread, with the recovery rules tested against restarts and repeated events.
 4. Usage threshold and stall flags.
 
-**Later:** a banner on each tracked thread with a short summary of its card and the actions that fit its stage, such as Approve design or Open PR.
+Each tracked thread has a banner above its composer with a short summary of its card and the actions that fit its stage, such as Approve design or Open PR. A side panel tab shows the design, to read and approve.
 
 ## Open questions
 

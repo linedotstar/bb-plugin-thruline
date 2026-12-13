@@ -1,11 +1,12 @@
-// Thruline frontend: the Track button on threads and the list page.
+// Thruline frontend: the Track button on threads and the list page, and it
+// registers the banner above the composer and the design tab.
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import type { DragEvent, FormEvent, ReactNode } from "react";
+import type { DragEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { Card, ThreadRef, rpcContract } from "./server";
 import {
-  LINK_ROLES, OPEN_STAGES, ROLE_TITLES, STAGE_TITLES, cardStatus,
-  type LinkRole, type OpenStage, type Status, type ThreadState, type Tone,
+  OPEN_STAGES, ROLE_TITLES, STAGE_TITLES, cardStatus,
+  type OpenStage, type Status, type ThreadState, type Tone,
 } from "./lib/board";
 import type { PullRequest } from "./lib/codehost";
 import {
@@ -17,12 +18,17 @@ import type { Blocked } from "./lib/tracker";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
+import { DesignTab } from "@/components/design-tab";
+import {
+  ApproveButton, InboxActions, LinkChip, NeedAction, chipClass, fieldClass, message, type Act,
+} from "@/components/shared";
+import { ThreadBanner } from "@/components/thread-banner";
+import { DESIGN_TAB } from "@/components/thread-card";
 
 const PANEL = "board";
 // The server says when GitHub changed. Reading this often also keeps the open
 // board's repository polled.
 const POLL_MS = 90_000;
-const fieldClass = "w-full rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground";
 
 type Projects = Array<{ id: string; name: string; repo: string }>;
 type Board = {
@@ -36,9 +42,6 @@ type Board = {
   recent: ThreadRef[];
   elsewhere: Array<{ projectId: string; name: string; count: number }>;
 };
-type Act = (work: () => Promise<unknown>) => Promise<boolean>;
-
-const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
 function useTrackButton() {
   const rpc = useRpc<typeof rpcContract>();
@@ -60,8 +63,6 @@ function useTrackButton() {
   return { boards, track };
 }
 
-const chipClass =
-  "inline-flex max-w-full items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs hover:bg-muted";
 const toneClass: Record<Tone, string> = {
   you: "bg-primary text-primary-foreground",
   bad: "border border-destructive text-destructive",
@@ -111,14 +112,6 @@ function ThreadChip({ thread, label }: { thread: ThreadRef; label: string }) {
   );
 }
 
-function LinkChip({ href, children }: { href: string; children: ReactNode }) {
-  return (
-    <a href={href} target="_blank" rel="noreferrer" draggable={false} className={chipClass}>
-      {children}
-    </a>
-  );
-}
-
 const prLabel = (pr: PullRequest) => `PR #${pr.number} ${pr.state}`;
 
 // With several threads in one role, the chips are numbered to tell them apart.
@@ -133,25 +126,10 @@ function roleLabels(threads: ListThread[]): string[] {
 const cardClass = "space-y-2 rounded-lg border border-border bg-card p-3 text-sm";
 
 function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board: Board; projectId: string; act: Act }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [mode, setMode] = useState<"idle" | "promote" | "attach">("idle");
-  const [title, setTitle] = useState(thread.title.slice(0, 200));
-  const [body, setBody] = useState("");
-  const [pending, setPending] = useState(false);
-  const [role, setRole] = useState<LinkRole>("design");
-  const run = async (work: () => Promise<unknown>) => {
-    setPending(true);
-    await act(work);
-    setPending(false);
-  };
   const attachable = [
     ...board.cards.filter((card) => card.stage !== "done"),
     ...board.offBoard,
   ];
-  const promote = (event: FormEvent) => {
-    event.preventDefault();
-    void run(() => rpc.call("promote", { threadId: thread.threadId, projectId, title, body }));
-  };
   return (
     <li className={cardClass}>
       <p className="line-clamp-2 font-medium">{thread.title}</p>
@@ -159,80 +137,7 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
       <div className="flex flex-wrap gap-1">
         <ThreadChip thread={thread} label="Thread" />
       </div>
-      {mode === "promote" ? (
-        <form className="space-y-2" onSubmit={promote}>
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} aria-label="Issue title" />
-          <textarea
-            className={fieldClass}
-            rows={4}
-            value={body}
-            onChange={(e) => setBody(e.target.value)}
-            placeholder="What was decided (optional)"
-            aria-label="Issue description"
-          />
-          <div className="flex gap-2">
-            <Button size="sm" type="submit" disabled={pending || title.trim() === ""}>
-              {pending ? "Creating…" : "Create issue"}
-            </Button>
-            <Button size="sm" variant="ghost" type="button" onClick={() => setMode("idle")}>
-              Cancel
-            </Button>
-          </div>
-        </form>
-      ) : mode === "attach" ? (
-        <div className="space-y-2">
-          <select
-            className={fieldClass}
-            aria-label="Role of this thread"
-            value={role}
-            onChange={(e) => setRole(e.target.value as LinkRole)}
-          >
-            {LINK_ROLES.map((option) => (
-              <option key={option} value={option}>
-                {ROLE_TITLES[option]} thread
-              </option>
-            ))}
-          </select>
-          <select
-            className={fieldClass}
-            aria-label="Issue to attach to"
-            disabled={pending}
-            value=""
-            onChange={(e) =>
-              void run(() => rpc.call("attach", { threadId: thread.threadId, projectId, id: e.target.value, role }))
-            }
-          >
-            <option value="" disabled>
-              {attachable.length === 0 ? "No open issues" : "Choose an issue…"}
-            </option>
-            {attachable.map((issue) => (
-              <option key={issue.id} value={issue.id}>
-                #{issue.id} {issue.title}
-              </option>
-            ))}
-          </select>
-          <Button size="sm" variant="ghost" onClick={() => setMode("idle")}>
-            Cancel
-          </Button>
-        </div>
-      ) : (
-        <div className="flex flex-wrap gap-1">
-          <Button size="sm" variant="outline" onClick={() => setMode("promote")}>
-            New issue
-          </Button>
-          <Button size="sm" variant="outline" onClick={() => setMode("attach")}>
-            Attach
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={pending}
-            onClick={() => void run(() => rpc.call("dismiss", { threadId: thread.threadId }))}
-          >
-            Dismiss
-          </Button>
-        </div>
-      )}
+      <InboxActions thread={thread} projectId={projectId} attachable={attachable} act={act} />
     </li>
   );
 }
@@ -491,33 +396,6 @@ function SubtaskItem({ subtask, steps }: { subtask: Subtask; steps: Step[] | nul
   );
 }
 
-// With `subtask`, approves that sub-issue of issue `id` only.
-function ApproveButton({ id, projectId, act, repo, subtask }: {
-  id: string;
-  projectId: string;
-  act: Act;
-  repo?: string;
-  subtask?: string;
-}) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [approving, setApproving] = useState(false);
-  const approve = async () => {
-    setApproving(true);
-    await act(() =>
-      subtask === undefined
-        ? rpc.call("approve", { projectId, id })
-        : rpc.call("approveSubtask", { repo: repo!, parent: id, id: subtask }),
-    );
-    setApproving(false);
-  };
-  const label = subtask === undefined ? "Approve design" : `Approve #${subtask}`;
-  return (
-    <Button size="sm" disabled={approving} onClick={() => void approve()}>
-      {approving ? "Approving…" : label}
-    </Button>
-  );
-}
-
 // Why a row is waiting on you, and what to do about it.
 function NeedLine({ need, row, projectId, repo, act }: {
   need: Need;
@@ -526,25 +404,13 @@ function NeedLine({ need, row, projectId, repo, act }: {
   repo: string;
   act: Act;
 }) {
-  const navigate = useBbNavigate();
-  const { action } = need;
   return (
     <li className="flex flex-wrap items-center gap-2">
       <p className="min-w-0 flex-1 text-xs">
         {row.subtasks.length > 1 ? `${need.name}: ` : ""}
         {need.reason}
       </p>
-      {action.kind === "approve" ? (
-        <ApproveButton id={need.id} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />
-      ) : action.kind === "thread" ? (
-        <Button size="sm" variant="outline" onClick={() => navigate.toThread(action.threadId)}>
-          Open thread
-        </Button>
-      ) : (
-        <LinkChip href={action.kind === "pr" ? action.url : row.url}>
-          {action.kind === "pr" ? "Open PR" : "Open issue"}
-        </LinkChip>
-      )}
+      <NeedAction need={need} issueUrl={row.url} projectId={projectId} repo={repo} act={act} />
     </li>
   );
 }
@@ -1059,6 +925,13 @@ function ListPage({ subPath }: { subPath: string }) {
 }
 
 export default definePluginApp((app) => {
+  app.composer.customize({
+    id: "thread",
+    scopes: ["thread"],
+    banners: [{ id: "issue", chrome: "bare", component: ThreadBanner }],
+  });
+  app.slots.experimental_tab({ ...DESIGN_TAB, title: "Design", icon: "Edit", layout: "flush", component: DesignTab });
+
   app.slots.navPanel({ id: PANEL, title: "Thruline", icon: "Columns", path: PANEL, component: ListPage });
 
   app.slots.experimental_threadAction({

@@ -41,6 +41,23 @@ focusing a number highlights that issue's row and clicking it scrolls there; a b
 here, or in another repository, opens on GitHub. A start that fails shows why on its row and is retried on the next check, without holding
 back other issues.
 
+## From an issue's threads
+
+Every thread linked to an issue, its helpers included, has a banner above the composer. It says where
+the issue stands, such as "Building · 1 of 3 merged · review running on #44", with a button to that
+thread. A highlighted edge means it is waiting on you, with the list's reasons and actions, such as
+**Approve design** or **Open PR**. A tracked thread with no issue gets **New issue**, **Attach** and
+**Dismiss**. Other threads show nothing, and neither do archived ones or those whose environment is gone.
+
+**View design** opens a tab in the side panel with the issue's description and subtasks, read from
+GitHub when the tab loads them (**Reread** reads them again). It stays available after approval.
+
+- **Approve design** does what it does on the list, unless the description or the subtasks have changed
+  since the tab read them; then it asks you to reread first. The buttons on the banner and the list make
+  no such check.
+- **Request changes** puts the cursor in the Design thread's composer, opening that thread if needed. It
+  is disabled when the issue has no Design thread.
+
 ## GitHub projects
 
 When an issue in the Queue is in a GitHub project, the Queue is grouped by project, in name order, with
@@ -251,6 +268,8 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - Consulting a Design thread, writing clarifications into a live issue and reviewing a commit again.
 - Sub-issues on a live repository. The GraphQL queries were run against GitHub on an issue without any.
 - The list page itself, including drag to reorder and project groups: only its logic is covered by tests.
+- The banner and the design tab in bb: what they say and the server calls are covered by tests, the
+  components have not been rendered. Nor has moving the cursor to another thread's composer.
 - Reading the projects of a live issue: the query was run against GitHub with a token without
   `read:project`.
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.
