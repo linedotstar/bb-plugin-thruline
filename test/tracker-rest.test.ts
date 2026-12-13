@@ -92,3 +92,23 @@ describe("blocked-by links read over REST", () => {
     expect(await dropped.tracker.view("me/app", "1")).toMatchObject({ stage: null, subIssues: [{ state: "dropped" }] });
   });
 });
+
+describe("the issue list read over REST", () => {
+  it("repeats nothing on later pages, though pull requests take places in them", async () => {
+    // Every third entry is a pull request.
+    const all = Array.from({ length: 250 }, (_, i) =>
+      issue(i + 1, { issue_dependencies_summary: null, ...(i % 3 === 0 && { pull_request: {} }) }));
+    const tracker = githubTracker(async (args) => {
+      const [, path] = args;
+      if (path!.includes("blocked_by")) return "[]";
+      const query = new URLSearchParams(path!.split("?")[1]);
+      const size = Number(query.get("per_page"));
+      const from = (Number(query.get("page")) - 1) * size;
+      return JSON.stringify(all.slice(from, from + size));
+    }, createReads(), true);
+    for (const limit of [30, 150]) {
+      const ids = (await tracker.list("me/app", "closed", limit)).map((found) => Number(found.id));
+      expect(ids).toEqual(all.flatMap((raw) => ("pull_request" in raw ? [] : [raw.number])).slice(0, limit));
+    }
+  });
+});

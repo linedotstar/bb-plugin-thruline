@@ -67,6 +67,26 @@ interface RestPullRequest {
   base: { sha: string };
 }
 
+// REST has neither a rolled-up check state nor a review decision. This costs 2 points.
+const CHECKS_AND_REVIEWS = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+  pullRequests(first: 100, states: OPEN, orderBy: { field: CREATED_AT, direction: DESC }) { nodes {
+    number headRefOid
+    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
+  } } } }`;
+
+interface OpenPullRequest {
+  number: number;
+  headRefOid: string;
+  commits: { nodes: Array<{ commit: { statusCheckRollup: { state: string } | null } }> };
+  latestOpinionatedReviews: { nodes: Array<{ state: string }> } | null;
+}
+
+function rolledUp(state: string | undefined): PullRequest["checks"] {
+  if (state === "FAILURE" || state === "ERROR") return "failing";
+  return state === "PENDING" || state === "EXPECTED" ? "pending" : "ok";
+}
+
 const FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
 
 function checksOf(raw: RawPullRequest): PullRequest["checks"] {
@@ -78,17 +98,35 @@ function checksOf(raw: RawPullRequest): PullRequest["checks"] {
 
 /** `rest` chooses the REST reads, which the real `gh` uses. */
 export function githubCodeHost(run: RunGh, reads: Reads, rest: boolean) {
+  async function addChecksAndReviews(repo: string, found: Map<string, PullRequest>): Promise<void> {
+    const [owner, name] = repo.split("/") as [string, string];
+    const out = await run([
+      "api", "graphql", "-f", `query=${CHECKS_AND_REVIEWS}`, "-f", `owner=${owner}`, "-f", `name=${name}`,
+    ]);
+    const { data } = JSON.parse(out) as { data: { repository: { pullRequests: { nodes: OpenPullRequest[] } } } };
+    const open = new Map(data.repository.pullRequests.nodes.map((node) => [node.number, node]));
+    for (const pr of found.values()) {
+      const node = pr.state === "merged" ? undefined : open.get(pr.number);
+      if (!node) continue;
+      // A push between the two reads: what was read is not about this head.
+      pr.checks = node.headRefOid === pr.head
+        ? rolledUp(node.commits.nodes[0]?.commit.statusCheckRollup?.state)
+        : "pending";
+      pr.changesRequested = node.latestOpinionatedReviews?.nodes.some((r) => r.state === "CHANGES_REQUESTED") ?? false;
+    }
+  }
+
   async function restPullRequests(repo: string): Promise<Map<string, PullRequest> | null> {
     const found = new Map<string, PullRequest>();
+    let anyOpen = false;
     for (let page = 1; ; page++) {
-      const out = await run([
-        "api", "-X", "GET", `repos/${repo}/pulls`, "-f", "state=all", "-f", "per_page=100", "-f", `page=${page}`,
-      ]);
+      const out = await run(["api", `repos/${repo}/pulls?state=all&per_page=100&page=${page}`]);
       let raw: RestPullRequest[];
       try { raw = JSON.parse(out) as RestPullRequest[]; } catch { return null; }
       if (!Array.isArray(raw)) return null;
       for (const pr of raw) {
         if (pr.state === "closed" && !pr.merged_at) continue;
+        anyOpen ||= pr.state === "open";
         const state = pr.merged_at ? "merged" : pr.draft ? "draft" : "open";
         const fork = (pr.head.repo?.full_name ?? repo).toLowerCase() !== repo.toLowerCase();
         for (const issue of issuesClosedBy(repo, pr.body)) {
@@ -107,6 +145,7 @@ export function githubCodeHost(run: RunGh, reads: Reads, rest: boolean) {
       }
       if (raw.length < 100) break;
     }
+    if (anyOpen) await addChecksAndReviews(repo, found);
     return found;
   }
 

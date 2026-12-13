@@ -1,5 +1,5 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardStatus } from "../lib/board";
 import { repoFromRemote, type PullRequest } from "../lib/codehost";
 import { isIssueId, parseIssueId, stageOf } from "../lib/tracker";
@@ -59,6 +59,14 @@ const second = { id: "proj_2", name: "site", gitRemoteUrl: "https://github.com/m
 
 async function setup(issues: FakeIssue[] = [], prs: object[] = [], extra: ReturnType<typeof makeThreadResponse>[] = []) {
   const gh = fakeGh(issues, prs);
+  // While `down`, every call fails. A call naming `hold.area` waits, after reading, until released.
+  const state: { down: boolean; hold: { area: string; until: Promise<void> } | null } = { down: false, hold: null };
+  const run = async (args: string[]) => {
+    if (state.down) throw new Error("GitHub: rate limited");
+    const out = await gh.run(args);
+    if (state.hold && args[0] === state.hold.area) await state.hold.until;
+    return out;
+  };
   const threads = [
     makeThreadResponse({ id: "thr_1", projectId: "proj_1", title: "Dark mode" }),
     makeThreadResponse({ id: "thr_2", projectId: "proj_1", title: "Helper", parentThreadId: "thr_1" }),
@@ -75,11 +83,12 @@ async function setup(issues: FakeIssue[] = [], prs: object[] = [], extra: Return
       },
     },
   });
-  createThruline(gh.run)(bb);
+  let poll!: () => Promise<void>;
+  createThruline(run, (round) => { poll = round; })(bb);
   const call = <T = any>(method: string, input: unknown = null) =>
     harness.behavior.callRpc(method, input) as Promise<T>;
-  const board = () => call("board", { projectId: "proj_1" });
-  return { gh, call, board, harness };
+  const board = (refresh?: boolean) => call("board", { projectId: "proj_1", refresh });
+  return { gh, call, board, harness, state, poll };
 }
 
 const open = (number: number, labels: string[] = []): FakeIssue => ({
@@ -233,5 +242,105 @@ describe("card status and chips", () => {
       { threadId: "thr_2", role: "helper" },
       { threadId: "thr_4", role: "helper", state: "failed" },
     ]);
+  });
+});
+
+describe("reading GitHub from the store", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const stages = (result: { cards: Array<{ stage: string }> }) => result.cards.map((card) => card.stage);
+
+  it("shows the board without calling GitHub while the snapshot is current", async () => {
+    const { gh, board } = await setup([open(1, ["thruline:talking"])]);
+    await board();
+    const calls = gh.calls.length;
+    gh.issues[0]!.labels = ["thruline:ready"];
+    expect(stages(await board())).toEqual(["talking"]);
+    expect(gh.calls).toHaveLength(calls);
+    expect(stages(await board(true))).toEqual(["ready"]);
+  });
+
+  it("shows a write on the next read, one made during a sync too", async () => {
+    const { board, call, state } = await setup([open(1, ["thruline:talking"])]);
+    await board();
+    await call("move", { repo: "me/app", id: "1", stage: "ready" });
+    expect(stages(await board())).toEqual(["ready"]);
+
+    let release!: () => void;
+    state.hold = { area: "pr", until: new Promise<void>((resolve) => { release = resolve; }) };
+    const reading = board(true);
+    // Long enough for the sync to have read the issues as they were.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await call("move", { repo: "me/app", id: "1", stage: "building" });
+    const next = board();
+    state.hold = null;
+    release();
+    expect(stages(await next)).toEqual(["building"]);
+    expect(stages(await reading)).toEqual(["building"]);
+  });
+
+  it("lets an action see a change made on GitHub since the last read", async () => {
+    const { gh, board, call } = await setup([open(1)]);
+    await call("track", { threadId: "thr_1" });
+    await board();
+    gh.issues[0]!.state = "CLOSED";
+    await expect(call("attach", { threadId: "thr_1", projectId: "proj_1", id: "1", role: "design" }))
+      .rejects.toThrow("#1 is closed");
+  });
+
+  it("keeps the last snapshot after a failed sync, and says why and since when", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1000 });
+    const { board, state } = await setup([open(1, ["thruline:talking"])]);
+    expect((await board()).sync).toEqual({ syncedAt: 1000, error: null });
+    state.down = true;
+    vi.setSystemTime(5000);
+    const failed = await board(true);
+    expect(failed.sync).toEqual({ syncedAt: 1000, error: "GitHub: rate limited" });
+    expect(stages(failed)).toEqual(["talking"]);
+    state.down = false;
+    expect((await board(true)).sync).toEqual({ syncedAt: 5000, error: null });
+  });
+
+  it("reports a first read that fails", async () => {
+    const { board, state } = await setup();
+    state.down = true;
+    await expect(board()).rejects.toThrow("rate limited");
+  });
+
+  it("polls repositories with Thruline work, or whose board was just read", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { gh, board, call, poll, harness } = await setup([open(1)]);
+    await poll();
+    expect(gh.calls).toEqual([]);
+
+    await board();
+    const published = () => harness.inspection.realtimeSignals.length;
+    await poll();
+    // The board read it first; the poller still announces it, once.
+    expect(published()).toBe(1);
+    await poll();
+    expect(published()).toBe(1);
+    gh.issues[0]!.title = "Renamed";
+    await poll();
+    expect(published()).toBe(2);
+
+    vi.setSystemTime(Date.now() + 3 * 60_000);
+    const calls = gh.calls.length;
+    await poll();
+    expect(gh.calls).toHaveLength(calls);
+    await call("track", { threadId: "thr_1" });
+    await poll();
+    expect(gh.calls.length).toBeGreaterThan(calls);
+  });
+
+  it("polls until the service is stopped", async () => {
+    const { gh, call, harness } = await setup([open(1)]);
+    await call("track", { threadId: "thr_1" });
+    const service = harness.behavior.runService("poller");
+    await vi.waitFor(() => expect(gh.calls.length).toBeGreaterThan(0));
+    service.controller.abort();
+    await service.done;
   });
 });

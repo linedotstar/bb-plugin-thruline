@@ -340,15 +340,13 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
   async function restList(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[] | null> {
     const found: Array<Omit<IssueData, "parent">> = [];
     const listed: RestIssue[] = [];
+    // Pages of one size: REST mixes pull requests in, so a smaller later page would overlap the one before.
     for (let page = 1; found.length < limit; page++) {
-      const size = Math.min(100, limit - found.length);
-      const out = await run([
-        "api", "-X", "GET", `repos/${repo}/issues`, "-f", `state=${state}`, "-f", `per_page=${size}`, "-f", `page=${page}`,
-      ]);
+      const out = await run(["api", `repos/${repo}/issues?state=${state}&per_page=${REST_PAGE}&page=${page}`]);
       let raw: RestIssue[];
       try { raw = JSON.parse(out) as RestIssue[]; } catch { return null; }
       if (!Array.isArray(raw)) return null;
-      const issues = raw.filter((issue) => !issue.pull_request);
+      const issues = raw.filter((issue) => !issue.pull_request).slice(0, limit - found.length);
       const converted = await Promise.all(issues.map(async (issue) => {
         const waitsOn = await restWaitsOn(repo, issue);
         if (!(issue.sub_issues_summary?.total ?? 0)) return restIssue(issue, waitsOn, []);
@@ -358,10 +356,10 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
       if (converted.some((issue) => issue === null)) return null;
       found.push(...converted as Array<Omit<IssueData, "parent">>);
       listed.push(...issues);
-      if (raw.length < size) break;
+      if (raw.length < REST_PAGE) break;
     }
     const parents = await restParents(repo, listed);
-    return parents && found.map((issue, index) => ({ ...issue, parent: parents[index]! })).slice(0, limit);
+    return parents && found.map((issue, index) => ({ ...issue, parent: parents[index]! }));
   }
 
   /** As in IssueData: REST names every parent, but only one of this repository that is on the board counts. */

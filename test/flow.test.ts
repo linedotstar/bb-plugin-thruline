@@ -123,7 +123,8 @@ function world(stage = "ready", count = 1) {
     },
   };
   const { bb, harness } = createFakePluginHost({ pluginId: "thruline", sdk });
-  createThruline(runGh)(bb);
+  let poll!: () => Promise<void>;
+  createThruline(runGh, (round) => { poll = round; })(bb);
 
   /** The newest thread spawned in a role for an issue. */
   const threadOf = (role: string, number: number | string = 1): string | undefined => {
@@ -150,7 +151,9 @@ function world(stage = "ready", count = 1) {
     await harness.behavior.runSchedule("check");
     await leadsAct();
   };
-  const cards = async () => ((await harness.behavior.callRpc("board", { projectId: "proj_1" })) as any).cards;
+  // Tests change the fake GitHub behind the plugin's back, so they read it again.
+  const cards = async () =>
+    ((await harness.behavior.callRpc("board", { projectId: "proj_1", refresh: true })) as any).cards;
   const card = async () => (await cards())[0];
   const stageNow = (number = 1) => issues[number - 1]!.labels[0]!.replace("thruline:", "");
   const reorder = (number: number, target: number) =>
@@ -183,7 +186,7 @@ function world(stage = "ready", count = 1) {
   };
   const sentTo = (threadId: string) => sent.filter((m) => m.threadId === threadId).map((m) => m.text);
   return {
-    bb, harness, sdk, metadata, runGh, issue, pr, prFor, gh, bbState, threads, spawns, sent, sentTo, approve, approveOnly, check, card,
+    bb, harness, sdk, metadata, runGh, poll, issue, pr, prFor, gh, bbState, threads, spawns, sent, sentTo, approve, approveOnly, check, card,
     environments, addEnvironment, stageNow, comments, submit, push, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
   };
 }
@@ -1386,5 +1389,19 @@ describe("importing an issue written outside Thruline", () => {
     await expect(call(w, "design")).rejects.toThrow("closed");
     await expect(call(w, "readyAsIs")).rejects.toThrow("closed");
     expect(w.spawns).toEqual([]);
+  });
+});
+
+describe("poller", () => {
+  it("starts the background check when GitHub changes", async () => {
+    const w = world("ready", 2);
+    w.issues[0]!.blockedBy = [2];
+    await w.approveOnly();
+    await w.poll();
+    expect(w.started()).toEqual([]);
+    w.issues[1]!.state = "CLOSED";
+    w.issues[1]!.stateReason = "COMPLETED";
+    await w.poll();
+    await vi.waitFor(() => expect(w.started()).toEqual(["1"]));
   });
 });

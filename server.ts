@@ -1,6 +1,7 @@
 // Thruline backend. The issue tracker owns each card's stage and its sub-issues
 // are its subtasks; the plugin database remembers which threads are tracked, what they
-// link to and what the automation in lib/flow.ts has already done.
+// link to and what the automation in lib/flow.ts has already done. The page and
+// the background check read GitHub from the copy in lib/store.ts.
 import { PluginCliError, cliCommand, defineCli, defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -12,6 +13,7 @@ import { MIGRATIONS, createFlow } from "./lib/flow";
 import { createQueue } from "./lib/queue";
 import { waitsNote } from "./lib/subtasks";
 import { createReads, execGh, type RunGh } from "./lib/gh";
+import { POLL_MS, conditionalReads, createStore } from "./lib/store";
 import { githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
@@ -82,9 +84,12 @@ export const rpcContract = defineRpcContract({
     output: z.object({ threads: z.array(z.object({ threadId: z.string(), boardId: z.string().nullable() })) }),
   },
   board: {
-    input: z.object({ projectId: z.string() }),
+    // `refresh` reads GitHub again first.
+    input: z.object({ projectId: z.string(), refresh: z.boolean().optional() }),
     output: z.object({
       repo: z.string(),
+      // When GitHub was last read, and why it could not be since.
+      sync: z.object({ syncedAt: z.number(), error: z.string().nullable() }),
       // Open issues in priority order, then closed ones.
       cards: z.array(card),
       // Tracked threads with no issue yet.
@@ -153,14 +158,17 @@ interface Row {
   role: LinkRole | "lead";
 }
 
-export function createThruline(runGh: RunGh) {
+/** `expose` gives tests one round of the poller. */
+export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>) => void) {
   return function thruline(bb: BbPluginApi) {
-    const reads = createReads();
+    const db = bb.storage.database();
+    const reads = createReads((repo) => store.outdate(repo));
     // Tests provide a command-shaped fake that only knows the GraphQL fixture.
     const rest = runGh === execGh;
-    const tracker = githubTracker(runGh, reads, rest);
-    const codeHost = githubCodeHost(runGh, reads, rest);
-    const db = bb.storage.database();
+    const run = rest ? conditionalReads(runGh, db) : runGh;
+    const tracker = githubTracker(run, reads, rest);
+    const codeHost = githubCodeHost(run, reads, rest);
+    const store = createStore(tracker, codeHost);
     bb.storage.migrate(db, [
       `CREATE TABLE threads (
         thread_id TEXT PRIMARY KEY,
@@ -287,6 +295,7 @@ export function createThruline(runGh: RunGh) {
       bb,
       tracker,
       codeHost,
+      current: store.current,
       db,
       projects,
       allThreads,
@@ -304,16 +313,80 @@ export function createThruline(runGh: RunGh) {
         return { providerId: leadProvider.trim(), model: leadModel.trim() };
       },
     });
-    bb.background.schedule("check", "* * * * *", () => flow.check());
+    // One check at a time. A change seen while one runs starts another after it.
+    let checking: Promise<void> | null = null;
+    let again = false;
+    function check(): Promise<void> {
+      again = checking !== null;
+      checking ??= (async () => {
+        try {
+          do {
+            again = false;
+            await flow.check();
+          } while (again);
+        } finally {
+          checking = null;
+        }
+      })();
+      return checking;
+    }
+    bb.background.schedule("check", "* * * * *", check);
 
-    async function board(projectId: string) {
+    /** Repositories of bb projects with Thruline work, and those whose board is being read. */
+    async function polled(): Promise<string[]> {
+      const busy = new Set([
+        ...trackedRows().map((row) => row.repo),
+        ...(db.prepare("SELECT repo FROM builds UNION SELECT repo FROM leads").all() as Array<{ repo: string }>)
+          .map((row) => row.repo),
+        ...queue.approvedRepos(),
+      ]);
+      const repos = new Set((await projects()).map((project) => project.repo));
+      return [...repos].filter((repo) => busy.has(repo) || store.viewedRecently(repo));
+    }
+
+    // What the poller last announced. A board read or a check may see a change
+    // first, so this is compared with, not with the sync before.
+    const announced = new Map<string, ReturnType<typeof store.state>>();
+    async function poll(): Promise<void> {
+      await Promise.all((await polled()).filter(store.due).map(async (repo) => {
+        await store.sync(repo);
+        const now = store.state(repo);
+        const before = announced.get(repo) ?? { version: 0, failed: false };
+        announced.set(repo, now);
+        if (now.version === before.version && now.failed === before.failed) return;
+        changed();
+        if (now.version !== before.version) {
+          void check().catch((error) => bb.log.warn(`check failed: ${String(error)}`));
+        }
+      }));
+    }
+    expose?.(poll);
+
+    bb.background.service("poller", {
+      async start(signal) {
+        while (!signal.aborted) {
+          // Waiting only after a round, so syncs never overlap.
+          await poll().catch((error) => bb.log.warn(`poll failed: ${String(error)}`));
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve();
+            const done = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", done);
+              resolve();
+            };
+            const timer = setTimeout(done, POLL_MS);
+            signal.addEventListener("abort", done);
+          });
+        }
+      },
+    });
+
+    async function board(projectId: string, refresh = false) {
       const all = await projects();
       const project = all.find((candidate) => candidate.id === projectId);
       if (!project) throw new Error("That project has no GitHub repository.");
-      const [open, closed, prs, threads] = await Promise.all([
-        tracker.list(project.repo, "open", 200),
-        tracker.list(project.repo, "closed", 30),
-        codeHost.pullRequests(project.repo),
+      const [{ open, closed, pullRequests: prs, syncedAt, error }, threads] = await Promise.all([
+        store.read(project.repo, refresh),
         allThreads(),
       ]);
       const live = new Map(
@@ -419,7 +492,8 @@ export function createThruline(runGh: RunGh) {
         const count = rows.filter((row) => row.repo === other.repo && live.has(row.thread_id)).length;
         return count > 0 ? [{ projectId: other.id, name: other.name, count }] : [];
       });
-      return { repo: project.repo, cards, inbox, issues: importable, offBoard, recent, elsewhere };
+      const sync = { syncedAt, error };
+      return { repo: project.repo, sync, cards, inbox, issues: importable, offBoard, recent, elsewhere };
     }
 
     async function requireProject(repo: string): Promise<void> {
@@ -441,8 +515,8 @@ export function createThruline(runGh: RunGh) {
           })),
         };
       },
-      board({ projectId }) {
-        return board(projectId);
+      board({ projectId, refresh }) {
+        return board(projectId, refresh);
       },
       async track({ threadId }) {
         await track(threadId);
