@@ -5,7 +5,7 @@
 import { PluginCliError, cliCommand, defineCli, defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  LINK_ROLES, OPEN_STAGES, threadState,
+  LINK_ROLES, OPEN_STAGES, STAGE_TITLES, threadState,
   type LinkRole, type Role,
 } from "./lib/board";
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
@@ -14,12 +14,15 @@ import { MIGRATIONS, createFlow } from "./lib/flow";
 import { createQueue } from "./lib/queue";
 import { waitsNote } from "./lib/subtasks";
 import { createReads, execGh, type RunGh } from "./lib/gh";
+import { FILING_NOTE, designRules } from "./lib/roles";
 import { POLL_MS, conditionalReads, createStore } from "./lib/store";
 import { blockedOf, githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
 const MAX_FINDINGS = 30_000;
 const MAX_REPLY = 30_000;
+const MAX_TITLE = 200;
+const MAX_BODY = 60_000;
 
 const threadRef = z.object({
   threadId: z.string(),
@@ -136,7 +139,7 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       threadId: z.string(),
       projectId: z.string(),
-      title: z.string().trim().min(1).max(200),
+      title: z.string().trim().min(1).max(MAX_TITLE),
       body: z.string().max(20_000),
     }),
     output: z.object({ id: z.string() }),
@@ -305,6 +308,94 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       } finally {
         busy.delete(key);
       }
+    }
+
+    /**
+     * Files a new issue in Talking with the thread as its Design thread, for New
+     * issue and `new`. The thread has a row and no issue.
+     */
+    async function fileDesigned(threadId: string, repo: string, title: string, body: string): Promise<string> {
+      const text = [body.trim(), threadNote(threadId)].filter(Boolean).join("\n\n");
+      const id = await tracker.create(repo, title, text, "talking");
+      queue.rank(repo, [id]);
+      link(threadId, repo, id, "design");
+      return id;
+    }
+
+    /**
+     * Links a thread to an open issue, for Attach and `attach`. `admit` runs once
+     * the issue has passed the checks, and leaves the thread with a row.
+     */
+    function attachThread(
+      threadId: string, repo: string, id: string, role: LinkRole, admit?: (issue: IssueData) => Promise<void>,
+    ): Promise<void> {
+      return flow.serial(repo, id, async () => {
+        const issue = await tracker.view(repo, id);
+        if (!issue.open) throw new Error(`#${id} is closed.`);
+        if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}. Attach to that one.`);
+        if (role !== "design" && issue.subIssues.length > 0) {
+          throw new Error(`#${id} has sub-issues, which get their own ${role} threads.`);
+        }
+        if (role === "build" && (await flow.liveBuild(repo, id))) {
+          throw new Error(`#${id} already has a Build thread.`);
+        }
+        await admit?.(issue);
+        if (!issue.onBoard) await tracker.setStage(repo, id, "talking");
+        queue.rank(repo, [id]);
+        await tracker.comment(repo, id, threadNote(threadId));
+        link(threadId, repo, id, role);
+        if (role === "build") flow.adoptBuild(repo, id, threadId, rowFor(threadId)!.project_id);
+      });
+    }
+
+    /** The issue a thread already belongs to: its own link, or that of a thread above it. */
+    async function ownerIssue(threadId: string): Promise<string | null> {
+      const seen = new Set<string>();
+      for (let id: string | null = threadId; id !== null && !seen.has(id);) {
+        const issue = rowFor(id)?.issue ?? null;
+        if (issue !== null) return issue;
+        seen.add(id);
+        id = (await bb.sdk.threads.get({ threadId: id })).parentThreadId;
+      }
+      return null;
+    }
+
+    /** `bb thruline new`: what it says to the thread that ran it. */
+    function fileFromThread(threadId: string, repo: string, title: string, body: string): Promise<string> {
+      return once(threadId, async () => {
+        const owner = await ownerIssue(threadId);
+        if (owner !== null) {
+          const id = await tracker.create(repo, title, body.trim(), null);
+          changed();
+          return `Created #${id} in ${repo}. It was left unlinked because this thread already belongs to #${owner}.`;
+        }
+        await track(threadId);
+        const id = await fileDesigned(threadId, repo, title, body);
+        return `Created #${id} in ${repo}, and linked this thread as its Design thread.\n${designRules({ repo, id })}`;
+      });
+    }
+
+    /** `bb thruline attach`: what it says to the thread that ran it. */
+    function attachFromThread(threadId: string, repo: string, id: string): Promise<string> {
+      return once(threadId, async () => {
+        const rules = designRules({ repo, id });
+        const row = rowFor(threadId);
+        if (row && row.issue !== null) {
+          if (row.issue !== id) throw new Error(`This thread is already linked to #${row.issue}.`);
+          // A thread with another role keeps it, so it is not told to design.
+          return row.role === "design"
+            ? `This thread is already the Design thread of #${id}. Nothing changed.\n${rules}`
+            : `This thread is already linked to #${id} as its ${row.role} thread. Nothing changed.`;
+        }
+        await attachThread(threadId, repo, id, "design", async ({ stage }) => {
+          // An approved design gets another Design thread only when the user says so.
+          if (stage === "building" || stage === "review") {
+            throw new Error(`#${id} is in ${STAGE_TITLES[stage]}. To link this thread, use Attach in the Thruline Inbox.`);
+          }
+          await track(threadId);
+        });
+        return `Linked this thread as the Design thread of #${id}.\n${rules}`;
+      });
     }
 
     async function allThreads() {
@@ -573,10 +664,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         return once(threadId, async () => {
           const row = await inboxRow(threadId, projectId);
           if (row.issue !== null) return { id: row.issue };
-          const text = [body.trim(), threadNote(threadId)].filter(Boolean).join("\n\n");
-          const id = await tracker.create(row.repo, title, text);
-          queue.rank(row.repo, [id]);
-          link(threadId, row.repo, id, "design");
+          const id = await fileDesigned(threadId, row.repo, title, body);
           await flow.sendRole(threadId, "design", { repo: row.repo, id });
           return { id };
         });
@@ -586,24 +674,9 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
           const row = await inboxRow(threadId, projectId);
           if (row.issue === id) return { ok: true as const };
           if (row.issue !== null) throw new Error(`This thread is already linked to #${row.issue}.`);
-          return flow.serial(row.repo, id, async () => {
-            const issue = await tracker.view(row.repo, id);
-            if (!issue.open) throw new Error(`#${id} is closed.`);
-            if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}. Attach to that one.`);
-            if (role !== "design" && issue.subIssues.length > 0) {
-              throw new Error(`#${id} has sub-issues, which get their own ${role} threads.`);
-            }
-            if (role === "build" && (await flow.liveBuild(row.repo, id))) {
-              throw new Error(`#${id} already has a Build thread.`);
-            }
-            if (!issue.onBoard) await tracker.setStage(row.repo, id, "talking");
-            queue.rank(row.repo, [id]);
-            await tracker.comment(row.repo, id, threadNote(threadId));
-            link(threadId, row.repo, id, role);
-            if (role === "build") flow.adoptBuild(row.repo, id, threadId, row.project_id);
-            await flow.sendRole(threadId, role, { repo: row.repo, id });
-            return { ok: true as const };
-          });
+          await attachThread(threadId, row.repo, id, role);
+          await flow.sendRole(threadId, role, { repo: row.repo, id });
+          return { ok: true as const };
         });
       },
       async design({ projectId, id }) {
@@ -693,8 +766,33 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
     bb.cli.register(
       defineCli({
         name: "thruline",
-        summary: "Report progress on a Thruline issue",
+        summary: "File Thruline issues and report progress on them",
         commands: {
+          new: cliCommand({
+            summary: "File an issue from this thread, which becomes its Design thread",
+            options: {
+              title: { type: "string", description: "The issue's title" },
+              body: { type: "string", description: "The issue's description" },
+            },
+            async run(input, ctx) {
+              const threadId = thread(ctx);
+              const title = input.options.title?.trim();
+              const body = input.options.body ?? "";
+              if (!title) throw new PluginCliError("Give --title.");
+              if (title.length > MAX_TITLE) throw new PluginCliError(`Keep the title under ${MAX_TITLE} characters.`);
+              if (body.length > MAX_BODY) throw new PluginCliError(`Keep the body under ${MAX_BODY} characters.`);
+              return reply(fileFromThread(threadId, await callerRepo(ctx), title, body));
+            },
+          }),
+          attach: cliCommand({
+            summary: "Make this thread the Design thread of an existing issue",
+            positionals,
+            async run(input, ctx) {
+              const threadId = thread(ctx);
+              const id = issueArgument(input.positionals.issue);
+              return reply(attachFromThread(threadId, await callerRepo(ctx), id));
+            },
+          }),
           ready: cliCommand({
             summary: "Report that a design is written in the issue or sub-issue",
             positionals,
@@ -824,6 +922,15 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         },
       }),
     );
+
+    // Threads that may still file an issue are told how to. A plugin's threads,
+    // side chats and Thruline's own among them, are left alone.
+    bb.agents.configure(({ thread, project, origin }) => ({
+      tools: [],
+      skills: [],
+      ...(origin.pluginId === null && repoFromRemote(project.gitRemoteUrl) !== null &&
+        (rowFor(thread.id)?.issue ?? null) === null && { instructions: FILING_NOTE }),
+    }));
 
     // Helpers have no row of their own, so their parent's row counts.
     const onBoard = (thread: { id: string; parentThreadId: string | null }) =>

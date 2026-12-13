@@ -7,7 +7,8 @@ The design is in [docs/design.md](docs/design.md).
 
 - **Track** button in a thread's header. Tracked threads appear in Talking.
 - A **Thruline** page with one list per project: Queue, Inbox and Done (below).
-- Turn a tracked thread into a new issue, attach it to an open one, or dismiss it.
+- Turn a tracked thread into a new issue, attach it to an open one, or dismiss it. A thread can file
+  and attach for itself (below).
 - Each open row shows its flow of work under the title: Issue, Design, Build, Review and PR, or Issue,
   Design, Lead and PRs for a split issue, whose sub-issues have their own Design, Build, Review and PR. A
   step's icon says which it is; its colour, line and corner mark say where it stands. Clicking a step opens
@@ -19,6 +20,24 @@ The design is in [docs/design.md](docs/design.md).
 - A Lead thread drives each approved issue, and each pull request has its own Build and Review threads (below).
 - Every commit is reviewed before it is pushed: no pull request opens, and none gets a new commit, until it passes.
 - Merge conflicts, failing checks, reviews and comments on a pull request go to its Build thread (below).
+
+## Filing and attaching from a thread
+
+So that the conversation that produced an issue stays on its row, a thread's agent can do both itself,
+in the repository of the thread or else of its project:
+
+- `bb thruline new --title "<title>" --body "<text>"` files an issue in Talking at the bottom of the
+  queue and links the thread as its Design thread, tracking it first if needed. From a thread already
+  linked to an issue, or a child of one, the new issue gets no stage or link and shows in the Inbox,
+  and the thread stays as it was.
+- `bb thruline attach <issue>` links the thread as the Design thread of an existing issue, with the
+  same checks as **Attach**. It refuses an issue in Building or Your review; use **Attach** there.
+
+Both print the Design rules for the thread to follow. Every thread in a GitHub project that has no
+linked issue, and was not started by a plugin or as a side chat, is told about these commands in its
+instructions. bb applies them when an agent session starts or restarts, so a thread already running
+does not know them until then; tell it to run `bb thruline attach <number>`. It is an instruction only:
+an issue filed with `gh issue create` lands in the Inbox, where `attach` or **Attach** links it.
 
 ## The list
 
