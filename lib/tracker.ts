@@ -9,6 +9,9 @@ export interface IssueData {
   id: string;
   title: string;
   url: string;
+  author: string;
+  /** ISO 8601. */
+  createdAt: string;
   open: boolean;
   /** Null when the issue is not shown in the list. */
   stage: Stage | null;
@@ -63,7 +66,10 @@ export const keepThreadNotes = `Keep any "${THREAD_NOTE_PREFIX}" lines already i
 
 export const SUB_ISSUES = "GitHub sub-issues";
 
-export const readCommand = ({ repo, id }: IssueRef): string => `gh issue view ${id} --repo ${repo} --comments`;
+/** The description. Outside a terminal, `--comments` prints only the comments. */
+export const viewCommand = ({ repo, id }: IssueRef): string => `gh issue view ${id} --repo ${repo}`;
+
+export const readCommand = (issue: IssueRef): string => `${viewCommand(issue)} --comments`;
 
 export const editCommand = ({ repo, id }: IssueRef): string => `gh issue edit ${id} --repo ${repo} --body-file -`;
 
@@ -116,7 +122,7 @@ const subState = (state: string, stateReason: string | null): SubIssue["state"] 
 // Reading. `gh issue` has no fields for sub-issues, so GraphQL and REST are used.
 
 const BLOCKER_LIMIT = 20;
-const ISSUE_FIELDS = `number title url state stateReason
+const ISSUE_FIELDS = `number title url state stateReason createdAt author { login }
   labels(first: 50) { nodes { name } }
   parent { number repository { nameWithOwner } labels(first: 50) { nodes { name } } }
   subIssues(first: 100) { nodes {
@@ -139,6 +145,9 @@ interface RawIssue {
   number: number;
   title: string;
   url: string;
+  /** Null when the account was deleted. */
+  author: { login: string } | null;
+  createdAt: string;
   state: "OPEN" | "CLOSED";
   stateReason: string | null;
   labels: Labels;
@@ -157,6 +166,8 @@ interface RestIssue {
   title: string;
   html_url: string;
   url: string;
+  user?: { login: string } | null;
+  created_at: string;
   state: "open" | "closed";
   state_reason: string | null;
   labels: Array<{ name: string }>;
@@ -167,6 +178,9 @@ interface RestIssue {
 }
 
 const sameRepo = (repo: string, other: string) => other.toLowerCase() === repo.toLowerCase();
+
+/** What GitHub shows for a deleted account. */
+const DELETED_AUTHOR = "ghost";
 
 const names = (labels: Labels) => labels.nodes.map((label) => label.name);
 
@@ -197,6 +211,8 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     id: String(raw.number),
     title: raw.title,
     url: raw.url,
+    author: raw.author?.login ?? DELETED_AUTHOR,
+    createdAt: raw.createdAt,
     open,
     stage: stageOf(labels, open, raw.stateReason ?? ""),
     onBoard: isOnBoard(labels),
@@ -205,8 +221,7 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
   };
 }
 
-const idFromUrl = (url: string | null | undefined): string | null =>
-  (url && /\/issues\/(\d+)$/.exec(url)?.[1]) || null;
+const PARENT_URL = /\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/;
 
 function restSubIssue(repo: string, raw: RestIssue, waitsOn: number[]): SubIssue {
   return {
@@ -219,17 +234,18 @@ function restSubIssue(repo: string, raw: RestIssue, waitsOn: number[]): SubIssue
   };
 }
 
-function restIssue(raw: RestIssue, subIssues: SubIssue[]): IssueData {
+function restIssue(raw: RestIssue, subIssues: SubIssue[]): Omit<IssueData, "parent"> {
   const labels = raw.labels.map((label) => label.name);
   const open = raw.state === "open";
   return {
     id: String(raw.number),
     title: raw.title,
     url: raw.html_url,
+    author: raw.user?.login ?? DELETED_AUTHOR,
+    createdAt: raw.created_at,
     open,
     stage: stageOf(labels, open, raw.state_reason ?? ""),
     onBoard: isOnBoard(labels),
-    parent: idFromUrl(raw.parent_issue_url),
     subIssues,
   };
 }
@@ -256,7 +272,8 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
 
   /** REST avoids the expensive GraphQL connection-cost calculation. */
   async function restList(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[] | null> {
-    const found: IssueData[] = [];
+    const found: Array<Omit<IssueData, "parent">> = [];
+    const listed: RestIssue[] = [];
     for (let page = 1; found.length < limit; page++) {
       const size = Math.min(100, limit - found.length);
       const out = await run([
@@ -272,10 +289,31 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
         return subIssues && restIssue(issue, subIssues);
       }));
       if (converted.some((issue) => issue === null)) return null;
-      found.push(...converted as IssueData[]);
+      found.push(...converted as Array<Omit<IssueData, "parent">>);
+      listed.push(...issues);
       if (raw.length < size) break;
     }
-    return found.slice(0, limit);
+    const parents = await restParents(repo, listed);
+    return parents && found.map((issue, index) => ({ ...issue, parent: parents[index]! })).slice(0, limit);
+  }
+
+  /** As in IssueData: REST names every parent, but only one of this repository that is on the board counts. */
+  async function restParents(repo: string, issues: RestIssue[]): Promise<Array<string | null> | null> {
+    const parents = issues.map((issue) => {
+      const [, other, number] = PARENT_URL.exec(issue.parent_issue_url ?? "") ?? [];
+      return other && sameRepo(repo, other) ? Number(number) : null;
+    });
+    const labels = new Map(issues.map((issue) => [issue.number, issue.labels]));
+    for (const number of new Set(parents)) {
+      if (number === null || labels.has(number)) continue;
+      const out = await run(["api", `repos/${repo}/issues/${number}`]);
+      let parent: RestIssue;
+      try { parent = JSON.parse(out) as RestIssue; } catch { return null; }
+      if (!Array.isArray(parent?.labels)) return null;
+      labels.set(number, parent.labels);
+    }
+    return parents.map((number) =>
+      number !== null && isOnBoard(labels.get(number)!.map((label) => label.name)) ? String(number) : null);
   }
 
   async function restSubIssues(repo: string, number: number): Promise<SubIssue[] | null> {
@@ -300,7 +338,11 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     try { issue = JSON.parse(out) as RestIssue; } catch { return null; }
     if (!issue || typeof issue.number !== "number") return null;
     const subIssues = await restSubIssues(repo, issue.number);
-    return subIssues && { issue: restIssue(issue, subIssues), labels: issue.labels.map((label) => label.name) };
+    const parents = subIssues && (await restParents(repo, [issue]));
+    return parents && {
+      issue: { ...restIssue(issue, subIssues), parent: parents[0]! },
+      labels: issue.labels.map((label) => label.name),
+    };
   }
 
   /** Newest first. */

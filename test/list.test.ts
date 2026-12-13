@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "../lib/codehost";
-import { needsYou, progress, rowOf, rowStatus, subtaskStatus, type IssueRow, type Subtask } from "../lib/list";
+import { age, needsYou, progress, rowOf, rowStatus, subtaskStatus, type IssueRow, type Subtask } from "../lib/list";
 
 const pr = (patch: Partial<PullRequest> = {}): PullRequest => ({
   number: 9, url: "pr-url", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false, ...patch,
@@ -83,5 +83,15 @@ describe("subtasks", () => {
   it("names the subtask that needs you", () => {
     expect(needsYou([split])).toMatchObject([{ name: "Dark mode › Screen", reason: "PR #10 needs your review" }]);
     expect(needsYou([row({ stage: "review", pr: pr() })])[0]!.name).toBe("Dark mode");
+  });
+});
+
+describe("age", () => {
+  it.each([
+    [0, "0m"], [-5, "0m"], [59, "59m"], [60, "1h"], [23 * 60, "23h"], [24 * 60, "1d"],
+    [29 * 1440, "29d"], [30 * 1440, "1mo"], [364 * 1440, "12mo"], [365 * 1440, "1y"],
+  ])("says %i minutes as %s", (minutes, says) => {
+    const now = Date.parse("2026-06-01T00:00:00Z");
+    expect(age(new Date(now - minutes * 60_000).toISOString(), now)).toBe(says);
   });
 });

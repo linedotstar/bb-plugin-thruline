@@ -471,6 +471,6 @@ export function createLead(context: FlowContext) {
 
   return {
     leadRow, liveLead, saveLead, approveSubtasks, wanted, flush, request, designReady, designChecked,
-    approveSubtask, tick, question, answer, escalate, blocker, subtaskState,
+    approveSubtask, tick, question, answer, escalate, blocker, subtaskState, designers,
   };
 }
