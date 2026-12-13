@@ -30,12 +30,13 @@ function following(threads: ListThread[], role: Role) {
 }
 
 const QUESTION = "Question for you";
-const isReviewBlocker = (blocker: string) => /^Review|^Fork PR|blocking reviews$/.test(blocker);
+const isReviewBlocker = (blocker: string) => /^Review|^Fork PR|^Unreviewed|blocking reviews$/.test(blocker);
 const isDesignBlocker = (blocker: string) => blocker.startsWith("Design");
 
 /** A blocker as a note: the step's own name goes without saying. */
 function brief(label: string, blocker: string): string {
   if (blocker.startsWith("Fork PR")) return "fork PR";
+  if (blocker.startsWith("Unreviewed")) return "unreviewed commit";
   return blocker.replace(new RegExp(`^${label} (thread )?(is )?`), "");
 }
 
@@ -94,7 +95,8 @@ function building(
   if (needs) return needs;
   if (found.working) return { state: "working", note: "working", target: toThread(found.working) };
   const target = toThread(found.latest);
-  if (work.pr) return { state: "done", note: "done", target };
+  // Handed over once its commit is under review, which is before there is a pull request.
+  if (work.pr || (found.latest && following(work.threads, "review").latest)) return { state: "done", note: "done", target };
   if (queued !== null) {
     return { state: "pending", note: queued === 1 ? "queued, next" : `queued, number ${queued}`, target };
   }
@@ -109,7 +111,9 @@ function reviewing(work: Subtask): Standing {
   const needs = problem("Review", found.waiting, found.failed, blocker, found.latest);
   if (needs) return needs;
   if (found.working) return { state: "working", note: "working", target: toThread(found.working) };
-  return work.stage === "review" ? { state: "done", note: "done", target } : { state: "pending", note: "pending", target };
+  return work.stage === "review" || work.reviewPassed
+    ? { state: "done", note: "done", target }
+    : { state: "pending", note: "pending", target };
 }
 
 /** The user's part: the pull request. */

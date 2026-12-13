@@ -25,18 +25,18 @@ export function repoFromRemote(url: string | null | undefined): string | null {
 
 // What threads are told to do with pull requests.
 
-/** Fetches a pull request's commit and reads it without checking it out. */
-export const fetchCommands = ({ number, head, baseSha }: { number: number; head: string; baseSha: string }) => ({
-  fetch: `git fetch origin ${baseSha} pull/${number}/head`,
-  diff: `git diff ${baseSha}...${head}`,
-  show: `git show ${head}:<path>`,
+/** Shows what an unpushed commit changes from the default branch, without checking it out. */
+export const fetchCommands = (repo: string, sha: string) => ({
+  diff: `base="$(gh repo view ${repo} --json defaultBranchRef --jq .defaultBranchRef.name)" && git fetch origin "$base" && git diff "origin/$base...${sha}"`,
+  show: `git show ${sha}:<path>`,
 });
 
-export const commentCommand = (repo: string, number: number): string =>
-  `gh pr comment ${number} --repo ${repo} --body-file -`;
+export const pushCommand = (sha: string, branch: string): string => `git push origin ${sha}:refs/heads/${branch}`;
 
-export const readCommentsCommand = (repo: string, number: number): string =>
-  `gh pr view ${number} --repo ${repo} --comments`;
+export const openCommand = (repo: string, branch: string): string =>
+  `gh pr create --repo ${repo} --head ${branch} --body-file -`;
+
+export const EDIT_COMMAND = "gh pr edit";
 
 // Reading.
 

@@ -1,7 +1,7 @@
 // The automatic part of Thruline: approve, queue, start the Lead, build, review
-// and send findings back. GitHub owns the stage and the subtasks; the tables here
-// only record what was already started or acted on, so a repeated trigger or a
-// restart does nothing twice. A unit of work is one sub-issue, or an issue that
+// each commit before it is pushed and send findings back. GitHub owns the stage
+// and the subtasks; the tables here only record what was already started or acted
+// on, so a repeated trigger or a restart does nothing twice. A unit of work is one sub-issue, or an issue that
 // has none, and each has its own Build thread, reviews and pull request. All
 // the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -12,8 +12,8 @@ import type { createQueue, Approval } from "./queue";
 import { createLead } from "./lead";
 import { createWorktrees } from "./worktree";
 import {
-  attachedReviewRules, buildRules, designRules, findingsMessage, leadRules, reviewRules,
-  type IssueRef,
+  attachedReviewRules, buildRules, designRules, findingsMessage, leadRules, passedMessage, reviewComment,
+  reviewRules, type IssueRef,
 } from "./roles";
 
 /** Blocking findings go back to the Build thread this many times in a row; the next ones need the user. */
@@ -32,16 +32,22 @@ interface BuildRow {
   since: number;
   /** The issue this unit is a sub-issue of, or null. */
   parent: string | null;
+  /** The commit last handed to review. Only one that passed may be pushed. */
+  submitted: string | null;
 }
 
 interface ReviewRow {
   repo: string;
   issue: string;
   sha: string;
-  pr: number;
   thread_id: string;
   verdict: Verdict | null;
+  findings: string | null;
+  /** Set once the findings are on the issue. */
+  commented: number;
   applied_at: number | null;
+  /** Set once the card has reacted to the pull request having this commit. */
+  opened: number;
   created_at: number;
 }
 
@@ -210,6 +216,16 @@ export const MIGRATIONS = [
     thread_id TEXT NOT NULL,
     environment_id TEXT,
     PRIMARY KEY (repo, issue)`),
+  // Commits are reviewed before they are pushed, so a review has no pull request.
+  `ALTER TABLE builds ADD COLUMN submitted TEXT`,
+  `UPDATE builds SET submitted = (SELECT sha FROM reviews r
+     WHERE r.repo = builds.repo AND r.issue = builds.issue ORDER BY r.created_at DESC LIMIT 1)`,
+  `ALTER TABLE reviews DROP COLUMN pr`,
+  `ALTER TABLE reviews ADD COLUMN findings TEXT`,
+  `ALTER TABLE reviews ADD COLUMN commented INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE reviews ADD COLUMN opened INTEGER NOT NULL DEFAULT 0`,
+  // Their cards have already moved.
+  `UPDATE reviews SET opened = 1 WHERE verdict = 'pass' AND applied_at IS NOT NULL`,
 ];
 
 interface FlowDeps {
@@ -239,7 +255,7 @@ type Spawned = { role: "lead" | "design" | "build" | "review"; repo: string; iss
 export interface FlowContext extends Pick<FlowDeps, "bb" | "tracker" | "db" | "changed" | "allThreads"> {
   serial<T>(repo: string, id: string | "queue", work: () => Promise<T>): Promise<T>;
   buildRow(repo: string, id: string): BuildRow | undefined;
-  reviewRow(repo: string, id: string, sha: string): ReviewRow | undefined;
+  reviewedPr(build: BuildRow, pr: PullRequest | undefined): boolean;
   spawn(
     projectId: string,
     title: string,
@@ -306,6 +322,16 @@ export function createFlow({
     db.prepare("SELECT * FROM reviews WHERE repo = ? AND issue = ? AND sha = ?").get(repo, id, sha) as
       | ReviewRow
       | undefined;
+  const passed = (repo: string, id: string, sha: string) => reviewRow(repo, id, sha)?.verdict === "pass";
+  /** The commit last handed to review has passed. */
+  const reviewPassed = (repo: string, id: string): boolean => {
+    const sha = buildRow(repo, id)?.submitted;
+    return Boolean(sha) && passed(repo, id, sha!);
+  };
+  /** The open pull request is at a commit that passed, with nothing newer waiting for a review or a push. */
+  const reviewedPr = ({ repo, issue, submitted }: BuildRow, pr: PullRequest | undefined): boolean =>
+    pr !== undefined && pr.state !== "merged" && !pr.fork && (submitted ?? pr.head) === pr.head &&
+    passed(repo, issue, pr.head);
   const sendBacks = (repo: string, id: string) =>
     (db.prepare("SELECT COUNT(*) AS n FROM reviews WHERE repo = ? AND issue = ? AND counted = 1").get(repo, id) as {
       n: number;
@@ -457,7 +483,7 @@ export function createFlow({
   }
 
   const lead = createLead({
-    bb, tracker, db, changed, allThreads, serial, buildRow, reviewRow, spawn, send, linkThread, startBuild, stalled,
+    bb, tracker, db, changed, allThreads, serial, buildRow, reviewedPr, spawn, send, linkThread, startBuild, stalled,
     blocker: (...args) => blocker(...args),
     leadExecution: async () => execution(await leader()),
   });
@@ -605,37 +631,51 @@ export function createFlow({
   }
 
   /** Acts on a recorded verdict. Left unapplied when this throws, so the next check retries. */
-  async function apply(review: ReviewRow, pr: PullRequest | undefined): Promise<void> {
-    const { repo, issue: id, sha } = review;
-    if (reviewRow(repo, id, sha)?.applied_at !== null) return;
-    const parent = buildRow(repo, id)?.parent ?? null;
+  async function apply({ repo, issue: id, sha }: ReviewRow, pr: PullRequest | undefined): Promise<void> {
+    const review = reviewRow(repo, id, sha);
+    if (!review || review.applied_at !== null) return;
+    const build = buildRow(repo, id);
+    const parent = build?.parent ?? null;
     const issue = await tracker.view(repo, id);
     // A subtask has no stage label: its issue's says whether it is still being worked.
     const stage = (parent === null ? issue : await tracker.view(repo, parent)).stage;
+    const where = "repo = ? AND issue = ? AND sha = ?";
+    if (review.findings && !review.commented) {
+      await tracker.comment(repo, id, reviewComment(sha, review.verdict!, review.findings));
+      db.prepare(`UPDATE reviews SET commented = 1 WHERE ${where}`).run(repo, id, sha);
+    }
     const done = (counted: boolean) => {
-      db.prepare("UPDATE reviews SET applied_at = ?, counted = ? WHERE repo = ? AND issue = ? AND sha = ?").run(
+      db.prepare(`UPDATE reviews SET applied_at = ?, counted = ? WHERE ${where}`).run(
         Date.now(), counted ? 1 : 0, repo, id, sha,
       );
       changed();
     };
     // A newer commit gets its own review, and a card moved elsewhere is left alone.
     const dropped = parent !== null && !issue.open;
-    if (pr?.head !== sha || dropped || (stage !== "building" && stage !== "review")) return done(false);
+    if (build?.submitted !== sha || dropped || (stage !== "building" && stage !== "review")) return done(false);
+    const ref = { repo, id, parent };
     if (review.verdict === "pass") {
-      if (parent === null && stage === "building") await tracker.setStage(repo, id, "review");
       resetRounds(repo, id);
+      const builder = pr?.head === sha ? null : await liveBuild(repo, id);
+      if (builder) await send(builder.thread_id, passedMessage(ref, sha, review.findings ?? ""));
       return done(false);
     }
     if (parent === null && stage === "review") await tracker.setStage(repo, id, "building");
-    const build = await liveBuild(repo, id);
-    if (build && sendBacks(repo, id) < MAX_SEND_BACKS) {
-      await send(build.thread_id, findingsMessage({ repo, id }, pr));
+    const builder = await liveBuild(repo, id);
+    if (builder && sendBacks(repo, id) < MAX_SEND_BACKS) {
+      await send(builder.thread_id, findingsMessage(ref, sha, review.findings ?? ""));
     }
     done(true);
   }
 
   /** Records what a review thread reports for the commit it was started for. */
-  async function verdict(threadId: string, id: string, commit: string, result: Verdict): Promise<string> {
+  async function verdict(
+    threadId: string,
+    id: string,
+    commit: string,
+    result: Verdict,
+    findings: string,
+  ): Promise<string> {
     const review = db.prepare("SELECT * FROM reviews WHERE thread_id = ? AND issue = ?").get(threadId, id) as
       | ReviewRow
       | undefined;
@@ -644,45 +684,100 @@ export function createFlow({
       throw new Error(`This thread reviews commit ${review.sha}.`);
     }
     const { repo, sha } = review;
-    const reply = await serial(repo, id, async () => {
+    return serial(repo, id, async () => {
       const current = reviewRow(repo, id, sha)!;
       if (current.verdict && current.verdict !== result) {
         throw new Error(`A "${current.verdict}" verdict is already recorded for this commit.`);
       }
-      db.prepare("UPDATE reviews SET verdict = ? WHERE repo = ? AND issue = ? AND sha = ?").run(result, repo, id, sha);
+      db.prepare(
+        "UPDATE reviews SET verdict = ?, findings = COALESCE(findings, ?) WHERE repo = ? AND issue = ? AND sha = ?",
+      ).run(result, findings, repo, id, sha);
       try {
-        await apply({ ...current, verdict: result }, (await codeHost.pullRequests(repo)).get(id));
+        await apply(current, (await codeHost.pullRequests(repo)).get(id));
         return "Verdict recorded.";
       } catch (error) {
         bb.log.warn(`verdict for ${keyOf(repo, id)} not applied yet: ${String(error)}`);
         return "Verdict recorded. The card will update on the next check.";
       }
     });
-    // A clean commit frees a build slot.
-    await startNext(repo);
-    return reply;
   }
 
-  async function startReview(build: BuildRow, pr: PullRequest): Promise<void> {
+  /** Starts the Review thread of a commit that has none. Runs inside the unit's chain. */
+  async function startReview(build: BuildRow, sha: string): Promise<void> {
     const { repo, issue: id, parent } = build;
     const threadId = await spawn(
       build.project_id,
-      `Review #${id}: ${pr.head.slice(0, 7)}`,
-      reviewRules({ repo, id, parent }, pr),
-      { role: "review", repo, issue: id, sha: pr.head },
+      `Review #${id}: ${sha.slice(0, 7)}`,
+      reviewRules({ repo, id, parent }, sha),
+      { role: "review", repo, issue: id, sha },
       parent ?? id,
       execution(await reviewer()),
     );
     db.transaction(() => {
       linkThread(threadId, build.project_id, repo, id, "review");
-      db.prepare("INSERT INTO reviews (repo, issue, sha, pr, thread_id, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
-        repo, id, pr.head, pr.number, threadId, Date.now(),
+      db.prepare("INSERT INTO reviews (repo, issue, sha, thread_id, created_at) VALUES (?, ?, ?, ?, ?)").run(
+        repo, id, sha, threadId, Date.now(),
       );
     })();
     changed();
   }
 
-  /** One card: apply any waiting verdict, otherwise review a commit that has not been reviewed. */
+  /** The Build thread hands a commit to review, before it is pushed anywhere. */
+  async function submit(threadId: string, id: string, commit: string): Promise<string> {
+    const found = db.prepare("SELECT * FROM builds WHERE thread_id = ? AND issue = ?").get(threadId, id) as
+      | BuildRow
+      | undefined;
+    if (!found) throw new Error(`This thread is not the Build thread of #${id}.`);
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("Give the full commit id, from `git rev-parse HEAD`.");
+    const { repo, parent } = found;
+    return serial(repo, id, async () => {
+      const issue = await tracker.view(repo, id);
+      const stage = (parent === null ? issue : await tracker.view(repo, parent)).stage;
+      if (!issue.open || (stage !== "building" && stage !== "review")) throw new Error(`#${id} is not in Building.`);
+      db.prepare("UPDATE builds SET submitted = ? WHERE repo = ? AND issue = ?").run(commit, repo, id);
+      changed();
+      const short = commit.slice(0, 7);
+      const review = reviewRow(repo, id, commit);
+      if (!review) {
+        try {
+          await startReview(buildRow(repo, id)!, commit);
+        } catch (error) {
+          bb.log.warn(`review of ${keyOf(repo, id)} did not start: ${String(error)}`);
+          errors.set(keyOf(repo, id), "Review could not start, retrying");
+          return `Recorded ${short}. Its review starts on a later check. Do not push it.`;
+        }
+        return `Review of ${short} started. Wait for the result. Do not push it.`;
+      }
+      if (!review.verdict) return `${short} is being reviewed. Wait for the result. Do not push it.`;
+      if (review.verdict === "blocking") {
+        return `${short} had blocking findings, which are on the issue. Fix them in a new commit and submit that.`;
+      }
+      // Asked again, such as after a failed push.
+      db.prepare("UPDATE reviews SET opened = 0 WHERE repo = ? AND issue = ? AND sha = ?").run(repo, id, commit);
+      return passedMessage({ repo, id, parent }, commit, review.findings ?? "");
+    });
+  }
+
+  /**
+   * Keeps an issue without sub-issues in Your review only while its pull request
+   * has the reviewed commit. It moves there once per commit, so a card moved back
+   * by hand stays.
+   */
+  async function place(build: BuildRow, pr: PullRequest | undefined, stage: "building" | "review"): Promise<void> {
+    const { repo, issue: id, parent } = build;
+    if (parent !== null || pr?.state === "merged" || pr?.fork) return;
+    if (reviewedPr(build, pr)) {
+      if (reviewRow(repo, id, pr!.head)!.opened) return;
+      if (stage === "building") await tracker.setStage(repo, id, "review");
+      db.prepare("UPDATE reviews SET opened = 1 WHERE repo = ? AND issue = ? AND sha = ?").run(repo, id, pr!.head);
+      changed();
+    } else if (stage === "review" && (pr || build.submitted)) {
+      await tracker.setStage(repo, id, "building");
+      changed();
+    }
+  }
+
+  /** One card: apply any waiting verdict, otherwise review its submitted commit and follow its pull request. */
   async function advance(repo: string, id: string, open: IssueData[], pr: PullRequest | undefined): Promise<void> {
     const waiting = db
       .prepare("SELECT * FROM reviews WHERE repo = ? AND issue = ? AND verdict IS NOT NULL AND applied_at IS NULL")
@@ -693,16 +788,10 @@ export function createFlow({
     const issue = find(id);
     const owner = build?.parent ? find(build.parent) : issue;
     if (waiting.length > 0 || !build || !issue || !owner) return;
-    const stage = owner.stage;
-    // Pull requests from forks are never handed to an agent automatically.
-    if ((stage !== "building" && stage !== "review") || !pr || pr.state === "merged" || pr.fork) return;
-    const review = reviewRow(repo, id, pr.head);
-    if (!review) await startReview(build, pr);
-    // Only a commit without blocking findings belongs in Your review.
-    if (build.parent === null && stage === "review" && !review?.verdict) {
-      await tracker.setStage(repo, id, "building");
-      changed();
-    }
+    const { stage } = owner;
+    if (stage !== "building" && stage !== "review") return;
+    if (build.submitted && !reviewRow(repo, id, build.submitted)) await startReview(build, build.submitted);
+    await place(build, pr, stage);
   }
 
   /** The background check: GitHub has no events for plugins. */
@@ -761,18 +850,27 @@ export function createFlow({
       if (!builder) return "Build thread is gone";
       if (rounds > MAX_SEND_BACKS) return `${rounds} blocking reviews`;
     }
-    // Forks are skipped by the automatic review, so the user has to look.
-    if (pr && pr.state !== "merged" && pr.fork) return "Fork PR, not reviewed";
-    const review = pr && pr.state !== "merged" ? reviewRow(repo, id, pr.head) : undefined;
+    const open = pr && pr.state !== "merged" ? pr : undefined;
+    // A fork is not something Thruline's Build thread pushes to, so the user has to look.
+    if (open?.fork) return "Fork PR, not reviewed";
+    const { submitted } = build;
+    const review = submitted ? reviewRow(repo, id, submitted) : undefined;
     if (review && !review.verdict) {
       const thread = live.get(review.thread_id);
       if (!thread) return "Review thread is gone";
       if (thread.state === "failed") return "Review thread failed";
       if (stalled(thread, review.created_at)) return "Review stalled";
     }
-    // Waiting on the Build thread: for a pull request, or for a fix.
-    const owed = !pr ? build.since : review?.verdict === "blocking" ? review.applied_at : null;
-    if (stage === "building" && builder && owed !== null && stalled(builder, owed)) return "Build stalled";
+    // Nothing may be pushed before it passes, so this was pushed around the review.
+    if (open && !passed(repo, id, open.head)) return "Unreviewed commit on PR";
+    // Waiting on the Build thread: for a commit, a fix or the push of a passed one.
+    const unpushed = review?.verdict === "pass" && pr?.head !== submitted;
+    const owed = !submitted ? (pr ? null : build.since)
+      : review?.verdict === "blocking" || unpushed ? review!.applied_at
+      : null;
+    if (stage === "building" && builder && owed !== null && stalled(builder, owed)) {
+      return unpushed ? "Push stalled" : "Build stalled";
+    }
     return error;
   }
 
@@ -792,7 +890,7 @@ export function createFlow({
   }
 
   return {
-    ready, approve, approveSubtask, move, startNext, verdict, check, cardBlocker, sendRole, adoptBuild, liveBuild, serial,
+    ready, approve, approveSubtask, move, startNext, submit, verdict, reviewPassed, check, cardBlocker, sendRole, adoptBuild, liveBuild, serial,
     lead,
   };
 }
