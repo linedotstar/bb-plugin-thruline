@@ -937,7 +937,8 @@ export function createFlow({
     const found = events.unrecorded(repo, id, pr);
     const comments = await readyComments(repo, id, pr);
     const heads = events.failingHeads(repo, id);
-    // Nothing more is sent once the user has been asked.
+    // Nothing more is sent once the user has been asked. After the checks limit that lasts until approval
+    // or passing checks; after the bot limit, until approval or a person's comment, not passing checks.
     if (found.length + comments.length === 0 || heads > MAX_FAILING_HEADS) return;
     if (events.botsCapped(repo, id, comments)) {
       if (events.holdBots(repo, id)) changed();
