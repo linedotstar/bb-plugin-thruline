@@ -120,6 +120,32 @@ function checksOf(raw: RawPullRequest): PullRequest["checks"] {
 
 export function github(run: RunGh) {
   const labelled = new Set<string>();
+  // Board refreshes and the background check can ask for the same expensive
+  // GraphQL/`gh pr list` data at the same time. Share only in-flight requests:
+  // this prevents bursts without making completed reads stale.
+  const reads = new Map<string, Promise<unknown>>();
+
+  async function cached<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const existing = reads.get(key);
+    if (existing) return existing as Promise<T>;
+    const value = work();
+    reads.set(key, value);
+    try {
+      return await value;
+    } catch (error) {
+      // A failed request must not poison subsequent attempts.
+      if (reads.get(key) === value) reads.delete(key);
+      throw error;
+    } finally {
+      // Completed reads are intentionally not cached: GitHub is authoritative
+      // and callers may observe a write between two checks.
+      if (reads.get(key) === value) reads.delete(key);
+    }
+  }
+
+  function invalidate(repo: string): void {
+    for (const key of reads.keys()) if (key.startsWith(`${repo}:`)) reads.delete(key);
+  }
 
   async function ensureLabels(repo: string): Promise<void> {
     if (labelled.has(repo)) return;
@@ -139,37 +165,42 @@ export function github(run: RunGh) {
 
   /** Newest first. */
   async function list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]> {
-    const found: IssueData[] = [];
-    let cursor: string | null = null;
-    do {
-      const size = Math.min(100, limit - found.length);
-      const page: { issues: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawIssue[] } } = await query(
-        repo,
-        `query($owner: String!, $name: String!, $size: Int!, $cursor: String) { repository(owner: $owner, name: $name) {
-          issues(first: $size, after: $cursor, states: [${state.toUpperCase()}], orderBy: { field: CREATED_AT, direction: DESC }) {
-            pageInfo { hasNextPage endCursor }
-            nodes { ${ISSUE_FIELDS} }
-          } } }`,
-        ["-F", `size=${size}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])],
-      );
-      found.push(...page.issues.nodes.map((raw) => toIssue(repo, raw)));
-      cursor = page.issues.pageInfo.hasNextPage ? page.issues.pageInfo.endCursor : null;
-    } while (cursor && found.length < limit);
-    return found;
+    return cached(`${repo}:list:${state}:${limit}`, async () => {
+      const found: IssueData[] = [];
+      let cursor: string | null = null;
+      do {
+        const size = Math.min(100, limit - found.length);
+        const page: { issues: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawIssue[] } } = await query(
+          repo,
+          `query($owner: String!, $name: String!, $size: Int!, $cursor: String) { repository(owner: $owner, name: $name) {
+            issues(first: $size, after: $cursor, states: [${state.toUpperCase()}], orderBy: { field: CREATED_AT, direction: DESC }) {
+              pageInfo { hasNextPage endCursor }
+              nodes { ${ISSUE_FIELDS} }
+            } } }`,
+          ["-F", `size=${size}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])],
+        );
+        found.push(...page.issues.nodes.map((raw) => toIssue(repo, raw)));
+        cursor = page.issues.pageInfo.hasNextPage ? page.issues.pageInfo.endCursor : null;
+      } while (cursor && found.length < limit);
+      return found;
+    });
   }
 
   async function view(repo: string, number: number): Promise<IssueData> {
-    const found = await query<{ issue: RawIssue }>(
-      repo,
-      `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
-        issue(number: $number) { ${ISSUE_FIELDS} } } }`,
-      ["-F", `number=${number}`],
-    );
-    return toIssue(repo, found.issue);
+    return cached(`${repo}:view:${number}`, async () => {
+      const found = await query<{ issue: RawIssue }>(
+        repo,
+        `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
+          issue(number: $number) { ${ISSUE_FIELDS} } } }`,
+        ["-F", `number=${number}`],
+      );
+      return toIssue(repo, found.issue);
+    });
   }
 
   async function close(repo: string, number: number): Promise<void> {
     await run(["issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
+    invalidate(repo);
   }
 
   async function create(repo: string, title: string, body: string): Promise<number> {
@@ -179,6 +210,7 @@ export function github(run: RunGh) {
     ]);
     const match = /\/issues\/(\d+)\s*$/.exec(out.trim());
     if (!match) throw new Error(`GitHub: could not read the new issue number from "${out.trim()}"`);
+    invalidate(repo);
     return Number(match[1]);
   }
 
@@ -190,37 +222,41 @@ export function github(run: RunGh) {
       "issue", "edit", String(number), "--repo", repo, "--add-label", stageLabel(stage),
       ...stale.flatMap((label) => ["--remove-label", label]),
     ]);
+    invalidate(repo);
   }
 
   async function comment(repo: string, number: number, body: string): Promise<void> {
     await run(["issue", "comment", String(number), "--repo", repo, `--body=${body}`]);
+    invalidate(repo);
   }
 
   /** The pull request to show for each issue of this repository that one closes. */
   async function pullRequests(repo: string): Promise<Map<number, PullRequest>> {
-    const out = await run(["pr", "list", "--repo", repo, "--state", "all", "--limit", "100", "--json", PR_FIELDS]);
-    // An open PR beats a merged one, then the newest wins. Abandoned PRs are left out.
-    const ordered = (JSON.parse(out) as RawPullRequest[])
-      .filter((raw) => raw.state !== "CLOSED")
-      .sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number);
-    const found = new Map<number, PullRequest>();
-    const prefix = `https://github.com/${repo}/issues/`.toLowerCase();
-    for (const raw of ordered) {
-      for (const issue of raw.closingIssuesReferences) {
-        if (found.has(issue.number) || !issue.url.toLowerCase().startsWith(prefix)) continue;
-        found.set(issue.number, {
-          number: raw.number,
-          url: raw.url,
-          state: raw.state === "MERGED" ? "merged" : raw.isDraft ? "draft" : "open",
-          checks: checksOf(raw),
-          changesRequested: raw.reviewDecision === "CHANGES_REQUESTED",
-          head: raw.headRefOid,
-          baseSha: raw.baseRefOid,
-          fork: raw.isCrossRepository,
-        });
+    return cached(`${repo}:pullRequests`, async () => {
+      const out = await run(["pr", "list", "--repo", repo, "--state", "all", "--limit", "100", "--json", PR_FIELDS]);
+      // An open PR beats a merged one, then the newest wins. Abandoned PRs are left out.
+      const ordered = (JSON.parse(out) as RawPullRequest[])
+        .filter((raw) => raw.state !== "CLOSED")
+        .sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number);
+      const found = new Map<number, PullRequest>();
+      const prefix = `https://github.com/${repo}/issues/`.toLowerCase();
+      for (const raw of ordered) {
+        for (const issue of raw.closingIssuesReferences) {
+          if (found.has(issue.number) || !issue.url.toLowerCase().startsWith(prefix)) continue;
+          found.set(issue.number, {
+            number: raw.number,
+            url: raw.url,
+            state: raw.state === "MERGED" ? "merged" : raw.isDraft ? "draft" : "open",
+            checks: checksOf(raw),
+            changesRequested: raw.reviewDecision === "CHANGES_REQUESTED",
+            head: raw.headRefOid,
+            baseSha: raw.baseRefOid,
+            fork: raw.isCrossRepository,
+          });
+        }
       }
-    }
-    return found;
+      return found;
+    });
   }
 
   return { list, view, create, setStage, comment, close, pullRequests };
