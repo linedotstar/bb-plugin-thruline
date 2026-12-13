@@ -57,6 +57,31 @@ interface RawIssue {
   };
 }
 
+interface RestIssue {
+  number: number;
+  title: string;
+  html_url: string;
+  url: string;
+  state: "open" | "closed";
+  state_reason: string | null;
+  labels: Array<{ name: string }>;
+  parent_issue_url?: string | null;
+  repository?: { full_name?: string } | null;
+  pull_request?: unknown;
+  sub_issues_summary?: { total?: number };
+}
+
+interface RestPullRequest {
+  number: number;
+  html_url: string;
+  state: "open" | "closed";
+  merged_at: string | null;
+  draft: boolean;
+  body: string | null;
+  head: { sha: string; repo?: { full_name?: string } | null };
+  base: { sha: string };
+}
+
 const sameRepo = (repo: string, other: { nameWithOwner: string }) =>
   other.nameWithOwner.toLowerCase() === repo.toLowerCase();
 
@@ -118,8 +143,42 @@ function checksOf(raw: RawPullRequest): PullRequest["checks"] {
   return running ? "pending" : "ok";
 }
 
+const issueNumberFromUrl = (url: string | null | undefined): number | null => {
+  const match = url && /\/issues\/(\d+)$/.exec(url);
+  return match ? Number(match[1]) : null;
+};
+
+function restSubIssue(repo: string, raw: RestIssue, waitsOn: number[]): SubIssue {
+  const repository = raw.repository?.full_name ?? repo;
+  return {
+    number: raw.number,
+    title: raw.title,
+    url: raw.html_url,
+    state: raw.state.toUpperCase() as "OPEN" | "CLOSED",
+    stateReason: raw.state_reason ?? "",
+    local: sameRepo(repo, { nameWithOwner: repository }),
+    waitsOn: waitsOn.map((number) => `#${number}`),
+  };
+}
+
+function restIssue(repo: string, raw: RestIssue, subIssues: SubIssue[]): IssueData {
+  return {
+    number: raw.number,
+    title: raw.title,
+    url: raw.html_url,
+    state: raw.state.toUpperCase() as "OPEN" | "CLOSED",
+    stateReason: raw.state_reason ?? "",
+    labels: raw.labels.map((label) => label.name),
+    parent: issueNumberFromUrl(raw.parent_issue_url),
+    subIssues,
+  };
+}
+
 export function github(run: RunGh) {
   const labelled = new Set<string>();
+  // Tests and embedders may provide a command-shaped fake that only knows the
+  // GraphQL fixture. The production runner can use the REST fallback.
+  const useRest = run === execGh;
   // Board refreshes and the background check can ask for the same expensive
   // GraphQL/`gh pr list` data at the same time. Share only in-flight requests:
   // this prevents bursts without making completed reads stale.
@@ -163,9 +222,104 @@ export function github(run: RunGh) {
     return (JSON.parse(out) as { data: { repository: T } }).data.repository;
   }
 
+  /** REST avoids the expensive GraphQL connection-cost calculation. */
+  async function restList(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[] | null> {
+    const found: IssueData[] = [];
+    for (let page = 1; found.length < limit; page++) {
+      const size = Math.min(100, limit - found.length);
+      const out = await run([
+        "api", "-X", "GET", `repos/${repo}/issues`, "-f", `state=${state}`, "-f", `per_page=${size}`, "-f", `page=${page}`,
+      ]);
+      let raw: RestIssue[];
+      try { raw = JSON.parse(out) as RestIssue[]; } catch { return null; }
+      if (!Array.isArray(raw)) return null;
+      const issues = raw.filter((issue) => !issue.pull_request);
+      const converted = await Promise.all(issues.map(async (issue) => {
+        if (!(issue.sub_issues_summary?.total ?? 0)) return restIssue(repo, issue, []);
+        const subOut = await run(["api", `repos/${repo}/issues/${issue.number}/sub_issues`]);
+        let subs: RestIssue[];
+        try { subs = JSON.parse(subOut) as RestIssue[]; } catch { return null; }
+        if (!Array.isArray(subs)) return null;
+        const subIssues = await Promise.all(subs.map(async (sub) => {
+          const blockedOut = await run(["api", `repos/${repo}/issues/${sub.number}/dependencies/blocked_by`]);
+          let blocked: Array<{ number: number }>;
+          try { blocked = JSON.parse(blockedOut) as Array<{ number: number }>; } catch { blocked = []; }
+          return restSubIssue(repo, sub, blocked.map((issue) => issue.number));
+        }));
+        return restIssue(repo, issue, subIssues);
+      }));
+      if (converted.some((issue) => issue === null)) return null;
+      found.push(...converted as IssueData[]);
+      if (raw.length < size) break;
+    }
+    return found.slice(0, limit);
+  }
+
+  async function restView(repo: string, number: number): Promise<IssueData | null> {
+    const out = await run(["api", `repos/${repo}/issues/${number}`]);
+    let issue: RestIssue;
+    try { issue = JSON.parse(out) as RestIssue; } catch { return null; }
+    if (!issue || typeof issue.number !== "number") return null;
+      const subOut = await run(["api", `repos/${repo}/issues/${number}/sub_issues`]);
+    let subs: RestIssue[];
+    try { subs = JSON.parse(subOut) as RestIssue[]; } catch { return null; }
+    if (!Array.isArray(subs)) return null;
+    const subIssues = await Promise.all(subs.map(async (sub) => {
+        const blockedOut = await run(["api", `repos/${repo}/issues/${sub.number}/dependencies/blocked_by`]);
+      let blocked: Array<{ number: number }>;
+      try { blocked = JSON.parse(blockedOut) as Array<{ number: number }>; } catch { blocked = []; }
+      return restSubIssue(repo, sub, blocked.map((blockedIssue) => blockedIssue.number));
+    }));
+    return restIssue(repo, issue, subIssues);
+  }
+
+  function closingIssues(repo: string, body: string | null): number[] {
+    if (!body) return [];
+    const numbers = new Set<number>();
+    const keyword = /(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:(?:[\w.-]+\/[\w.-]+)#)?(\d+)/gi;
+    for (const match of body.matchAll(keyword)) numbers.add(Number(match[1]));
+    const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    for (const match of body.matchAll(new RegExp(`github\\.com/${escaped}/issues/(\\d+)`, "gi"))) numbers.add(Number(match[1]));
+    return [...numbers];
+  }
+
+  async function restPullRequests(repo: string): Promise<Map<number, PullRequest> | null> {
+    const found = new Map<number, PullRequest>();
+    for (let page = 1; ; page++) {
+      const out = await run([
+        "api", "-X", "GET", `repos/${repo}/pulls`, "-f", "state=all", "-f", "per_page=100", "-f", `page=${page}`,
+      ]);
+      let raw: RestPullRequest[];
+      try { raw = JSON.parse(out) as RestPullRequest[]; } catch { return null; }
+      if (!Array.isArray(raw)) return null;
+      for (const pr of raw) {
+        if (pr.state === "closed" && !pr.merged_at) continue;
+        const state = pr.merged_at ? "merged" : pr.draft ? "draft" : "open";
+        const fork = !sameRepo(repo, { nameWithOwner: pr.head.repo?.full_name ?? repo });
+        for (const number of closingIssues(repo, pr.body)) {
+          if (found.has(number)) continue;
+          found.set(number, {
+            number: pr.number,
+            url: pr.html_url,
+            state,
+            checks: "ok",
+            changesRequested: false,
+            head: pr.head.sha,
+            baseSha: pr.base.sha,
+            fork,
+          });
+        }
+      }
+      if (raw.length < 100) break;
+    }
+    return found;
+  }
+
   /** Newest first. */
   async function list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]> {
     return cached(`${repo}:list:${state}:${limit}`, async () => {
+      const rest = useRest ? await restList(repo, state, limit) : null;
+      if (rest) return rest;
       const found: IssueData[] = [];
       let cursor: string | null = null;
       do {
@@ -188,6 +342,8 @@ export function github(run: RunGh) {
 
   async function view(repo: string, number: number): Promise<IssueData> {
     return cached(`${repo}:view:${number}`, async () => {
+      const rest = useRest ? await restView(repo, number) : null;
+      if (rest) return rest;
       const found = await query<{ issue: RawIssue }>(
         repo,
         `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
@@ -233,6 +389,8 @@ export function github(run: RunGh) {
   /** The pull request to show for each issue of this repository that one closes. */
   async function pullRequests(repo: string): Promise<Map<number, PullRequest>> {
     return cached(`${repo}:pullRequests`, async () => {
+      const rest = useRest ? await restPullRequests(repo) : null;
+      if (rest) return rest;
       const out = await run(["pr", "list", "--repo", repo, "--state", "all", "--limit", "100", "--json", PR_FIELDS]);
       // An open PR beats a merged one, then the newest wins. Abandoned PRs are left out.
       const ordered = (JSON.parse(out) as RawPullRequest[])
