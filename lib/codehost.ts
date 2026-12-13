@@ -90,28 +90,13 @@ interface RawPullRequest {
 interface RestPullRequest {
   number: number;
   html_url: string;
+  updated_at: string;
   state: "open" | "closed";
   merged_at: string | null;
   draft: boolean;
   body: string | null;
   head: { sha: string; repo?: { full_name?: string } | null };
   base: { sha: string };
-}
-
-// REST has neither a rolled-up check state nor a review decision. This costs 2 points.
-const CHECKS_AND_REVIEWS = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
-  pullRequests(first: 100, states: OPEN, orderBy: { field: CREATED_AT, direction: DESC }) { nodes {
-    number headRefOid mergeable
-    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-    latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
-  } } } }`;
-
-interface OpenPullRequest {
-  number: number;
-  headRefOid: string;
-  mergeable?: string;
-  commits: { nodes: Array<{ commit: { statusCheckRollup: { state: string } | null } }> };
-  latestOpinionatedReviews: { nodes: Array<{ state: string }> } | null;
 }
 
 function rolledUp(state: string | undefined): PullRequest["checks"] {
@@ -122,10 +107,12 @@ function rolledUp(state: string | undefined): PullRequest["checks"] {
 const mergeability = (value: string | undefined): PullRequest["mergeable"] =>
   value === "MERGEABLE" ? "clean" : value === "CONFLICTING" ? "conflicting" : "unknown";
 
-// The checks by name, since the rolled-up state can read as failing while others
-// still run, and what was said on the pull request. Pull requests share a query:
-// 1 of them costs 1 point and 20 cost 7.
-const CHECK_BATCH = 20;
+// What REST cannot say about a pull request is read by GraphQL, which costs
+// points even when nothing has changed. So one is read again only when something
+// about it may have, and those to read share a query.
+const BATCH = 20;
+/** The longest one is left unread, which catches rerun checks and anything else missed. */
+export const REFRESH_MS = 5 * 60_000;
 
 /** Starts a Thruline reply, which carries the user's account. */
 const REPLY_MARKER = "<!-- thruline -->";
@@ -135,8 +122,12 @@ const PAGE = "pageInfo { hasNextPage endCursor }";
 
 const after = (cursor: string | null) => (cursor ? `, after: ${JSON.stringify(cursor)}` : "");
 
-/** What is read of each pull request, a page at a time. */
+/** What is read of each pull request: the summary at once, the rest a page at a time. */
 const PARTS = {
+  // REST has neither a rolled-up check state nor a review decision.
+  summary: () => `mergeable latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`,
+  // The checks by name, since the rolled-up state can read as failing while others still run.
   checks: (cursor: string | null) =>
     `commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100${after(cursor)}) { ${PAGE} nodes {
       ... on CheckRun { name detailsUrl status conclusion }
@@ -155,7 +146,8 @@ const PARTS = {
 type Part = keyof typeof PARTS;
 /** The parts still to be read, each with where to go on from. */
 type Cursors = Partial<Record<Part, string | null>>;
-const FIRST_PAGES: Cursors = { checks: null, reviews: null, comments: null, reviewThreads: null };
+/** For the pull request of a unit of work: its checks by name and what was said on it. */
+const DETAILS: Cursors = { checks: null, reviews: null, comments: null, reviewThreads: null };
 
 const pullRequestQuery = (number: number, cursors: Cursors) =>
   `p${number}: pullRequest(number: ${number}) { headRefOid ${
@@ -201,7 +193,9 @@ interface RawThread {
 
 interface CheckedPullRequest {
   headRefOid: string;
-  commits?: { nodes: Array<{ commit: { statusCheckRollup: { contexts: Connection<RawCheck> } | null } }> };
+  mergeable?: string;
+  latestOpinionatedReviews?: { nodes: Array<{ state: string }> } | null;
+  commits?: { nodes: Array<{ commit: { statusCheckRollup: { state?: string; contexts?: Connection<RawCheck> } | null } }> };
   reviews?: Connection<RawComment>;
   comments?: Connection<RawComment>;
   reviewThreads?: Connection<RawThread>;
@@ -269,6 +263,42 @@ function checksOf(raw: RawPullRequest): PullRequest["checks"] {
   return running ? "pending" : "ok";
 }
 
+/** What GraphQL says about one pull request. */
+interface Answer {
+  /** The first page, which the summary is on. */
+  first: CheckedPullRequest;
+  /** Every page of the details, or null when they were not all read about one head. */
+  details: { checkRuns: Check[]; comments: PrComment[] } | null;
+}
+
+type Values = Partial<Pick<PullRequest, "checks" | "changesRequested" | "mergeable" | "checkRuns" | "comments">>;
+
+/** Not about `pr.head` when it was pushed to since it was listed. */
+function summaryOf({ first }: Answer, head: string): Values {
+  const current = first.headRefOid === head;
+  return {
+    checks: current ? rolledUp(first.commits?.nodes[0]?.commit.statusCheckRollup?.state) : "pending",
+    changesRequested: first.latestOpinionatedReviews?.nodes.some((r) => r.state === "CHANGES_REQUESTED") ?? false,
+    mergeable: current ? mergeability(first.mergeable) : "unknown",
+  };
+}
+
+const detailsOf = (answer: Answer | undefined, head: string) =>
+  answer?.first.headRefOid === head ? answer.details : null;
+
+/** GitHub will have something new to say without the pull request changing. */
+const unsettled = ({ checks, mergeable, checkRuns }: Values): boolean =>
+  checks === "pending" || mergeable === "unknown" || (checkRuns?.some((check) => !check.finished) ?? false);
+
+/** What was last read about an open pull request. */
+interface Known {
+  /** The head, last change and default branch it was read at. */
+  seen: string;
+  at: number;
+  detailed: boolean;
+  values: Values;
+}
+
 const toCheck = (raw: RawCheck): Check => ({
   name: raw.name ?? raw.context ?? "",
   url: raw.detailsUrl ?? raw.targetUrl ?? "",
@@ -279,6 +309,7 @@ const toCheck = (raw: RawCheck): Check => ({
 /**
  * `rest` chooses the REST reads, which the real `gh` uses. `units` names the
  * issues with work under way, whose pull requests' checks and comments are read.
+ * What was read is kept in memory, so everything is read again after a restart.
  */
 export function githubCodeHost(
   run: RunGh,
@@ -286,63 +317,112 @@ export function githubCodeHost(
   rest: boolean,
   units: (repo: string) => ReadonlySet<string> = () => new Set(),
 ) {
-  async function addChecksAndReviews(repo: string, found: Map<string, PullRequest>): Promise<void> {
-    const [owner, name] = repo.split("/") as [string, string];
-    const out = await run([
-      "api", "graphql", "-f", `query=${CHECKS_AND_REVIEWS}`, "-f", `owner=${owner}`, "-f", `name=${name}`,
-    ]);
-    const { data } = JSON.parse(out) as { data: { repository: { pullRequests: { nodes: OpenPullRequest[] } } } };
-    const open = new Map(data.repository.pullRequests.nodes.map((node) => [node.number, node]));
-    for (const pr of found.values()) {
-      const node = pr.state === "merged" ? undefined : open.get(pr.number);
-      if (!node) continue;
-      // A push between the two reads: what was read is not about this head.
-      pr.checks = node.headRefOid === pr.head
-        ? rolledUp(node.commits.nodes[0]?.commit.statusCheckRollup?.state)
-        : "pending";
-      pr.changesRequested = node.latestOpinionatedReviews?.nodes.some((r) => r.state === "CHANGES_REQUESTED") ?? false;
-      if (node.headRefOid === pr.head) pr.mergeable = mergeability(node.mergeable);
-    }
-  }
+  const known = new Map<string, Map<number, Known>>();
+  let refreshes = 0;
 
-  async function addDetails(repo: string, found: Map<string, PullRequest>): Promise<void> {
+  async function ask(repo: string, wanted: ReadonlyMap<number, Cursors>): Promise<Map<number, Answer>> {
     const [owner, name] = repo.split("/") as [string, string];
-    const wanted = units(repo);
-    const queue = [...found]
-      .filter(([issue, pr]) => wanted.has(issue) && pr.state !== "merged" && !pr.fork)
-      .map(([, pr]) => ({ pr, cursors: FIRST_PAGES, runs: [] as Check[], comments: [] as PrComment[] }));
+    const answers = new Map<number, Answer>();
+    const read = new Map<number, NonNullable<Answer["details"]>>();
+    const queue = [...wanted];
     while (queue.length > 0) {
-      // A pull request that closes two issues is asked for once.
-      const batch = new Map<number, typeof queue>();
-      while (queue.length > 0 && (batch.size < CHECK_BATCH || batch.has(queue[0]!.pr.number))) {
-        const next = queue.shift()!;
-        batch.set(next.pr.number, [...(batch.get(next.pr.number) ?? []), next]);
-      }
+      const batch = queue.splice(0, BATCH);
       const out = await run([
         "api", "graphql", "-f",
         `query=query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
-          ${[...batch].map(([number, [first]]) => pullRequestQuery(number, first!.cursors)).join("\n")} } }`,
+          ${batch.map(([number, cursors]) => pullRequestQuery(number, cursors)).join("\n")} } }`,
         "-f", `owner=${owner}`, "-f", `name=${name}`,
       ]);
       const { data } = JSON.parse(out) as { data: { repository: Record<string, CheckedPullRequest | null> } };
-      for (const [number, entries] of batch) {
+      for (const [number] of batch) {
         const node = data.repository[`p${number}`];
-        for (const entry of entries) {
-          // Pushed to since it was listed: what was read is not about this head.
-          if (!node || node.headRefOid !== entry.pr.head) continue;
-          const contexts = node.commits?.nodes[0]?.commit.statusCheckRollup?.contexts;
-          entry.runs.push(...(contexts?.nodes.map(toCheck) ?? []));
-          entry.comments.push(...commentsOf(node));
-          const cursors = nextPages(node);
-          if (cursors) queue.push({ ...entry, cursors });
-          else Object.assign(entry.pr, { checkRuns: entry.runs, comments: entry.comments });
-        }
+        if (!node) continue;
+        const answer = answers.get(number) ?? { first: node, details: null };
+        answers.set(number, answer);
+        // Pushed to between two pages.
+        if (node.headRefOid !== answer.first.headRefOid) continue;
+        const details = read.get(number) ?? { checkRuns: [], comments: [] };
+        read.set(number, details);
+        details.checkRuns.push(...(node.commits?.nodes[0]?.commit.statusCheckRollup?.contexts?.nodes.map(toCheck) ?? []));
+        details.comments.push(...commentsOf(node));
+        const cursors = nextPages(node);
+        if (cursors) queue.push([number, cursors]);
+        else answer.details = details;
       }
+    }
+    return answers;
+  }
+
+  /** The open pull requests by number, and whether a unit of work needs their details. */
+  function openPullRequests(repo: string, found: Map<string, PullRequest>) {
+    const wanted = units(repo);
+    const open = new Map<number, { head: string; detailed: boolean; entries: Array<{ pr: PullRequest; unit: boolean }> }>();
+    for (const [issue, pr] of found) {
+      if (pr.state === "merged") continue;
+      const unit = wanted.has(issue) && !pr.fork;
+      // A pull request that closes two issues is asked for once.
+      const entry = open.get(pr.number) ?? { head: pr.head, detailed: false, entries: [] };
+      entry.detailed ||= unit;
+      entry.entries.push({ pr, unit });
+      open.set(pr.number, entry);
+    }
+    return open;
+  }
+
+  /** Fills in what REST cannot say, from GraphQL or what it said before. */
+  async function addSummaries(repo: string, found: Map<string, PullRequest>, updated: Map<number, string>): Promise<void> {
+    // A push to the default branch can change what is mergeable without touching a pull request.
+    const [tip] = JSON.parse(await run(["api", `repos/${repo}/commits?per_page=1`])) as Array<{ sha: string }>;
+    const open = openPullRequests(repo, found);
+    const kept = known.get(repo) ?? new Map<number, Known>();
+    known.set(repo, kept);
+    for (const number of kept.keys()) if (!open.has(number)) kept.delete(number);
+
+    const at = Date.now();
+    const seen = (number: number, head: string) => `${head} ${updated.get(number)} ${tip?.sha}`;
+    const stale = new Map<number, Cursors>();
+    for (const [number, { head, detailed }] of open) {
+      const last = kept.get(number);
+      if (
+        !last || last.seen !== seen(number, head) || (detailed && !last.detailed) || unsettled(last.values) ||
+        at - last.at >= REFRESH_MS
+      ) stale.set(number, { summary: null, ...(detailed ? DETAILS : {}) });
+    }
+    const answers = await ask(repo, stale);
+
+    for (const [number, { head, detailed, entries }] of open) {
+      let values = kept.get(number)?.values;
+      if (stale.has(number)) {
+        const answer = answers.get(number);
+        if (!answer) {
+          kept.delete(number);
+          continue;
+        }
+        const details = detailsOf(answer, head);
+        values = { ...summaryOf(answer, head), ...details };
+        // What was not all read about this head is asked for again.
+        if (answer.first.headRefOid === head && (!detailed || details)) {
+          kept.set(number, { seen: seen(number, head), at, detailed, values });
+        } else kept.delete(number);
+      }
+      const { checkRuns = null, comments, ...summary } = values!;
+      for (const { pr, unit } of entries) Object.assign(pr, summary, unit && checkRuns && { checkRuns, comments });
+    }
+  }
+
+  /** For `gh pr list`, which has the summaries but not the details. */
+  async function addDetails(repo: string, found: Map<string, PullRequest>): Promise<void> {
+    const open = [...openPullRequests(repo, found)].filter(([, { detailed }]) => detailed);
+    const answers = await ask(repo, new Map(open.map(([number]) => [number, DETAILS])));
+    for (const [number, { head, entries }] of open) {
+      const details = detailsOf(answers.get(number), head);
+      for (const { pr, unit } of entries) if (unit) Object.assign(pr, details);
     }
   }
 
   async function restPullRequests(repo: string): Promise<Map<string, PullRequest> | null> {
     const found = new Map<string, PullRequest>();
+    const updated = new Map<number, string>();
     let anyOpen = false;
     for (let page = 1; ; page++) {
       const out = await run(["api", `repos/${repo}/pulls?state=all&per_page=100&page=${page}`]);
@@ -352,6 +432,7 @@ export function githubCodeHost(
       for (const pr of raw) {
         if (pr.state === "closed" && !pr.merged_at) continue;
         anyOpen ||= pr.state === "open";
+        updated.set(pr.number, pr.updated_at);
         const state = pr.merged_at ? "merged" : pr.draft ? "draft" : "open";
         const fork = (pr.head.repo?.full_name ?? repo).toLowerCase() !== repo.toLowerCase();
         for (const issue of issuesClosedBy(repo, pr.body)) {
@@ -372,17 +453,26 @@ export function githubCodeHost(
       }
       if (raw.length < 100) break;
     }
-    if (anyOpen) await addChecksAndReviews(repo, found);
+    if (anyOpen) await addSummaries(repo, found, updated);
     return found;
   }
 
   /** The pull request to show for each issue of this repository that one closes. */
   async function pullRequests(repo: string): Promise<Map<string, PullRequest>> {
-    return reads.cached(`${repo}:pullRequests`, async () => {
-      const found = (rest ? await restPullRequests(repo) : null) ?? await listPullRequests(repo);
+    return reads.cached(`${repo}:pullRequests:${refreshes}`, async () => {
+      const fromRest = rest ? await restPullRequests(repo) : null;
+      if (fromRest) return fromRest;
+      const found = await listPullRequests(repo);
       await addDetails(repo, found);
       return found;
     });
+  }
+
+  /** The user asked: the next read asks GraphQL about every open pull request. */
+  function refresh(repo: string): void {
+    known.delete(repo);
+    // Nor does it join a read that began before this.
+    refreshes++;
   }
 
   async function listPullRequests(repo: string): Promise<Map<string, PullRequest>> {
@@ -430,5 +520,5 @@ export function githubCodeHost(
     return (JSON.parse(out) as { node_id: string }).node_id;
   }
 
-  return { pullRequests, canWrite, reply };
+  return { pullRequests, refresh, canWrite, reply };
 }

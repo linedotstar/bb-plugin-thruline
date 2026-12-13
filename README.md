@@ -100,9 +100,18 @@ does when:
 - the Build thread is gone, failed, or has sat idle for 10 minutes with a conflict or failure still
   there, or with a comment neither answered nor followed by a new commit.
 
-The checks, reviews and comments are read with one GraphQL query for up to 20 pull requests, on every
-sync. It costs 1 point of GitHub's 5,000 an hour for one pull request (about 240 an hour for a repository
-polled all the time) and 7 for 20.
+REST cannot say what a pull request's checks, reviews and mergeability are, so those and its comments are
+read with GraphQL, up to 20 pull requests to a query. A query costs points of GitHub's 5,000 an hour even
+when nothing has changed (1 for one pull request, 7 for 20 with their comments), so a pull request is read
+again only when:
+
+- its head or last update changed, which pushes, comments and reviews do;
+- the default branch moved;
+- its checks are running or GitHub has not yet worked out whether it is mergeable;
+- 5 minutes have passed, which catches rerun checks and anything the above misses;
+- you press Refresh, or the plugin has just started.
+
+Otherwise what was read before is kept.
 
 ## Thread roles
 

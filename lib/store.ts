@@ -71,7 +71,7 @@ interface Repository {
 
 export function createStore(
   tracker: Pick<ReturnType<typeof githubTracker>, "list">,
-  codeHost: Pick<ReturnType<typeof githubCodeHost>, "pullRequests">,
+  codeHost: Pick<ReturnType<typeof githubCodeHost>, "pullRequests" | "refresh">,
 ) {
   const repositories = new Map<string, Repository>();
 
@@ -141,6 +141,11 @@ export function createStore(
   async function read(repo: string, refresh: boolean) {
     const entry = of(repo);
     entry.viewedAt = Date.now();
+    if (refresh) {
+      codeHost.refresh(repo);
+      // One already running may have read before the user asked.
+      await entry.running;
+    }
     if (refresh || !entry.snapshot || entry.included !== entry.writes) await sync(repo);
     const { snapshot, syncedAt, error } = entry;
     if (!snapshot) throw new Error(error!);
