@@ -8,7 +8,10 @@ The design is in [docs/design.md](docs/design.md).
 - **Track** button in a thread's header. Tracked threads appear in Talking.
 - A **Thruline** page with one list per project: Queue, Inbox and Done (below).
 - Turn a tracked thread into a new issue, attach it to an open one, or dismiss it.
-- Each row shows its stage and what is happening, such as waiting on you, working or checks failing.
+- Each open row, and each of its sub-issues, shows its flow of work under the title: Issue, Design, Build,
+  Review and PR, or Issue, Design, Lead and PRs for a split issue. A step's icon says which it is; its
+  colour, line and corner mark say where it stands. Clicking a step opens its thread, issue or pull
+  request. In a narrow window only the circles and the merged count are left. Done rows say it in words.
   Expanding it shows each thread, labelled by role (Lead, Design, Build, Review or Helper) with what it is
   doing. You pick the role when attaching a thread; child threads are helpers.
 - Change an issue's stage from its expanded row. Closing an issue moves it to Done.

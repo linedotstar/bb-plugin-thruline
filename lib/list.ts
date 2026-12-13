@@ -105,7 +105,8 @@ function threadNeed(threads: ListThread[]): Pick<Need, "action" | "reason"> | nu
   return null;
 }
 
-function subtaskNeed(subtask: Subtask, issue: number): Pick<Need, "action" | "reason"> | null {
+/** What one unit of work needs from the user. */
+export function subtaskNeed(subtask: Subtask, issue: number): Pick<Need, "action" | "reason"> | null {
   const { stage, queued, threads, pr, blocker } = subtask;
   if (stage === "done") return null;
   const waiting = threadNeed(threads);
