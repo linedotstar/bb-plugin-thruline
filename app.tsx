@@ -5,8 +5,9 @@ import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plu
 import type { Card, ThreadRef, rpcContract } from "./server";
 import {
   LINK_ROLES, OPEN_STAGES, ROLE_TITLES, STAGE_TITLES, cardStatus,
-  type LinkRole, type OpenStage, type PullRequest, type Status, type ThreadState, type Tone,
+  type LinkRole, type OpenStage, type Status, type ThreadState, type Tone,
 } from "./lib/board";
+import type { PullRequest } from "./lib/codehost";
 import {
   needsYou, progress, rowOf, rowStatus, subtaskStatus,
   type IssueRow, type ListThread, type Need, type Subtask,
@@ -26,7 +27,7 @@ type Board = {
   repo: string;
   cards: Card[];
   inbox: ThreadRef[];
-  offBoard: Array<{ number: number; title: string }>;
+  offBoard: Array<{ id: string; title: string }>;
   recent: ThreadRef[];
   elsewhere: Array<{ projectId: string; name: string; count: number }>;
 };
@@ -193,15 +194,15 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
             disabled={pending}
             value=""
             onChange={(e) =>
-              void run(() => rpc.call("attach", { threadId: thread.threadId, projectId, number: Number(e.target.value), role }))
+              void run(() => rpc.call("attach", { threadId: thread.threadId, projectId, id: e.target.value, role }))
             }
           >
             <option value="" disabled>
               {attachable.length === 0 ? "No open issues" : "Choose an issue…"}
             </option>
             {attachable.map((issue) => (
-              <option key={issue.number} value={issue.number}>
-                #{issue.number} {issue.title}
+              <option key={issue.id} value={issue.id}>
+                #{issue.id} {issue.title}
               </option>
             ))}
           </select>
@@ -378,19 +379,19 @@ function SubtaskItem({ subtask, steps }: { subtask: Subtask; steps: Step[] | nul
           </>
         )}
       </div>
-      {steps ? <Flow name={`#${subtask.number}`} steps={steps} /> : null}
+      {steps ? <Flow name={`#${subtask.id}`} steps={steps} /> : null}
       {open ? <Threads threads={subtask.threads} /> : null}
     </li>
   );
 }
 
-// With `subtask`, approves that sub-issue of issue `number` only.
-function ApproveButton({ number, projectId, act, repo, subtask }: {
-  number: number;
+// With `subtask`, approves that sub-issue of issue `id` only.
+function ApproveButton({ id, projectId, act, repo, subtask }: {
+  id: string;
   projectId: string;
   act: Act;
   repo?: string;
-  subtask?: number;
+  subtask?: string;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [approving, setApproving] = useState(false);
@@ -398,8 +399,8 @@ function ApproveButton({ number, projectId, act, repo, subtask }: {
     setApproving(true);
     await act(() =>
       subtask === undefined
-        ? rpc.call("approve", { projectId, number })
-        : rpc.call("approveSubtask", { repo: repo!, parent: number, number: subtask }),
+        ? rpc.call("approve", { projectId, id })
+        : rpc.call("approveSubtask", { repo: repo!, parent: id, id: subtask }),
     );
     setApproving(false);
   };
@@ -428,7 +429,7 @@ function NeedLine({ need, row, projectId, repo, act }: {
         {need.reason}
       </p>
       {action.kind === "approve" ? (
-        <ApproveButton number={need.number} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />
+        <ApproveButton id={need.id} projectId={projectId} act={act} repo={repo} subtask={action.subtask} />
       ) : action.kind === "thread" ? (
         <Button size="sm" variant="outline" onClick={() => navigate.toThread(action.threadId)}>
           Open thread
@@ -444,11 +445,11 @@ function NeedLine({ need, row, projectId, repo, act }: {
 
 /** Priority controls of a queue row. */
 interface Ordering {
-  previous: number | undefined;
-  next: number | undefined;
-  dragging: number | null;
-  onDrag: (number: number | null) => void;
-  reorder: (number: number, target: number) => void;
+  previous: string | undefined;
+  next: string | undefined;
+  dragging: string | null;
+  onDrag: (id: string | null) => void;
+  reorder: (id: string, target: string) => void;
 }
 
 function IssueItem({
@@ -474,15 +475,15 @@ function IssueItem({
   const counted = progress(row);
   const needs = needsYou([row]);
   const offers = (kind: Need["action"]["kind"]) => needs.some((need) => need.action.kind === kind);
-  const droppable = ordering && ordering.dragging !== null && ordering.dragging !== row.number;
+  const droppable = ordering && ordering.dragging !== null && ordering.dragging !== row.id;
   return (
     <li
       className={`${cardClass} ${needs.length > 0 ? "border-l-4 border-l-primary" : ""} ${over && droppable ? "outline-dashed outline-1 outline-primary" : ""} ${ordering ? "cursor-grab active:cursor-grabbing" : ""}`}
       draggable={Boolean(ordering)}
       onDragStart={(event: DragEvent) => {
         event.dataTransfer.effectAllowed = "move";
-        event.dataTransfer.setData("text/plain", `#${row.number} ${row.title}`);
-        ordering?.onDrag(row.number);
+        event.dataTransfer.setData("text/plain", `#${row.id} ${row.title}`);
+        ordering?.onDrag(row.id);
       }}
       onDragEnd={() => ordering?.onDrag(null)}
       onDragOver={(event) => {
@@ -498,12 +499,12 @@ function IssueItem({
         event.preventDefault();
         setOver(false);
         ordering.onDrag(null);
-        ordering.reorder(ordering.dragging!, row.number);
+        ordering.reorder(ordering.dragging!, row.id);
       }}
     >
       <div className="flex flex-wrap items-center gap-2">
         <Toggle open={open} onToggle={() => setOpen(!open)}>
-          <span className="text-muted-foreground">#{row.number}</span> {row.title}
+          <span className="text-muted-foreground">#{row.id}</span> {row.title}
         </Toggle>
         {flowing ? null : (
           <>
@@ -520,12 +521,12 @@ function IssueItem({
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
               <Button
                 key={way}
-                id={`thruline-${way}-${row.number}`}
+                id={`thruline-${way}-${row.id}`}
                 size="sm"
                 variant="ghost"
-                aria-label={`Move #${row.number} ${way}`}
+                aria-label={`Move #${row.id} ${way}`}
                 disabled={target === undefined}
-                onClick={() => ordering.reorder(row.number, target!)}
+                onClick={() => ordering.reorder(row.id, target!)}
               >
                 {arrow}
               </Button>
@@ -533,9 +534,9 @@ function IssueItem({
           </div>
         ) : null}
       </div>
-      {flowing ? <Flow name={`#${row.number}`} steps={rowSteps(row)} /> : null}
+      {flowing ? <Flow name={`#${row.id}`} steps={rowSteps(row)} /> : null}
       {needs.length > 0 ? (
-        <ul aria-label={`#${row.number} is waiting on you`} className="space-y-1">
+        <ul aria-label={`#${row.id} is waiting on you`} className="space-y-1">
           {needs.map((need, index) => (
             // Two subtasks can share a title and a reason.
             <NeedLine
@@ -552,7 +553,7 @@ function IssueItem({
       {!single ? (
         <ul className="space-y-2">
           {row.subtasks.map((subtask) => (
-            <SubtaskItem key={subtask.number} subtask={subtask} steps={flowing ? subtaskSteps(row, subtask) : null} />
+            <SubtaskItem key={subtask.id} subtask={subtask} steps={flowing ? subtaskSteps(row, subtask) : null} />
           ))}
         </ul>
       ) : null}
@@ -560,7 +561,7 @@ function IssueItem({
         <div className="space-y-2">
           <Threads threads={single ? [...row.threads, ...single.threads] : row.threads} />
           <div className="flex flex-wrap items-center gap-2">
-            <LinkChip href={row.url}>Issue #{row.number}</LinkChip>
+            <LinkChip href={row.url}>Issue #{row.id}</LinkChip>
             {onStage && row.stage !== "done" ? (
               <label className="flex items-center gap-1 text-xs text-muted-foreground">
                 Stage
@@ -578,7 +579,7 @@ function IssueItem({
               </label>
             ) : null}
             {row.stage === "ready" && !row.approved && !offers("approve") ? (
-              <ApproveButton number={row.number} projectId={projectId} act={act} />
+              <ApproveButton id={row.id} projectId={projectId} act={act} />
             ) : null}
           </div>
         </div>
@@ -650,7 +651,7 @@ function ListPage({ subPath }: { subPath: string }) {
   const [projectId, setProjectId] = useState(() => localStorage.getItem("thruline:project") ?? "");
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [dragging, setDragging] = useState<number | null>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
   // The move button to focus again once its row has moved.
   const refocus = useRef<string | null>(null);
   const selected = projects?.find((p) => p.id === projectId)?.id ?? projects?.[0]?.id;
@@ -715,30 +716,30 @@ function ListPage({ subPath }: { subPath: string }) {
     refocus.current = null;
   }, [board]);
 
-  const setStage = (number: number, stage: Card["stage"]) =>
+  const setStage = (id: string, stage: Card["stage"]) =>
     setBoard((current) =>
-      current && { ...current, cards: current.cards.map((card) => (card.number === number ? { ...card, stage } : card)) },
+      current && { ...current, cards: current.cards.map((card) => (card.id === id ? { ...card, stage } : card)) },
     );
 
   // The row changes at once and goes back if GitHub refuses.
-  const move = async (number: number, stage: OpenStage) => {
-    const card = board?.cards.find((candidate) => candidate.number === number);
+  const move = async (id: string, stage: OpenStage) => {
+    const card = board?.cards.find((candidate) => candidate.id === id);
     if (!board || !card || card.stage === stage) return;
-    setStage(number, stage);
-    if (!(await act(() => rpc.call("move", { repo: board.repo, number, stage })))) setStage(number, card.stage);
+    setStage(id, stage);
+    if (!(await act(() => rpc.call("move", { repo: board.repo, id, stage })))) setStage(id, card.stage);
   };
 
-  const reorder = (number: number, target: number) => {
+  const reorder = (id: string, target: string) => {
     if (!board) return;
     const cards = [...board.cards];
-    const from = cards.findIndex((card) => card.number === number);
-    const to = cards.findIndex((card) => card.number === target);
+    const from = cards.findIndex((card) => card.id === id);
+    const to = cards.findIndex((card) => card.id === target);
     if (from < 0 || to < 0) return;
     cards.splice(to, 0, ...cards.splice(from, 1));
     const focused = document.activeElement?.id;
     if (focused?.startsWith("thruline-")) refocus.current = focused;
     setBoard({ ...board, cards });
-    void act(() => rpc.call("reorder", { repo: board.repo, number, target })).then((done) => {
+    void act(() => rpc.call("reorder", { repo: board.repo, id, target })).then((done) => {
       if (!done) refetch();
     });
   };
@@ -746,7 +747,7 @@ function ListPage({ subPath }: { subPath: string }) {
   const rows = board?.cards.map(rowOf) ?? [];
   const queue = rows.filter((row) => row.stage !== "done");
   const done = rows.filter((row) => row.stage === "done");
-  const waiting = new Set(needsYou(queue).map((need) => need.number)).size;
+  const waiting = new Set(needsYou(queue).map((need) => need.id)).size;
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-auto p-4">
@@ -791,19 +792,19 @@ function ListPage({ subPath }: { subPath: string }) {
             <ol className="space-y-2">
               {queue.map((row, index) => (
                 <IssueItem
-                  key={row.number}
+                  key={row.id}
                   row={row}
                   projectId={selected!}
                   repo={board.repo}
                   act={act}
                   ordering={{
-                    previous: queue[index - 1]?.number,
-                    next: queue[index + 1]?.number,
+                    previous: queue[index - 1]?.id,
+                    next: queue[index + 1]?.id,
                     dragging,
                     onDrag: setDragging,
                     reorder,
                   }}
-                  onStage={(stage) => void move(row.number, stage)}
+                  onStage={(stage) => void move(row.id, stage)}
                 />
               ))}
             </ol>
@@ -822,7 +823,7 @@ function ListPage({ subPath }: { subPath: string }) {
             </summary>
             <ul className="mt-2 space-y-2">
               {done.map((row) => (
-                <IssueItem key={row.number} row={row} projectId={selected!} repo={board.repo} act={act} />
+                <IssueItem key={row.id} row={row} projectId={selected!} repo={board.repo} act={act} />
               ))}
             </ul>
           </details>

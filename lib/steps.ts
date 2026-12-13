@@ -110,7 +110,7 @@ function reviewing(work: Subtask): Standing {
 }
 
 /** The user's part: the pull request. */
-function pullRequest(work: Subtask, issue: number): Standing {
+function pullRequest(work: Subtask, issue: string): Standing {
   const { pr, stage } = work;
   if (!pr) return { state: "pending", note: "pending", target: null };
   const target: Target = { kind: "url", url: pr.url };
@@ -125,7 +125,7 @@ function pullRequest(work: Subtask, issue: number): Standing {
 }
 
 /** True once the list has sub-issues for the row, however many. */
-export const isSplit = (row: IssueRow): boolean => row.subtasks.some((subtask) => subtask.number !== row.number);
+export const isSplit = (row: IssueRow): boolean => row.subtasks.some((subtask) => subtask.id !== row.id);
 
 /** What an issue waits on stays readable when there is no room for text. */
 const whenNarrow = (row: IssueRow) => (row.waiting ? { short: row.waiting } : {});
@@ -157,7 +157,7 @@ export function rowSteps(row: IssueRow): Step[] {
         ...whenNarrow(row),
       },
       step("review", "Review", reviewing(work)),
-      step("pr", "PR", pullRequest(work, row.number)),
+      step("pr", "PR", pullRequest(work, row.id)),
     ];
   }
 
@@ -195,7 +195,7 @@ export function subtaskSteps(row: IssueRow, work: Subtask): Step[] {
   const latest = (role: Role) => toThread(following(threads, role).latest);
 
   if (stage === "done") {
-    const pr = pullRequest(work, row.number);
+    const pr = pullRequest(work, row.id);
     if (work.pr?.state === "merged") {
       return flow(approved(threads), { state: "done", note: "done", target: latest("build") }, reviewing(work), pr);
     }
@@ -217,5 +217,5 @@ export function subtaskSteps(row: IssueRow, work: Subtask): Step[] {
     leads: row.threads,
     ownsLead: false,
   });
-  return flow(design, build, reviewing(work), pullRequest(work, row.number));
+  return flow(design, build, reviewing(work), pullRequest(work, row.id));
 }

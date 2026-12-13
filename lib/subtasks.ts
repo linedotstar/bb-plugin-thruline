@@ -1,8 +1,8 @@
-// Pure subtask logic. GitHub holds the list and its order; which of them were
+// Pure subtask logic. The tracker holds the list and its order; which of them were
 // approved and started is passed in.
-import type { IssueData, SubIssue } from "./board";
+import type { IssueData, SubIssue } from "./tracker";
 
-export const completed = (sub: SubIssue): boolean => sub.state === "CLOSED" && sub.stateReason === "COMPLETED";
+export const completed = (sub: SubIssue): boolean => sub.state === "completed";
 
 /** True once an issue that was split has nothing left to do. */
 export const allCompleted = (issue: IssueData): boolean =>
@@ -24,13 +24,13 @@ export function waitingOn(sub: SubIssue): string | null {
  */
 export function pickSubtask(
   subtasks: SubIssue[],
-  approved: ReadonlySet<number>,
-  started: ReadonlySet<number>,
-): { active: number | null; next: number | null } {
-  const open = subtasks.filter((sub) => sub.state === "OPEN" && sub.local);
-  const active = open.find((sub) => started.has(sub.number))?.number ?? null;
+  approved: ReadonlySet<string>,
+  started: ReadonlySet<string>,
+): { active: string | null; next: string | null } {
+  const open = subtasks.filter((sub) => sub.state === "open" && sub.local);
+  const active = open.find((sub) => started.has(sub.id))?.id ?? null;
   const next = active === null
-    ? open.find((sub) => approved.has(sub.number) && sub.waitsOn.length === 0)?.number ?? null
+    ? open.find((sub) => approved.has(sub.id) && sub.waitsOn.length === 0)?.id ?? null
     : null;
   return { active, next };
 }

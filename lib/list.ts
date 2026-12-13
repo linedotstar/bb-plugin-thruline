@@ -1,8 +1,9 @@
 // Pure list logic: issue rows, their subtasks and what is waiting on the user.
 import {
   ROLE_TITLES, cardStatus,
-  type PullRequest, type Role, type Stage, type Status, type ThreadState, type Tone,
+  type Role, type Stage, type Status, type ThreadState, type Tone,
 } from "./board";
+import type { PullRequest } from "./codehost";
 
 export interface ListThread {
   threadId: string;
@@ -13,8 +14,8 @@ export interface ListThread {
 
 /** A piece of work that needs its own pull request. */
 export interface Subtask {
-  /** The sub-issue's number, or the issue's own when it has none. */
-  number: number;
+  /** The sub-issue's ID, or the issue's own when it has none. */
+  id: string;
   name: string;
   stage: Stage;
   /** In Ready and approved: the work has not started yet. */
@@ -27,7 +28,7 @@ export interface Subtask {
 }
 
 export interface IssueRow {
-  number: number;
+  id: string;
   title: string;
   url: string;
   stage: Stage;
@@ -49,8 +50,8 @@ interface CardData extends Omit<Subtask, "name"> {
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
 export function rowOf({ title, url, subtasks = [], ...work }: CardData): IssueRow {
-  const { number, stage, approved, waiting, threads, blocker } = work;
-  const row = { number, title, url, stage, approved, waiting };
+  const { id, stage, approved, waiting, threads, blocker } = work;
+  const row = { id, title, url, stage, approved, waiting };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };
@@ -83,14 +84,14 @@ export function progress(row: IssueRow): string | null {
 
 export type Action =
   // `subtask` is set to approve one sub-issue rather than the issue's design.
-  | { kind: "approve"; subtask?: number }
+  | { kind: "approve"; subtask?: string }
   | { kind: "pr"; url: string }
   | { kind: "thread"; threadId: string }
   // Nothing else to open, such as when the Build thread is gone.
   | { kind: "issue" };
 
 export interface Need {
-  number: number;
+  id: string;
   /** The issue, and the subtask when the issue has more than one. */
   name: string;
   action: Action;
@@ -108,12 +109,12 @@ function threadNeed(threads: ListThread[]): Pick<Need, "action" | "reason"> | nu
 }
 
 /** What one unit of work needs from the user. */
-export function subtaskNeed(subtask: Subtask, issue: number): Pick<Need, "action" | "reason"> | null {
+export function subtaskNeed(subtask: Subtask, issue: string): Pick<Need, "action" | "reason"> | null {
   const { stage, approved, threads, pr, blocker } = subtask;
   if (stage === "done") return null;
   const waiting = threadNeed(threads);
   if (waiting) return waiting;
-  const approve: Action = subtask.number === issue ? { kind: "approve" } : { kind: "approve", subtask: subtask.number };
+  const approve: Action = subtask.id === issue ? { kind: "approve" } : { kind: "approve", subtask: subtask.id };
   if (stage === "ready" && !approved) return { action: approve, reason: "Design is ready" };
 
   const open = pr && pr.state !== "merged" ? pr : null;
@@ -159,11 +160,11 @@ export function needsYou(rows: IssueRow[]): Need[] {
     if (row.stage === "done") return [];
     const own = threadNeed(row.threads) ?? issueNeed(row);
     return [
-      ...(own ? [{ number: row.number, name: row.title, ...own }] : []),
+      ...(own ? [{ id: row.id, name: row.title, ...own }] : []),
       ...row.subtasks.flatMap((subtask) => {
-        const need = subtaskNeed(subtask, row.number);
+        const need = subtaskNeed(subtask, row.id);
         const name = row.subtasks.length > 1 ? `${row.title} › ${subtask.name}` : row.title;
-        return need ? [{ number: row.number, name, ...need }] : [];
+        return need ? [{ id: row.id, name, ...need }] : [];
       }),
     ];
   });

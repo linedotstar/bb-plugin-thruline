@@ -1,6 +1,7 @@
 // The REST reader, which the GraphQL-shaped fakes of the other tests do not reach.
 import { describe, expect, it } from "vitest";
-import { github } from "../lib/github";
+import { createReads } from "../lib/gh";
+import { githubTracker } from "../lib/tracker";
 
 const issue = (number: number, patch: object = {}) => ({
   number,
@@ -21,7 +22,7 @@ function rest(links: (number: number) => string, patch: object = {}) {
   const calls: string[] = [];
   const parent = issue(1, { sub_issues_summary: { total: 1 }, ...patch });
   const sub = issue(2, { labels: [], ...patch });
-  const gh = github(async (args) => {
+  const tracker = githubTracker(async (args) => {
     const path = args.find((arg) => arg.startsWith("repos/"))!.split("?")[0]!;
     calls.push(path);
     const blocked = /issues\/(\d+)\/dependencies\/blocked_by$/.exec(path);
@@ -29,15 +30,15 @@ function rest(links: (number: number) => string, patch: object = {}) {
     if (path.endsWith("/sub_issues")) return JSON.stringify([sub]);
     if (path.endsWith("/issues")) return JSON.stringify([parent]);
     return JSON.stringify(parent);
-  }, true);
+  }, createReads(), true);
   /** What the issue and its sub-issue wait on, however they are read. */
   const waitsOn = async () => {
-    const viewed = await gh.view("me/app", 1);
-    const [listed] = await gh.list("me/app", "open", 10);
+    const viewed = await tracker.view("me/app", "1");
+    const [listed] = await tracker.list("me/app", "open", 10);
     expect(listed).toEqual(viewed);
     return [viewed.waitsOn, viewed.subIssues[0]!.waitsOn];
   };
-  return { gh, calls, waitsOn };
+  return { tracker, calls, waitsOn };
 }
 
 describe("blocked-by links read over REST", () => {
@@ -83,9 +84,11 @@ describe("blocked-by links read over REST", () => {
   });
 
   it("spells states as the rest of the plugin reads them", async () => {
-    const { gh } = rest(() => "[]", { state: "closed", state_reason: "completed" });
-    expect(await gh.view("me/app", 1)).toMatchObject({
-      state: "CLOSED", stateReason: "COMPLETED", subIssues: [{ state: "CLOSED", stateReason: "COMPLETED" }],
+    const { tracker } = rest(() => "[]", { state: "closed", state_reason: "completed" });
+    expect(await tracker.view("me/app", "1")).toMatchObject({
+      open: false, stage: "done", subIssues: [{ state: "completed" }],
     });
+    const dropped = rest(() => "[]", { state: "closed", state_reason: "not_planned" });
+    expect(await dropped.tracker.view("me/app", "1")).toMatchObject({ stage: null, subIssues: [{ state: "dropped" }] });
   });
 });

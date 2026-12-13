@@ -1,6 +1,8 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
-import { cardStatus, repoFromRemote, stageOf, type IssueData, type PullRequest } from "../lib/board";
+import { cardStatus } from "../lib/board";
+import { repoFromRemote, type PullRequest } from "../lib/codehost";
+import { isIssueId, parseIssueId, stageOf } from "../lib/tracker";
 import { createThruline } from "../server";
 import { graphql } from "./graphql";
 
@@ -85,15 +87,17 @@ const open = (number: number, labels: string[] = []): FakeIssue => ({
 });
 
 describe("card logic", () => {
-  const issue = (patch: Partial<IssueData>): IssueData => ({
-    number: 1, title: "t", url: "u", state: "OPEN", stateReason: "", labels: [], parent: null, waitsOn: [], subIssues: [], ...patch,
+  it("places issues by label and state", () => {
+    expect(stageOf([], true, "")).toBeNull();
+    expect(stageOf(["thruline:ready", "thruline:review"], true, "")).toBe("review");
+    expect(stageOf(["thruline:review"], false, "")).toBe("done");
+    expect(stageOf(["thruline:talking"], false, "NOT_PLANNED")).toBeNull();
   });
 
-  it("places issues by label and state", () => {
-    expect(stageOf(issue({}))).toBeNull();
-    expect(stageOf(issue({ labels: ["thruline:ready", "thruline:review"] }))).toBe("review");
-    expect(stageOf(issue({ state: "CLOSED", labels: ["thruline:review"] }))).toBe("done");
-    expect(stageOf(issue({ state: "CLOSED", stateReason: "NOT_PLANNED", labels: ["thruline:talking"] }))).toBeNull();
+  it("reads issue IDs as they are typed", () => {
+    expect(["12", "#12", "012"].map(parseIssueId)).toEqual(["12", "12", "12"]);
+    expect(["", "#", "0", "-1", "1.5", "abc"].map(parseIssueId)).toEqual([null, null, null, null, null, null]);
+    expect(["12", "012", "1/../2"].map(isIssueId)).toEqual([true, false, false]);
   });
 
   it("reads GitHub remotes only", () => {
@@ -150,8 +154,8 @@ describe("promote and attach", () => {
   it("attaches to an existing issue, adding it to the board", async () => {
     const { gh, call, board } = await setup([open(1)]);
     await call("track", { threadId: "thr_1" });
-    expect((await board()).offBoard).toEqual([{ number: 1, title: "Issue 1" }]);
-    await call("attach", { threadId: "thr_1", projectId: "proj_1", number: 1, role: "design" });
+    expect((await board()).offBoard).toEqual([{ id: "1", title: "Issue 1" }]);
+    await call("attach", { threadId: "thr_1", projectId: "proj_1", id: "1", role: "design" });
     expect(gh.issues[0]!.labels).toEqual(["thruline:talking"]);
     expect(gh.issues[0]!.comments[0]).toContain("thr_1");
     expect((await board()).cards[0].threads).toMatchObject([{ threadId: "thr_1" }, { threadId: "thr_2" }]);
@@ -177,13 +181,13 @@ describe("promote and attach", () => {
 describe("moving cards", () => {
   it("swaps the stage label and keeps other labels", async () => {
     const { gh, call } = await setup([open(1, ["bug", "thruline:talking"])]);
-    await call("move", { repo: "me/app", number: 1, stage: "ready" });
+    await call("move", { repo: "me/app", id: "1", stage: "ready" });
     expect(gh.issues[0]!.labels).toEqual(["bug", "thruline:ready"]);
   });
 
   it("refuses repositories outside bb's projects", async () => {
     const { gh, call } = await setup();
-    await expect(call("move", { repo: "someone/else", number: 1, stage: "ready" })).rejects.toThrow("does not belong");
+    await expect(call("move", { repo: "someone/else", id: "1", stage: "ready" })).rejects.toThrow("does not belong");
     expect(gh.calls).toEqual([]);
   });
 });
@@ -221,7 +225,7 @@ describe("card status and chips", () => {
     const grandchild = makeThreadResponse({ id: "thr_4", projectId: "proj_1", parentThreadId: "thr_2", status: "error" });
     const { call, board } = await setup([open(1)], prs, [grandchild]);
     await call("track", { threadId: "thr_1" });
-    await call("attach", { threadId: "thr_1", projectId: "proj_1", number: 1, role: "build" });
+    await call("attach", { threadId: "thr_1", projectId: "proj_1", id: "1", role: "build" });
     const [card] = (await board()).cards;
     expect(card.pr).toMatchObject({ number: 4, state: "open", checks: "failing" });
     expect(card.threads).toMatchObject([

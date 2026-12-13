@@ -24,9 +24,19 @@ function world(stage = "ready", count = 1) {
   const pr = prFor(1);
   const gh = { down: false, editsFail: false };
   // `failing` and `held` are the issues whose threads fail to start, or take until released.
-  const bbState = { spawnFails: false, sendFails: false, failing: new Set<number>(), held: new Map<number, Promise<void>>() };
+  const bbState = { spawnFails: false, sendFails: false, failing: new Set<string>(), held: new Map<string, Promise<void>>() };
   const threads = [makeThreadResponse({ id: "thr_design", projectId: "proj_1", title: "Design chat" })];
   const metadata = new Map<string, Record<string, unknown>>();
+  const environments = new Map<string, any>();
+  let created = 0;
+  const addEnvironment = (projectId: string, patch: object = {}) => {
+    const id = `env_${++created}`;
+    environments.set(id, {
+      id, projectId, status: "ready", managed: true, isWorktree: true, lifecycle: { phase: "active" }, ...patch,
+    });
+    return id;
+  };
+  const notFound = () => Object.assign(new Error("not found"), { status: 404 });
   const spawns: any[] = [];
   const sent: Array<{ threadId: string; text: string }> = [];
 
@@ -62,57 +72,69 @@ function world(stage = "ready", count = 1) {
     throw new Error(`unexpected gh ${args.join(" ")}`);
   };
 
-  const { bb, harness } = createFakePluginHost({
-    pluginId: "thruline",
-    sdk: {
-      projects: {
-        list: async () =>
-          [{ id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git", sources: [{ isDefault: true, hostId: "host_1" }] }] as never,
-      },
-      threads: {
-        get: async ({ threadId }: { threadId: string }) => threads.find((t) => t.id === threadId)!,
-        list: async ({ originPluginId, archived }: { originPluginId?: string; archived?: boolean }) =>
-          threads.filter((t) =>
-            (!originPluginId || t.originPluginId === originPluginId) && (archived !== false || t.archivedAt === null),
-          ) as never,
-        getPluginMetadata: async ({ threadId }: { threadId: string }) =>
-          (metadata.get(threadId) ?? {}) as never,
-        spawn: async (args: any) => {
-          await bbState.held.get(args.pluginMetadata.issue);
-          if (bbState.spawnFails || bbState.failing.has(args.pluginMetadata.issue)) throw new Error("no such provider");
-          spawns.push(args);
-          const thread = makeThreadResponse({
-            id: `thr_${spawns.length}`, projectId: args.projectId, title: args.title, originPluginId: "thruline",
-            status: "active", updatedAt: Date.now(),
-          });
-          threads.push(thread);
-          metadata.set(thread.id, args.pluginMetadata);
-          return thread;
-        },
-        send: async (args: any) => {
-          if (bbState.sendFails) throw new Error("offline");
-          sent.push({ threadId: args.threadId, text: args.input[0].text });
-          return { ok: true, delivery: "sent" } as never;
-        },
+  const sdk: NonNullable<Parameters<typeof createFakePluginHost>[0]>["sdk"] = {
+    environments: {
+      get: async ({ environmentId }: { environmentId: string }) => {
+        const found = environments.get(environmentId);
+        if (!found) throw notFound();
+        return found as never;
       },
     },
-  });
+    projects: {
+      list: async () =>
+        [{ id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git", sources: [{ isDefault: true, hostId: "host_1" }] }] as never,
+    },
+    threads: {
+      get: async ({ threadId }: { threadId: string }) => {
+        const found = threads.find((t) => t.id === threadId);
+        if (!found) throw notFound();
+        return found;
+      },
+      list: async ({ originPluginId, archived }: { originPluginId?: string; archived?: boolean }) =>
+        threads.filter((t) =>
+          (!originPluginId || t.originPluginId === originPluginId) && (archived !== false || t.archivedAt === null),
+        ) as never,
+      getPluginMetadata: async ({ threadId }: { threadId: string }) =>
+        (metadata.get(threadId) ?? {}) as never,
+      spawn: async (args: any) => {
+        await bbState.held.get(args.pluginMetadata.issue);
+        if (bbState.spawnFails || bbState.failing.has(args.pluginMetadata.issue)) throw new Error("no such provider");
+        spawns.push(args);
+        const thread = makeThreadResponse({
+          id: `thr_${spawns.length}`, projectId: args.projectId, title: args.title, originPluginId: "thruline",
+          status: "active", updatedAt: Date.now(),
+          environmentId: args.environment.type === "reuse"
+            ? args.environment.environmentId
+            : addEnvironment(args.projectId),
+        });
+        threads.push(thread);
+        metadata.set(thread.id, args.pluginMetadata);
+        return thread;
+      },
+      send: async (args: any) => {
+        if (bbState.sendFails) throw new Error("offline");
+        sent.push({ threadId: args.threadId, text: args.input[0].text });
+        return { ok: true, delivery: "sent" } as never;
+      },
+    },
+  };
+  const { bb, harness } = createFakePluginHost({ pluginId: "thruline", sdk });
   createThruline(runGh)(bb);
 
   /** The newest thread spawned in a role for an issue. */
-  const threadOf = (role: string, number = 1): string | undefined => {
+  const threadOf = (role: string, number: number | string = 1): string | undefined => {
     const index = spawns.map((s) => `${s.pluginMetadata.role} ${s.pluginMetadata.issue}`).lastIndexOf(`${role} ${number}`);
     return index < 0 ? undefined : `thr_${index + 1}`;
   };
   const cli = (threadId: string, ...argv: string[]) => harness.behavior.runCli(argv, { threadId });
   const approveOnly = (number = 1) =>
-    harness.behavior.callRpc("approve", { projectId: "proj_1", number }) as Promise<any>;
+    harness.behavior.callRpc("approve", { projectId: "proj_1", id: String(number) }) as Promise<any>;
   /** Each Lead starts its own issue, as it is told to; issues with sub-issues are left to the test. */
   const leadsAct = async () => {
     for (const { pluginMetadata } of [...spawns]) {
       const { role, issue: number } = pluginMetadata;
-      if (role !== "lead" || threadOf("build", number) || issues.some((i) => i.parent === number)) continue;
-      await cli(threadOf("lead", number)!, "start", String(number));
+      if (role !== "lead" || threadOf("build", number) || issues.some((i) => String(i.parent) === number)) continue;
+      await cli(threadOf("lead", number)!, "start", number);
     }
   };
   const approve = async (number = 1) => {
@@ -128,7 +150,7 @@ function world(stage = "ready", count = 1) {
   const card = async () => (await cards())[0];
   const stageNow = (number = 1) => issues[number - 1]!.labels[0]!.replace("thruline:", "");
   const reorder = (number: number, target: number) =>
-    harness.behavior.callRpc("reorder", { repo: "me/app", number, target });
+    harness.behavior.callRpc("reorder", { repo: "me/app", id: String(number), target: String(target) });
   /** The issues whose Leads were started, in order. */
   const started = () => spawns.filter((s) => s.pluginMetadata.role === "lead").map((s) => s.pluginMetadata.issue);
   const verdict = (threadId: string, result: "pass" | "blocking", sha = pr.head, number = 1) =>
@@ -149,8 +171,8 @@ function world(stage = "ready", count = 1) {
   };
   const sentTo = (threadId: string) => sent.filter((m) => m.threadId === threadId).map((m) => m.text);
   return {
-    bb, harness, runGh, issue, pr, prFor, gh, bbState, threads, spawns, sent, sentTo, approve, approveOnly, check, card,
-    stageNow, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
+    bb, harness, sdk, metadata, runGh, issue, pr, prFor, gh, bbState, threads, spawns, sent, sentTo, approve, approveOnly, check, card,
+    environments, addEnvironment, stageNow, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
   };
 }
 
@@ -162,7 +184,7 @@ afterEach(() => {
 });
 
 describe("approve design", () => {
-  it("starts one Lead, which starts one Build thread in its own worktree", async () => {
+  it("starts one Lead, which starts one Build thread in the same worktree", async () => {
     const w = world();
     const [first, second] = await Promise.all([w.approveOnly(), w.approveOnly()]);
     expect(first).toEqual(second);
@@ -170,7 +192,10 @@ describe("approve design", () => {
     expect(w.spawns).toHaveLength(1);
     expect(w.spawns[0]).toMatchObject({
       providerId: "claude-code",
-      pluginMetadata: { role: "lead", repo: "me/app", issue: 1 },
+      pluginMetadata: { role: "lead", repo: "me/app", issue: "1" },
+      environment: {
+        type: "provider", environmentProviderId: "git-worktree", machine: { type: "existing", hostId: "host_1" },
+      },
     });
     expect(w.spawns[0].prompt).toContain("Lead thread for me/app#1");
     expect(w.spawns[0].prompt).toContain("Start #1 now.");
@@ -182,10 +207,8 @@ describe("approve design", () => {
     expect(w.spawns[1]).toMatchObject({
       projectId: "proj_1",
       providerId: "claude-code",
-      environment: {
-        type: "provider", environmentProviderId: "git-worktree", machine: { type: "existing", hostId: "host_1" },
-      },
-      pluginMetadata: { role: "build", repo: "me/app", issue: 1 },
+      environment: { type: "reuse", environmentId: "env_1" },
+      pluginMetadata: { role: "build", repo: "me/app", issue: "1" },
     });
     expect(w.spawns[1].prompt).toContain("Build thread for me/app#1");
     expect(w.spawns[1].prompt).toContain("Closes #1");
@@ -254,9 +277,105 @@ describe("approve design", () => {
     const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
     await next.harness.behavior.runSchedule("check");
     expect(w.spawns).toHaveLength(3);
-    await next.harness.behavior.callRpc("approve", { projectId: "proj_1", number: 1 });
+    await next.harness.behavior.callRpc("approve", { projectId: "proj_1", id: "1" });
     await next.harness.behavior.runCli(["start", "1"], { threadId: "thr_1" });
     expect(w.spawns).toHaveLength(3);
+  });
+});
+
+describe("the issue's worktree", () => {
+  const where = (w: ReturnType<typeof world>) =>
+    w.spawns.map((s) => (s.environment.type === "reuse" ? s.environment.environmentId : "new"));
+  const review = async (w: ReturnType<typeof world>, n: number) => {
+    w.pr.head = SHA(n);
+    await w.check();
+  };
+
+  it("is created once and reused, after a reload too", async () => {
+    const w = world();
+    await w.approve();
+    await review(w, 1);
+    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
+    w.pr.head = SHA(2);
+    await next.harness.behavior.runSchedule("check");
+    expect(where(w)).toEqual(["new", "env_1", "env_1", "env_1"]);
+    expect(w.environments.size).toBe(1);
+  });
+
+  it.each([
+    ["destroyed", { status: "destroyed" }],
+    ["being torn down", { lifecycle: { phase: "teardown" } }],
+    ["broken", { status: "error" }],
+    ["forgotten by bb", null],
+  ])("is created again once it is %s", async (_, patch) => {
+    const w = world();
+    await w.approve();
+    if (patch) w.environments.set("env_1", { ...w.environments.get("env_1"), ...patch });
+    else w.environments.delete("env_1");
+    await review(w, 1);
+    await review(w, 2);
+    expect(where(w)).toEqual(["new", "env_1", "new", "env_2"]);
+  });
+
+  it("is not created twice while the first one is being prepared", async () => {
+    const w = world();
+    await w.approveOnly();
+    w.environments.set("env_1", { ...w.environments.get("env_1"), status: "creating" });
+    expect((await w.cli("thr_1", "start", "1")).stderr).toContain("not ready yet");
+    const index = w.threads.findIndex((t) => t.id === "thr_1");
+    w.threads[index] = { ...w.threads[index]!, environmentId: null, status: "pending" };
+    expect((await w.cli("thr_1", "start", "1")).stderr).toContain("not ready yet");
+    expect(w.spawns).toHaveLength(1);
+    w.environments.set("env_1", { ...w.environments.get("env_1"), status: "ready" });
+    w.threads[index] = { ...w.threads[index]!, environmentId: "env_1", status: "active" };
+    expect((await w.cli("thr_1", "start", "1")).exitCode).toBe(0);
+    expect(where(w)).toEqual(["new", "env_1"]);
+  });
+
+  it("is created again when the first thread failed before getting one", async () => {
+    const w = world();
+    await w.approveOnly();
+    const index = w.threads.findIndex((t) => t.id === "thr_1");
+    w.threads[index] = { ...w.threads[index]!, environmentId: null, status: "error" };
+    expect((await w.cli("thr_1", "start", "1")).exitCode).toBe(0);
+    expect(where(w)).toEqual(["new", "new"]);
+  });
+
+  it("is never the main checkout", async () => {
+    const w = world();
+    await w.approveOnly();
+    const checkout = w.addEnvironment("proj_1", { managed: false, isWorktree: false });
+    const index = w.threads.findIndex((t) => t.id === "thr_1");
+    w.threads[index] = { ...w.threads[index]!, environmentId: checkout };
+    expect((await w.cli("thr_1", "start", "1")).exitCode).toBe(0);
+    expect(where(w)).toEqual(["new", "new"]);
+  });
+
+  it("does not take over the environment of a thread attached by hand", async () => {
+    const w = world();
+    w.threads[0] = { ...w.threads[0]!, environmentId: w.addEnvironment("proj_1") };
+    await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "build" });
+    await w.approve();
+    await review(w, 1);
+    expect(where(w)).toEqual(["new", "env_2"]);
+  });
+
+  it("is not shared between issues", async () => {
+    const w = world("ready", 2);
+    await w.approve(1);
+    await w.approve(2);
+    expect(where(w)).toEqual(["new", "env_1", "new", "env_2"]);
+  });
+
+  it("is left as it was by a review", async () => {
+    const w = world();
+    await w.approve();
+    await review(w, 1);
+    const { prompt } = w.reviews()[0];
+    expect(prompt).not.toContain("git checkout");
+    expect(prompt).toContain(`git show ${SHA(1)}:<path>`);
+    expect(prompt).toContain("git worktree add --detach");
   });
 });
 
@@ -492,14 +611,14 @@ describe("needs you", () => {
 describe("linking threads by hand", () => {
   const attach = async (w: ReturnType<typeof world>, role: string) => {
     await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
-    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", number: 1, role });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role });
   };
 
   it("sends the rules for the chosen role, once", async () => {
     for (const [role, text] of [["design", "You are the Design thread"], ["build", "You are the Build thread"], ["review", "You are a Review thread"]] as const) {
       const w = world("talking");
       await attach(w, role);
-      await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", number: 1, role });
+      await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role });
       expect(w.sent).toHaveLength(1);
       expect(w.sent[0]!.text).toContain(text);
     }
@@ -521,36 +640,36 @@ describe("linking threads by hand", () => {
 });
 
 describe("priority", () => {
-  const order = async (w: ReturnType<typeof world>) => (await w.cards()).map((c: { number: number }) => c.number);
+  const order = async (w: ReturnType<typeof world>) => (await w.cards()).map((c: { id: string }) => c.id);
 
   it("puts new issues at the bottom and keeps a changed order", async () => {
     const w = world("talking", 3);
     w.issues[0]!.labels = [];
-    expect(await order(w)).toEqual([2, 3]);
+    expect(await order(w)).toEqual(["2", "3"]);
     // #1 is older but joins the list last.
     w.issues[0]!.labels = ["thruline:talking"];
-    expect(await order(w)).toEqual([2, 3, 1]);
+    expect(await order(w)).toEqual(["2", "3", "1"]);
     await w.reorder(1, 2);
-    expect(await order(w)).toEqual([1, 2, 3]);
+    expect(await order(w)).toEqual(["1", "2", "3"]);
     await w.reorder(1, 3);
-    expect(await order(w)).toEqual([2, 3, 1]);
+    expect(await order(w)).toEqual(["2", "3", "1"]);
     const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
     const board = (await next.harness.behavior.callRpc("board", { projectId: "proj_1" })) as any;
-    expect(board.cards.map((c: { number: number }) => c.number)).toEqual([2, 3, 1]);
+    expect(board.cards.map((c: { id: string }) => c.id)).toEqual(["2", "3", "1"]);
   });
 });
 
 describe("starting approved work", () => {
   const seen = async (w: ReturnType<typeof world>) =>
-    Object.fromEntries((await w.cards()).map((c: any) => [c.number, [c.stage, c.approved, c.waiting]]));
+    Object.fromEntries((await w.cards()).map((c: any) => [c.id, [c.stage, c.approved, c.waiting]]));
   const blockers = async (w: ReturnType<typeof world>) =>
-    Object.fromEntries((await w.cards()).map((c: any) => [c.number, c.blocker]));
+    Object.fromEntries((await w.cards()).map((c: any) => [c.id, c.blocker]));
   const reload = (w: ReturnType<typeof world>) => w.harness.lifecycle.reload(createThruline(w.runGh));
 
   it("starts every approved issue at once", async () => {
     const w = world("ready", 3);
     for (const number of [3, 1, 2]) expect((await w.approve(number)).threadId).not.toBeNull();
-    expect(w.started()).toEqual([3, 1, 2]);
+    expect(w.started()).toEqual(["3", "1", "2"]);
     expect([1, 2, 3].map((number) => w.stageNow(number))).toEqual(["building", "building", "building"]);
   });
 
@@ -559,36 +678,36 @@ describe("starting approved work", () => {
     await Promise.all([1, 2, 3, 1, 2, 3].map((number) => w.approveOnly(number)));
     await Promise.all([w.check(), w.check()]);
     await w.approve(2);
-    expect(w.started().sort()).toEqual([1, 2, 3]);
+    expect(w.started().sort()).toEqual(["1", "2", "3"]);
     expect(w.spawned("build")).toHaveLength(3);
   });
 
   it("starts the others while one start fails, says why, and retries it", async () => {
     const w = world("ready", 3);
-    w.bbState.failing.add(1);
+    w.bbState.failing.add("1");
     await expect(w.approve(1)).rejects.toThrow("no such provider");
     await w.approve(2);
     await w.approve(3);
-    expect(w.started()).toEqual([2, 3]);
+    expect(w.started()).toEqual(["2", "3"]);
     await w.check();
     expect(await blockers(w)).toEqual({ 1: "Build could not start, retrying: no such provider", 2: null, 3: null });
     expect((await seen(w))[1]).toEqual(["ready", true, null]);
     w.bbState.failing.clear();
     await w.check();
-    expect(w.started()).toEqual([2, 3, 1]);
+    expect(w.started()).toEqual(["2", "3", "1"]);
     expect((await blockers(w))[1]).toBeNull();
   });
 
   it("does not make other starts wait for a slow one", async () => {
     const w = world("ready", 2);
     let release = () => {};
-    w.bbState.held.set(1, new Promise<void>((resolve) => (release = resolve)));
+    w.bbState.held.set("1", new Promise<void>((resolve) => (release = resolve)));
     const slow = w.approveOnly(1);
     expect((await w.approveOnly(2)).threadId).not.toBeNull();
-    expect(w.started()).toEqual([2]);
+    expect(w.started()).toEqual(["2"]);
     release();
     await slow;
-    expect(w.started()).toEqual([2, 1]);
+    expect(w.started()).toEqual(["2", "1"]);
   });
 
   it("retries every failed start after a restart, each once", async () => {
@@ -600,7 +719,7 @@ describe("starting approved work", () => {
     w.bbState.spawnFails = false;
     await Promise.all([next.harness.behavior.runSchedule("check"), next.harness.behavior.runSchedule("check")]);
     await next.harness.behavior.runSchedule("check");
-    expect(w.started().sort()).toEqual([1, 2]);
+    expect(w.started().sort()).toEqual(["1", "2"]);
   });
 
   it("holds a blocked issue, and only that one, until its blocker is completed", async () => {
@@ -609,16 +728,16 @@ describe("starting approved work", () => {
     expect(await w.approve(1)).toEqual({ threadId: null });
     await w.approve(2);
     await w.check();
-    expect(w.started()).toEqual([2]);
+    expect(w.started()).toEqual(["2"]);
     expect((await seen(w))[1]).toEqual(["ready", true, "Waits on #3"]);
     // Closed as not planned still blocks.
     Object.assign(w.issues[2]!, { state: "CLOSED", stateReason: "NOT_PLANNED" });
     const next = await reload(w);
     await next.harness.behavior.runSchedule("check");
-    expect(w.started()).toEqual([2]);
+    expect(w.started()).toEqual(["2"]);
     w.issues[2]!.stateReason = "COMPLETED";
     await next.harness.behavior.runSchedule("check");
-    expect(w.started()).toEqual([2, 1]);
+    expect(w.started()).toEqual(["2", "1"]);
     expect(w.stageNow(1)).toBe("building");
   });
 
@@ -627,8 +746,8 @@ describe("starting approved work", () => {
     w.bbState.spawnFails = true;
     await expect(w.approve()).rejects.toThrow("no such provider");
     w.bbState.spawnFails = false;
-    await w.harness.behavior.callRpc("move", { repo: "me/app", number: 1, stage: "talking" });
-    await w.harness.behavior.callRpc("move", { repo: "me/app", number: 1, stage: "ready" });
+    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "1", stage: "talking" });
+    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "1", stage: "ready" });
     await w.check();
     expect(w.spawns).toEqual([]);
     expect(await w.card()).toMatchObject({ approved: false, blocker: null });
@@ -637,7 +756,7 @@ describe("starting approved work", () => {
   it("tells an attached Build thread once when moving its card fails", async () => {
     const w = world();
     await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
-    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", number: 1, role: "build" });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "build" });
     w.gh.editsFail = true;
     await expect(w.approve()).rejects.toThrow("cannot edit");
     w.gh.editsFail = false;
@@ -653,7 +772,7 @@ async function split(count = 3) {
   const subs = w.issues.slice(1);
   for (const sub of subs) Object.assign(sub, { parent: 1, labels: [] });
   await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
-  await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", number: 1, role: "design" });
+  await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "design" });
   await w.cli("thr_design", "ready", "1");
   w.sent.length = 0;
   const lead = () => w.threadOf("lead")!;
@@ -674,7 +793,7 @@ async function split(count = 3) {
 describe("subtasks", () => {
   it("works two sub-issues as two pull requests, one after the other, and closes the issue after both", async () => {
     const w = await split();
-    expect((await w.cards()).map((c: { number: number }) => c.number)).toEqual([1]);
+    expect((await w.cards()).map((c: { id: string }) => c.id)).toEqual(["1"]);
     expect((await w.card()).subtasks).toEqual([]);
     await w.approve();
     expect(w.spawns).toHaveLength(1);
@@ -706,9 +825,17 @@ describe("subtasks", () => {
     expect(w.issue.state).toBe("CLOSED");
     const card = await w.card();
     expect(card.stage).toBe("done");
-    expect(card.subtasks.map((s: any) => [s.number, s.stage, s.pr.state])).toEqual([[2, "done", "merged"], [3, "done", "merged"]]);
-    expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual([2, 3]);
-    expect(w.reviews().map((s) => s.pluginMetadata.issue)).toEqual([2, 3]);
+    expect(card.subtasks.map((s: any) => [s.id, s.stage, s.pr.state])).toEqual([["2", "done", "merged"], ["3", "done", "merged"]]);
+    expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual(["2", "3"]);
+    expect(w.reviews().map((s) => s.pluginMetadata.issue)).toEqual(["2", "3"]);
+    // The Lead had the worktree created; every other thread uses it.
+    expect(w.spawns.slice(1).map((s) => s.environment)).toEqual(
+      Array(4).fill({ type: "reuse", environmentId: "env_1" }),
+    );
+    expect(w.spawned("build").map((s) => s.prompt)).toEqual([
+      expect.stringContaining("git switch --no-track -c thruline/2 origin/<default branch>"),
+      expect.stringContaining("git switch --no-track -c thruline/3 origin/<default branch>"),
+    ]);
   });
 
   it("starts each thread once across repeated requests and restarts", async () => {
@@ -720,7 +847,7 @@ describe("subtasks", () => {
     await next.harness.behavior.runCli(["start", "2"], { threadId: "thr_1" });
     await next.harness.behavior.runSchedule("check");
     await next.harness.behavior.runSchedule("check");
-    await next.harness.behavior.callRpc("approve", { projectId: "proj_1", number: 1 });
+    await next.harness.behavior.callRpc("approve", { projectId: "proj_1", id: "1" });
     expect(w.spawns.map((s) => s.pluginMetadata.role)).toEqual(["lead", "build", "review"]);
   });
 
@@ -767,9 +894,9 @@ describe("subtasks", () => {
     await w.merge(2);
     expect((await w.cli(w.lead(), "start", "3")).stderr).toContain("waits for the user's approval");
     expect(w.issue.state).toBe("OPEN");
-    expect((await w.subtasks())[1]).toMatchObject({ number: 3, stage: "ready", approved: false });
+    expect((await w.subtasks())[1]).toMatchObject({ id: "3", stage: "ready", approved: false });
     w.sent.length = 0;
-    await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: 1, number: 3 });
+    await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: "1", id: "3" });
     expect(w.sentTo(w.lead())).toEqual([expect.stringContaining("#3 can be started now")]);
     expect((await w.cli(w.lead(), "start", "3")).exitCode).toBe(0);
   });
@@ -793,7 +920,7 @@ describe("subtasks", () => {
     await w.approve();
     expect(w.spawns[0].prompt).toContain("Start #3 now.");
     expect((await w.cli(w.lead(), "start", "2")).stderr).toContain("waits on #3");
-    expect((await w.subtasks())[0]).toMatchObject({ number: 2, waiting: "Waits on #3" });
+    expect((await w.subtasks())[0]).toMatchObject({ id: "2", waiting: "Waits on #3" });
     await w.build(3);
     await w.merge(3);
     expect(w.sentTo(w.lead())).toEqual([expect.stringContaining("#2 can be started now")]);
@@ -822,7 +949,7 @@ describe("subtasks", () => {
     w.threads.push(makeThreadResponse({ id: "thr_hand", projectId: "proj_1" }));
     await w.harness.behavior.callRpc("track", { threadId: "thr_hand" });
     const attach = (number: number, role: string) =>
-      w.harness.behavior.callRpc("attach", { threadId: "thr_hand", projectId: "proj_1", number, role });
+      w.harness.behavior.callRpc("attach", { threadId: "thr_hand", projectId: "proj_1", id: String(number), role });
     await expect(attach(1, "build")).rejects.toThrow("has sub-issues");
     await expect(attach(2, "design")).rejects.toThrow("sub-issue of #1");
   });
@@ -849,7 +976,12 @@ describe("subtask designs", () => {
     expect((await w.cli("thr_design", "check", "2", "--pass")).exitCode).toBe(0);
     await w.cli("thr_design", "check", "2", "--pass");
     await w.check();
-    expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual([2]);
+    expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual(["2"]);
+  });
+
+  it("writes a subtask's design in the issue's worktree", async () => {
+    const w = await designing();
+    expect(w.spawned("design")[0].environment).toEqual({ type: "reuse", environmentId: "env_1" });
   });
 
   it("sends it back to be fixed", async () => {
@@ -867,8 +999,8 @@ describe("subtask designs", () => {
     await w.check();
     expect(w.spawned("build")).toEqual([]);
     expect((await w.subtasks())[0]).toMatchObject({ stage: "talking", blocker: "Design change needs your approval" });
-    await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: 1, number: 2 });
-    expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual([2]);
+    await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: "1", id: "2" });
+    expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual(["2"]);
   });
 
   it("asks you when the issue has no Design thread left", async () => {
@@ -884,8 +1016,8 @@ describe("subtask designs", () => {
     w.settle("thr_design");
     vi.advanceTimersByTime(10 * MINUTE);
     expect((await w.subtasks())[0].blocker).toBe("Design check stalled");
-    await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: 1, number: 2 });
-    expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual([2]);
+    await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: "1", id: "2" });
+    expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual(["2"]);
   });
 
   it("delivers the check request after a failed send", async () => {
@@ -940,5 +1072,87 @@ describe("questions", () => {
     expect(stdout).toContain("#2 being built");
     expect(stdout).toContain("#3 Not started");
     expect(stdout).not.toContain("Part");
+  });
+});
+
+describe("upgrading a database with numeric issue IDs", () => {
+  /** Loads the plugin with only the migrations that came before text IDs, adds rows, then upgrades. */
+  async function upgraded(seed: (db: any) => void) {
+    const w = world("building", 3);
+    const host = createFakePluginHost({ pluginId: "thruline", sdk: w.sdk });
+    const migrate = host.bb.storage.migrate.bind(host.bb.storage);
+    const old = vi.spyOn(host.bb.storage, "migrate").mockImplementation((db, statements) => migrate(db, statements.slice(0, 13)));
+    createThruline(w.runGh)(host.bb);
+    old.mockRestore();
+    seed(host.bb.storage.database());
+    const next = await host.harness.lifecycle.reload(createThruline(w.runGh));
+    return { w, db: next.bb.storage.database(), harness: next.harness };
+  }
+
+  const seed = (db: any) =>
+    db.exec(`
+      INSERT INTO threads VALUES ('thr_design', 'proj_1', 'me/app', 1, 1, 10, 'design');
+      INSERT INTO threads VALUES ('thr_1', 'proj_1', 'me/app', 1, 1, 20, 'build');
+      INSERT INTO threads VALUES ('thr_loose', 'proj_1', NULL, NULL, 1, 30, 'design');
+      INSERT INTO threads VALUES ('thr_3', 'proj_1', 'me/app', 1, 1, 35, 'lead');
+      INSERT INTO builds (repo, issue, thread_id, project_id, state, since) VALUES ('me/app', 1, 'thr_1', 'proj_1', 'spawned', 40);
+      INSERT INTO reviews VALUES ('me/app', 1, '${SHA(1)}', 7, 'thr_2', 'blocking', 50, 1, 45);
+      INSERT INTO priorities VALUES ('me/app', 3, 1), ('me/app', 1, 2), ('me/app', 2, 3);
+      INSERT INTO approvals VALUES ('me/app', 2, 'proj_1');
+      INSERT INTO leads VALUES ('me/app', 1, 'thr_3', 'proj_1', 'started', 1, 60);
+      INSERT INTO subtasks VALUES ('me/app', 2, 1, 1, 'approved', 'thr_4', 70);
+      INSERT INTO questions VALUES ('me/app', 2, 'thr_5', 1, NULL, 80);
+      INSERT INTO worktrees VALUES ('me/app', 1, 'thr_3', 'env_1');
+    `);
+
+  it("keeps every row, with the IDs as text", async () => {
+    const { db } = await upgraded(seed);
+    const all = (sql: string) => db.prepare(sql).all();
+    expect(all("SELECT thread_id, issue, role, updated_at FROM threads ORDER BY rowid")).toEqual([
+      { thread_id: "thr_design", issue: "1", role: "design", updated_at: 10 },
+      { thread_id: "thr_1", issue: "1", role: "build", updated_at: 20 },
+      { thread_id: "thr_loose", issue: null, role: "design", updated_at: 30 },
+      { thread_id: "thr_3", issue: "1", role: "lead", updated_at: 35 },
+    ]);
+    expect(all("SELECT issue, parent, thread_id, state, since FROM builds")).toEqual([
+      { issue: "1", parent: null, thread_id: "thr_1", state: "spawned", since: 40 },
+    ]);
+    expect(all("SELECT issue, pr, verdict, applied_at, counted FROM reviews")).toEqual([
+      { issue: "1", pr: 7, verdict: "blocking", applied_at: 50, counted: 1 },
+    ]);
+    expect(all("SELECT issue FROM priorities ORDER BY position")).toEqual([{ issue: "3" }, { issue: "1" }, { issue: "2" }]);
+    expect(all("SELECT issue FROM approvals")).toEqual([{ issue: "2" }]);
+    expect(all("SELECT issue, notified FROM leads")).toEqual([{ issue: "1", notified: "1" }]);
+    expect(all("SELECT issue, parent, approved, design FROM subtasks")).toEqual([
+      { issue: "2", parent: "1", approved: 1, design: "approved" },
+    ]);
+    expect(all("SELECT issue, parent FROM questions")).toEqual([{ issue: "2", parent: "1" }]);
+    expect(all("SELECT issue, environment_id FROM worktrees")).toEqual([{ issue: "1", environment_id: "env_1" }]);
+  });
+
+  it("goes on with the threads and builds it was tracking", async () => {
+    const { w, harness } = await upgraded(seed);
+    for (const id of ["thr_1", "thr_3"]) w.threads.push(makeThreadResponse({ id, projectId: "proj_1" }));
+    const environmentId = w.addEnvironment("proj_1");
+    const board = (await harness.behavior.callRpc("board", { projectId: "proj_1" })) as any;
+    expect(board.cards.map((c: { id: string }) => c.id)).toEqual(["3", "1", "2"]);
+    expect(board.cards[1].threads.map((t: { threadId: string }) => t.threadId).sort()).toEqual(["thr_1", "thr_3", "thr_design"]);
+    w.pr.head = SHA(2);
+    await harness.behavior.runSchedule("check");
+    expect(w.reviews()).toHaveLength(1);
+    expect(w.reviews()[0].pluginMetadata).toMatchObject({ issue: "1", sha: SHA(2) });
+    expect(w.reviews()[0].environment).toEqual({ type: "reuse", environmentId });
+  });
+});
+
+describe("thread metadata from before IDs were text", () => {
+  it("still says which issue a thread was started for", async () => {
+    const w = world();
+    await w.approve();
+    w.bb.storage.database().exec("DELETE FROM leads; DELETE FROM builds; DELETE FROM threads");
+    for (const data of w.metadata.values()) data.issue = Number(data.issue);
+    w.issue.labels = ["thruline:ready"];
+    expect(await w.approve()).toEqual({ threadId: "thr_1" });
+    expect(w.spawns).toHaveLength(2);
   });
 });

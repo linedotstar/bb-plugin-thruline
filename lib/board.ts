@@ -1,4 +1,5 @@
-// Pure issue logic: stages, labels and the text written into issues.
+// Pure list logic: stages, roles, thread states and card status.
+import type { PullRequest } from "./codehost";
 
 export const OPEN_STAGES = ["talking", "ready", "building", "review"] as const;
 export type OpenStage = (typeof OPEN_STAGES)[number];
@@ -11,8 +12,6 @@ export const STAGE_TITLES: Record<Stage, string> = {
   review: "Your review",
   done: "Done",
 };
-
-export const stageLabel = (stage: OpenStage): string => `thruline:${stage}`;
 
 export const LINK_ROLES = ["design", "build", "review"] as const;
 export type LinkRole = (typeof LINK_ROLES)[number];
@@ -28,18 +27,6 @@ export function threadState(thread: { status: string; hasPendingInteraction?: bo
   if (thread.hasPendingInteraction) return "waiting";
   if (thread.status === "error") return "failed";
   return ["starting", "active", "stopping"].includes(thread.status) ? "working" : "idle";
-}
-
-export interface PullRequest {
-  number: number;
-  url: string;
-  state: "draft" | "open" | "merged";
-  checks: "failing" | "pending" | "ok";
-  changesRequested: boolean;
-  /** Commit at the tip of the branch. */
-  head: string;
-  baseSha: string;
-  fork: boolean;
 }
 
 /** "you" needs the user, "bad" is broken, "active" is running, "quiet" is neither. */
@@ -76,56 +63,3 @@ export function cardStatus(
   }
   return { label: "Idle", tone: "quiet" };
 }
-
-export interface IssueData {
-  number: number;
-  title: string;
-  url: string;
-  state: "OPEN" | "CLOSED";
-  stateReason: string;
-  labels: string[];
-  /** The issue of this repository it is a sub-issue of, when that one is on the board. */
-  parent: number | null;
-  /** What "blocked by" still waits on, such as "#12". */
-  waitsOn: string[];
-  /** In the order GitHub keeps them. */
-  subIssues: SubIssue[];
-}
-
-/** A subtask: one sub-issue, worked in one pull request. */
-export interface SubIssue {
-  number: number;
-  title: string;
-  url: string;
-  state: "OPEN" | "CLOSED";
-  stateReason: string;
-  /** False when it lives in another repository, where nothing can be built for it. */
-  local: boolean;
-  /** What "blocked by" still waits on, such as "#12". */
-  waitsOn: string[];
-}
-
-export const isOnBoard = (issue: Pick<IssueData, "labels">): boolean =>
-  issue.labels.some((label) => label.startsWith("thruline:"));
-
-/** The stage an issue is in, or null when it is not on the board. */
-export function stageOf(issue: IssueData): Stage | null {
-  if (!isOnBoard(issue)) return null;
-  if (issue.state === "CLOSED") {
-    return issue.stateReason === "NOT_PLANNED" ? null : "done";
-  }
-  // With more than one stage label, the furthest along wins.
-  const found = [...OPEN_STAGES].reverse().find((stage) => issue.labels.includes(stageLabel(stage)));
-  return found ?? null;
-}
-
-/** "owner/repo" for a GitHub remote URL, otherwise null. */
-export function repoFromRemote(url: string | null | undefined): string | null {
-  const match = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(
-    url ?? "",
-  );
-  return match ? `${match[1]}/${match[2]}` : null;
-}
-
-export const threadNote = (threadId: string): string =>
-  `bb thread: ${threadId}\n<!-- thruline:thread ${threadId} -->`;
