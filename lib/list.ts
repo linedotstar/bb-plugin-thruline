@@ -4,6 +4,7 @@ import {
   type Role, type Stage, type Status, type ThreadState, type Tone,
 } from "./board";
 import type { PullRequest } from "./codehost";
+import { QUESTION, WAITING_ON_DESIGN } from "./labels";
 
 export interface ListThread {
   threadId: string;
@@ -29,6 +30,8 @@ export interface Subtask {
   blocker: string | null;
   /** Why nothing is happening yet, when the user has nothing to do about it. */
   waiting: string | null;
+  /** The thread a question or a wait on Design is about. */
+  asking?: string | null;
 }
 
 export interface IssueRow {
@@ -43,6 +46,7 @@ export interface IssueRow {
   threads: ListThread[];
   /** Why the issue itself needs the user, apart from its subtasks. */
   blocker: string | null;
+  asking?: string | null;
   subtasks: Subtask[];
 }
 
@@ -54,8 +58,8 @@ interface CardData extends Omit<Subtask, "name"> {
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
 export function rowOf({ title, url, subtasks = [], ...work }: CardData): IssueRow {
-  const { id, stage, approved, waiting, threads, blocker } = work;
-  const row = { id, title, url, stage, approved, waiting };
+  const { id, stage, approved, waiting, threads, blocker, asking } = work;
+  const row = { id, title, url, stage, approved, waiting, asking };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };
@@ -63,7 +67,8 @@ export function rowOf({ title, url, subtasks = [], ...work }: CardData): IssueRo
 
 export function subtaskStatus(subtask: Subtask): Status {
   const { stage, threads, pr, blocker, approved, waiting } = subtask;
-  const quiet = !blocker && !pr && threads.every((thread) => thread.state === "idle");
+  // A wait on Design is worth saying even with a pull request open.
+  const quiet = !blocker && (!pr || waiting === WAITING_ON_DESIGN) && threads.every((thread) => thread.state === "idle");
   return waiting && quiet ? { label: waiting, tone: "quiet" } : cardStatus(stage, threads, pr, blocker, approved);
 }
 
@@ -112,6 +117,11 @@ function threadNeed(threads: ListThread[]): Pick<Need, "action" | "reason"> | nu
   return null;
 }
 
+/** The thread a question or a Design thread's trouble is about, to open. */
+export function askingAbout(blocker: string | null, asking: string | null | undefined): string | null {
+  return blocker && asking && (blocker === QUESTION || blocker.startsWith("Design")) ? asking : null;
+}
+
 /** What one unit of work needs from the user. */
 export function subtaskNeed(subtask: Subtask, issue: string): Pick<Need, "action" | "reason"> | null {
   const { stage, approved, threads, pr, blocker } = subtask;
@@ -128,6 +138,8 @@ export function subtaskNeed(subtask: Subtask, issue: string): Pick<Need, "action
     return thread ? { kind: "thread", threadId: thread.threadId } : openPr ?? { kind: "issue" };
   };
   if (blocker) {
+    const asked = askingAbout(blocker, subtask.asking);
+    if (asked) return { action: { kind: "thread", threadId: asked }, reason: blocker };
     // These are settled on the pull request, not in a thread.
     if (open && openPr && /^Fork PR|^Unreviewed|^Checks failed|^Bot comments|blocking reviews$/.test(blocker)) {
       return { action: openPr, reason: `PR #${open.number}: ${blocker}` };
@@ -155,8 +167,9 @@ function issueNeed(row: IssueRow): Pick<Need, "action" | "reason"> | null {
   if (!row.blocker) return null;
   const lead = row.threads.find((thread) => thread.role === "lead");
   // A sub-issue closed without being done is settled on GitHub.
-  const action: Action = lead && !row.blocker.startsWith("#")
-    ? { kind: "thread", threadId: lead.threadId }
+  const threadId = askingAbout(row.blocker, row.asking) ?? (row.blocker.startsWith("#") ? undefined : lead?.threadId);
+  const action: Action = threadId
+    ? { kind: "thread", threadId }
     : { kind: "issue" };
   return { action, reason: row.blocker };
 }

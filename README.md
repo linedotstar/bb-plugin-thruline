@@ -63,6 +63,36 @@ under their issue once its design is approved, never as issues of their own.
   issue open and is flagged; remove it from the issue.
 - An issue with no sub-issues is built as one pull request, which closes it.
 
+## Questions and clarifications
+
+Build threads and subtask Design threads ask the Lead with `bb thruline question` before anything is
+put to you.
+
+- The Lead answers with `bb thruline answer` only what the approved design states plainly. What takes
+  interpreting goes to the issue's Design thread with `bb thruline consult <number> "<question>"`. Which
+  of the two it is, is an instruction to the Lead and is not enforced. `bb thruline escalate` is for
+  questions that are not about the design.
+- With no live Design thread, Thruline starts one in the issue's worktree, with the Lead's provider and
+  model.
+- The Design thread answers with `bb thruline answer <number> "<clarification>"`. The plugin adds it,
+  with the date and the question, under `## Clarifications` in the description of the sub-issue (or the
+  issue), and leaves the rest as it was. `--parent` writes it on the issue when it affects other
+  subtasks. It is then sent to the threads that asked, and the Lead is told. If the write fails, nothing
+  is sent and the question stays open. No new approval is needed.
+- When it cannot settle it, such as when the answer would change what was approved, it runs
+  `bb thruline escalate`, asks you in its own thread and records what you agree with `answer`.
+- On the second blocking review in a row, the Build thread is told to wait and the Design thread gets
+  both reviews' findings. It runs `bb thruline stands <number>` (the design is clear: fix them), or
+  clarifies the design as above, which restarts the count. This happens once, until a commit passes or
+  the design is approved again. It works for a card with no Lead too.
+- A clarification can show that a blocked commit was right. Submitting that commit again then clears its
+  verdict and has the same Review thread read the design and report again, as a second comment. If that
+  thread is gone, a new commit (an empty one will do) is needed. Otherwise a commit is reviewed once.
+
+While the Design thread has a question or a check, the card says it is waiting on Design and does not ask
+you. It does when that thread asks you, or is gone, failed, or has sat idle for 10 minutes. The row
+opens the thread that is asking.
+
 ## What happens on a pull request
 
 Merge conflicts, failed checks, reviews and comments are sent to the pull request's Build thread, which
@@ -117,8 +147,8 @@ Otherwise what was read before is kept.
 
 | Role | Thread | Told to |
 | --- | --- | --- |
-| Design | The conversation you promote or attach | Discuss, read code, write the design into the issue, split it into sub-issues, run `bb thruline ready <issue>`, check subtask designs |
-| Lead | New thread, one per issue | Start subtasks, answer their questions, write no code |
+| Design | The conversation you promote or attach | Discuss, read code, write the design into the issue, split it into sub-issues, run `bb thruline ready <issue>`, check subtask designs, clarify the design later |
+| Lead | New thread, one per issue | Start subtasks, answer what the design states plainly and pass other questions on, write no code |
 | Subtask design | New thread, when the Lead asks | Write the detailed design into the sub-issue, run `bb thruline ready <sub-issue>` |
 | Build | New thread, one per pull request | Implement the approved design, submit each commit for review, then push it and open a PR with `Closes #N` |
 | Review | New thread, Codex by default | Review one commit before it is pushed and report a verdict with findings |
@@ -148,20 +178,19 @@ enforce anything: read the pull request yourself before merging.
    Review thread starts for that commit and reads it from the shared repository.
 6. The review thread runs `bb thruline verdict <number> --commit <sha> --pass` (or `--blocking`) with
    `--findings "<text>"`. The plugin posts the findings as a comment on the issue or sub-issue.
-7. Blocking findings go back to the Build thread twice in a row. The third time, the card asks for you.
-   A clean commit or approving again restarts the count.
+7. Blocking findings go back to the Build thread. A second blocking review in a row goes to the Design
+   thread first (below). A third asks for you. A clean commit or approving again restarts the count.
 8. After a pass, the plugin tells the Build thread to push exactly that commit and open the pull request,
    with `Closes #N` and a summary of the review in its description. An issue without sub-issues moves
    to Your review once its pull request has that commit. Later changes go through steps 5 to 8 again;
    the card is back in Building meanwhile. A verdict for a commit that has been replaced asks for no push.
 
-A subtask thread asks the Lead with `bb thruline question`. The Lead replies with
-`bb thruline answer`, or `bb thruline escalate` to put the question in front of you. The plugin
-messages the Lead only when there is something for it to decide: a subtask that can start or a
+The plugin messages the Lead only when there is something for it to decide: a subtask that can start or a
 question.
 
 A card also asks for you when its Lead, Design, Build or Review thread fails or is gone, or is
-stalled: idle for 10 minutes while something is due from it.
+stalled: idle for 10 minutes while something is due from it. Waiting for the Lead's or the Design
+thread's answer is not stalling.
 
 GitHub is read every 15 seconds into a local copy, which the list and the background check use;
 unchanged answers do not count against the rate limit. Actions and agent commands ask GitHub first,
@@ -185,7 +214,7 @@ An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or
 subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved issues not yet started, which threads are
 tracked, which issues you dismissed, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
-questions and unsent messages, what was sent about each pull request and answered, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
+questions, what is with a Design thread and unsent messages, what was sent about each pull request and answered, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
 does not start them again.
 
 ## Not verified
@@ -195,6 +224,7 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - Starting worktree threads through `bb.sdk.threads.spawn`, reusing an issue's worktree, and the Approve
   buttons in the app.
 - Importing an issue on a live repository, and the REST reads of sub-issue parents and authors.
+- Consulting a Design thread, writing clarifications into a live issue and reviewing a commit again.
 - Sub-issues on a live repository. The GraphQL queries were run against GitHub on an issue without any.
 - The list page itself, including drag to reorder: only its logic is covered by tests.
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.

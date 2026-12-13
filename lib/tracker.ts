@@ -81,6 +81,39 @@ export const splitInstructions = ({ repo, id }: IssueRef): string =>
 /** The words that make a pull request close the issue. */
 export const closingKeyword = (id: string): string => `Closes #${id}`;
 
+// What Thruline writes into a design: clarifications, under one heading.
+
+export const CLARIFICATIONS = "## Clarifications";
+
+export interface Clarification {
+  /** YYYY-MM-DD. */
+  date: string;
+  question: string;
+  answer: string;
+}
+
+const HEADING = new RegExp(`^${CLARIFICATIONS}[ \\t]*\\r?$`, "m");
+const NEXT_SECTION = /^#{1,2} /m;
+
+/**
+ * The description with the clarification added to its section, the rest as it
+ * was, or null when it is there already.
+ */
+export function withClarification(body: string, { date, question, answer }: Clarification): string | null {
+  // Indented, so that nothing in the texts ends the list item or the section.
+  const indent = (text: string) => text.trim().split(/\r\n?|\n/).join("\n  ");
+  const said = `  **Question:** ${indent(question)}\n  **Answer:** ${indent(answer)}`;
+  if (body.replace(/\r\n?/g, "\n").includes(said)) return null;
+  const entry = `- ${date}\n${said}`;
+  const heading = HEADING.exec(body);
+  if (!heading) return [body.trimEnd(), CLARIFICATIONS, entry].filter(Boolean).join("\n\n");
+  const from = heading.index + heading[0].length;
+  const next = NEXT_SECTION.exec(body.slice(from));
+  const end = next ? from + next.index : body.length;
+  const rest = body.slice(end);
+  return `${body.slice(0, end).trimEnd()}\n\n${entry}${rest ? `\n\n${rest}` : ""}`;
+}
+
 // Which issues a pull request closes.
 
 // "Closes #1", "fixes: owner/repo#1" or "resolves https://github.com/owner/repo/issues/1".
@@ -485,5 +518,13 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     reads.invalidate(repo);
   }
 
-  return { list, view, create, setStage, comment, close };
+  async function clarify(repo: string, id: string, clarification: Clarification): Promise<void> {
+    const out = await run(["issue", "view", id, "--repo", repo, "--json", "body"]);
+    const body = withClarification((JSON.parse(out) as { body: string }).body, clarification);
+    if (body === null) return;
+    await run(["issue", "edit", id, "--repo", repo, `--body=${body}`]);
+    reads.invalidate(repo);
+  }
+
+  return { list, view, create, setStage, comment, clarify, close };
 }

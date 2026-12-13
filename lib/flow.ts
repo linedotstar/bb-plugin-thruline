@@ -16,7 +16,7 @@ import {
 import { createWorktrees } from "./worktree";
 import {
   attachedReviewRules, buildRules, designRules, findingsMessage, importedDesignRules, leadRules, passedMessage,
-  replacementRules, reviewComment, reviewRules, troubleMessage, type IssueRef,
+  replacementRules, rereviewMessage, reviewComment, reviewRules, troubleMessage, type Blocked, type IssueRef,
 } from "./roles";
 
 /** Blocking findings go back to the Build thread this many times in a row; the next ones need the user. */
@@ -37,6 +37,8 @@ interface BuildRow {
   parent: string | null;
   /** The commit last handed to review. Only one that passed may be pushed. */
   submitted: string | null;
+  /** Set once the Design thread was asked about blocking reviews, until a pass or an approval. */
+  checked: number;
 }
 
 interface ReviewRow {
@@ -51,6 +53,8 @@ interface ReviewRow {
   applied_at: number | null;
   /** Set once the card has reacted to the pull request having this commit. */
   opened: number;
+  /** Set when the design was clarified since, so a blocking review may be done again. */
+  clarified: number;
   created_at: number;
 }
 
@@ -263,6 +267,24 @@ export const MIGRATIONS = [
     held INTEGER NOT NULL,
     PRIMARY KEY (repo, issue)
   )`,
+  // What the Design thread is asked about an approved design (lib/consults.ts).
+  `CREATE TABLE consults (
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    parent TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    question TEXT,
+    askers TEXT NOT NULL,
+    findings TEXT,
+    escalated TEXT,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (repo, issue)
+  )`,
+  `ALTER TABLE questions ADD COLUMN text TEXT`,
+  `ALTER TABLE questions ADD COLUMN lead TEXT`,
+  `ALTER TABLE questions ADD COLUMN consulted INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE builds ADD COLUMN checked INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE reviews ADD COLUMN clarified INTEGER NOT NULL DEFAULT 0`,
 ];
 
 interface FlowDeps {
@@ -288,12 +310,20 @@ export interface LiveThread {
   updatedAt: number;
 }
 
-type Spawned = { role: "lead" | "design" | "build" | "review"; repo: string; issue: string; sha?: string };
+type Spawned = {
+  role: "lead" | "design" | "build" | "review";
+  repo: string;
+  issue: string;
+  sha?: string;
+  /** A Design thread started to answer about an approved design. */
+  consult?: true;
+};
 
 /** What the Lead's side (lib/lead.ts) needs from here. */
 export interface FlowContext extends Pick<FlowDeps, "bb" | "tracker" | "db" | "changed" | "allThreads"> {
   serial<T>(repo: string, id: string | "queue", work: () => Promise<T>): Promise<T>;
   buildRow(repo: string, id: string): BuildRow | undefined;
+  resetRounds(repo: string, id: string): void;
   reviewedPr(build: BuildRow, pr: PullRequest | undefined): boolean;
   spawn(
     projectId: string,
@@ -424,7 +454,7 @@ export function createFlow({
         if (
           // Threads started before issue IDs were text recorded a number.
           found.role === wanted.role && found.repo === wanted.repo && String(found.issue) === wanted.issue &&
-          found.sha === wanted.sha
+          found.sha === wanted.sha && found.consult === wanted.consult
         ) {
           return thread.id;
         }
@@ -517,6 +547,7 @@ export function createFlow({
       return false;
     }
     resetRounds(repo, id);
+    lead.consults.passed(repo, id);
     events.approved(repo, id);
     errors.delete(keyOf(repo, id));
     changed();
@@ -524,7 +555,8 @@ export function createFlow({
   }
 
   const lead = createLead({
-    bb, tracker, db, changed, allThreads, serial, buildRow, reviewedPr, spawn, send, linkThread, startBuild, stalled,
+    bb, tracker, db, changed, allThreads, serial, buildRow, resetRounds, reviewedPr, spawn, send, linkThread,
+    startBuild, stalled,
     blocker: (...args) => blocker(...args),
     leadExecution: async () => execution(await leader()),
   });
@@ -638,6 +670,7 @@ export function createFlow({
       current = lead.leadRow(repo, id)!;
     }
     resetRounds(repo, id);
+    lead.consults.passed(repo, id);
     events.approved(repo, id);
     await tracker.setStage(repo, id, "building");
     lead.saveLead(repo, id, { ...current, state: "started" });
@@ -718,7 +751,8 @@ export function createFlow({
   /** Acts on a recorded verdict. Left unapplied when this throws, so the next check retries. */
   async function apply({ repo, issue: id, sha }: ReviewRow, pr: PullRequest | undefined): Promise<void> {
     const review = reviewRow(repo, id, sha);
-    if (!review || review.applied_at !== null) return;
+    // No verdict: the review was opened again.
+    if (!review?.verdict || review.applied_at !== null) return;
     const build = buildRow(repo, id);
     const parent = build?.parent ?? null;
     const issue = await tracker.view(repo, id);
@@ -741,13 +775,25 @@ export function createFlow({
     const ref = { repo, id, parent };
     if (review.verdict === "pass") {
       resetRounds(repo, id);
+      lead.consults.passed(repo, id);
       const builder = pr?.head === sha ? null : await liveBuild(repo, id);
       if (builder) await send(builder.thread_id, passedMessage(ref, sha, review.findings ?? ""));
       return done(false);
     }
     if (parent === null && stage === "review") await tracker.setStage(repo, id, "building");
     const builder = await liveBuild(repo, id);
-    if (builder && sendBacks(repo, id) < MAX_SEND_BACKS) {
+    const rounds = sendBacks(repo, id);
+    // The second in a row may come from how the design reads.
+    if (builder && rounds === 1 && !builder.checked) {
+      const earlier = db
+        .prepare("SELECT sha, findings FROM reviews WHERE repo = ? AND issue = ? AND counted = 1")
+        .all(repo, id) as Blocked[];
+      const reviews = [...earlier, { sha, findings: review.findings ?? "" }];
+      await lead.consults.check({ repo, id, parent: parent ?? id }, builder, reviews, () => done(true));
+      await lead.flush();
+      return;
+    }
+    if (builder && rounds < MAX_SEND_BACKS) {
       await send(builder.thread_id, findingsMessage(ref, sha, review.findings ?? ""));
     }
     done(true);
@@ -835,7 +881,22 @@ export function createFlow({
       }
       if (!review.verdict) return `${short} is being reviewed. Wait for the result. Do not push it.`;
       if (review.verdict === "blocking") {
-        return `${short} had blocking findings, which are on the issue. Fix them in a new commit and submit that.`;
+        if (!review.clarified || review.applied_at === null) {
+          return `${short} had blocking findings, which are on the issue. Fix them in a new commit and submit that.`;
+        }
+        if (!(await allThreads()).some((thread) => thread.id === review.thread_id)) {
+          return `The design was clarified since ${short} was reviewed, but its Review thread is gone. Submit a new commit; an empty one is fine.`;
+        }
+        db.transaction(() => {
+          db.prepare(
+            `UPDATE reviews SET verdict = NULL, findings = NULL, commented = 0, applied_at = NULL, counted = 0,
+               opened = 0, clarified = 0, created_at = ? WHERE repo = ? AND issue = ? AND sha = ?`,
+          ).run(Date.now(), repo, id, commit);
+          lead.queueMessage(review.thread_id, rereviewMessage({ repo, id, parent }, commit));
+        })();
+        changed();
+        await lead.flush();
+        return `The design was clarified, so ${short} is being reviewed again. Wait for the result. Do not push it.`;
       }
       // Asked again, such as after a failed push.
       db.prepare("UPDATE reviews SET opened = 0 WHERE repo = ? AND issue = ? AND sha = ?").run(repo, id, commit);
@@ -1036,11 +1097,19 @@ export function createFlow({
     const error = errors.get(keyOf(repo, id)) ?? null;
     const build = buildRow(repo, id);
     if (!build || (stage !== "building" && stage !== "review")) return error;
+    const asks = lead.consults.pending(repo, id, live);
+    if (asks?.blocker) return asks.blocker;
     const builder = live.get(build.thread_id);
     const rounds = sendBacks(repo, id);
+    // While the Design thread has it, the user is not asked about what it decides.
+    const consulting = lead.consults.open(repo, id);
+    // Nor is a thread stalled while it waits for that, or for the Lead's answer.
+    const held = consulting || db
+      .prepare("SELECT 1 FROM questions WHERE repo = ? AND issue = ? AND thread_id = ?")
+      .get(repo, id, build.thread_id) !== undefined;
     if (stage === "building") {
       if (!builder) return "Build thread is gone";
-      if (rounds > MAX_SEND_BACKS) return `${rounds} blocking reviews`;
+      if (!consulting && rounds > MAX_SEND_BACKS) return `${rounds} blocking reviews`;
     }
     const open = pr && pr.state !== "merged" ? pr : undefined;
     // A fork is not something Thruline's Build thread pushes to, so the user has to look.
@@ -1060,7 +1129,7 @@ export function createFlow({
       if (heads > MAX_FAILING_HEADS) return `Checks failed on ${heads} commits`;
       if (events.botsHeld(repo, id)) return `Bot comments after ${MAX_BOT_ROUNDS} rounds`;
       const trouble = reviewedPr(build, open)
-        ? events.blocker(repo, id, open, builder, (since) => stalled(builder!, since))
+        ? events.blocker(repo, id, open, builder, (since) => !held && stalled(builder!, since))
         : null;
       if (trouble) return trouble;
     }
@@ -1069,7 +1138,7 @@ export function createFlow({
     const owed = !submitted ? (pr ? null : build.since)
       : review?.verdict === "blocking" || unpushed ? review!.applied_at
       : null;
-    if (stage === "building" && builder && owed !== null && stalled(builder, owed)) {
+    if (stage === "building" && builder && !held && owed !== null && stalled(builder, owed)) {
       return unpushed ? "Push stalled" : "Build stalled";
     }
     return error;

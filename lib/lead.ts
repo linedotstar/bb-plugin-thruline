@@ -5,6 +5,8 @@ import type { Stage } from "./board";
 import type { PullRequest } from "./codehost";
 import type { IssueData, SubIssue } from "./tracker";
 import type { FlowContext, LiveThread } from "./flow";
+import { createConsults } from "./consults";
+import { QUESTION } from "./labels";
 import { allCompleted, pickSubtask, waitingOn } from "./subtasks";
 import {
   answerMessage, checkMessage, nextMessage, questionMessage, reviseMessage, subDesignRules,
@@ -38,6 +40,11 @@ interface QuestionRow {
   thread_id: string;
   escalated: string | null;
   since: number;
+  text: string | null;
+  /** The Lead it was sent to. */
+  lead: string | null;
+  /** Set once it went to the Design thread. */
+  consulted: number;
 }
 
 export type DesignCheck = { result: "pass" } | { result: "changes-design" } | { result: "revise"; reason: string };
@@ -49,6 +56,8 @@ export interface SubtaskState {
   /** Why nothing is happening yet, when that needs nothing from the user. */
   waiting: string | null;
   blocker: string | null;
+  /** The thread a question or a wait on Design is about. */
+  asking: string | null;
 }
 
 export function createLead(context: FlowContext) {
@@ -162,6 +171,21 @@ export function createLead(context: FlowContext) {
     });
   }
 
+  /** The issue's Design threads, newest first. */
+  const designers = (repo: string, id: string) =>
+    (db
+      .prepare(
+        "SELECT thread_id FROM threads WHERE repo = ? AND issue = ? AND role = 'design' AND tracked = 1 ORDER BY updated_at DESC",
+      )
+      .all(repo, id) as Array<{ thread_id: string }>).map((row) => row.thread_id);
+
+  const consults = createConsults(context, {
+    leadThread: (repo, id) => leadRow(repo, id)?.thread_id,
+    designers,
+    queueMessage,
+    flush,
+  });
+
   /** Why the Lead cannot start this subtask now, or null. */
   function refusal(repo: string, issue: IssueData, id: string): string | null {
     if (issue.subIssues.length === 0) {
@@ -227,14 +251,6 @@ export function createLead(context: FlowContext) {
       return started ? `Started the build of #${id}.` : `#${id} already has a Build thread.`;
     });
   }
-
-  /** The issue's Design threads, newest first. */
-  const designers = (repo: string, id: string) =>
-    (db
-      .prepare(
-        "SELECT thread_id FROM threads WHERE repo = ? AND issue = ? AND role = 'design' AND tracked = 1 ORDER BY updated_at DESC",
-      )
-      .all(repo, id) as Array<{ thread_id: string }>).map((row) => row.thread_id);
 
   /** `bb thruline ready` from a subtask's Design thread. Returns null for any other thread. */
   async function designReady(threadId: string, repo: string, id: string): Promise<string | null> {
@@ -360,14 +376,18 @@ export function createLead(context: FlowContext) {
     const parent = context.buildRow(repo, id)?.parent ?? subtaskRow(repo, id)?.parent ?? id;
     const lead = await liveLead(repo, parent);
     if (!lead) throw new Error(`#${id} has no Lead to ask. Ask the user here.`);
-    db.transaction(() => {
-      db.prepare(
-        `INSERT OR REPLACE INTO questions (repo, issue, thread_id, parent, escalated, since)
-         VALUES (?, ?, ?, ?, NULL, ?)`,
-      ).run(repo, id, threadId, parent, Date.now());
-      queueMessage(lead.thread_id, questionMessage(id, role, text));
-    })();
-    changed();
+    const sent = questions(repo, id).some((row) =>
+      row.thread_id === threadId && row.text === text && row.lead === lead.thread_id);
+    if (!sent) {
+      db.transaction(() => {
+        db.prepare(
+          `INSERT OR REPLACE INTO questions (repo, issue, thread_id, parent, escalated, since, text, lead, consulted)
+           VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 0)`,
+        ).run(repo, id, threadId, parent, Date.now(), text, lead.thread_id);
+        queueMessage(lead.thread_id, questionMessage(id, role, text));
+      })();
+      changed();
+    }
     await flush();
     return "Sent to the Lead. Wait for the answer.";
   }
@@ -382,8 +402,21 @@ export function createLead(context: FlowContext) {
     return { lead, rows };
   }
 
-  async function answer(threadId: string, id: string, text: string): Promise<string> {
+  /** The questions the Lead may still settle: not those a live Design thread has. */
+  async function own(threadId: string, id: string) {
     const { lead, rows } = asked(threadId, id);
+    const consult = consults.consultRow(lead.repo, id);
+    const reachable = consult !== undefined && (await alive(consult.thread_id));
+    const mine = reachable ? rows.filter((row) => !row.consulted) : rows;
+    if (mine.length === 0) throw new Error(`#${id} is with the Design thread. Wait for it.`);
+    return { lead, rows: mine, abandoned: !reachable && consult !== undefined && consult.findings === null };
+  }
+
+  /** From the Lead, or from a Design thread clarifying the design. */
+  async function answer(threadId: string, id: string, text: string, onParent = false): Promise<string> {
+    if (!leadBy(threadId)) return consults.answer(threadId, id, text, onParent);
+    if (onParent) throw new Error("Only a Design thread writes into the design.");
+    const { lead, rows, abandoned } = await own(threadId, id);
     db.transaction(() => {
       for (const row of rows) {
         queueMessage(row.thread_id, answerMessage(id, text));
@@ -391,6 +424,7 @@ export function createLead(context: FlowContext) {
           lead.repo, id, row.thread_id,
         );
       }
+      if (abandoned) db.prepare("DELETE FROM consults WHERE repo = ? AND issue = ?").run(lead.repo, id);
     })();
     changed();
     await flush();
@@ -398,16 +432,36 @@ export function createLead(context: FlowContext) {
   }
 
   async function escalate(threadId: string, id: string, text: string): Promise<string> {
-    const { lead } = asked(threadId, id);
-    db.prepare("UPDATE questions SET escalated = ? WHERE repo = ? AND issue = ? AND parent = ?").run(
-      text, lead.repo, id, lead.issue,
-    );
+    if (!leadBy(threadId)) return consults.escalate(threadId, id, text);
+    const { lead, rows } = await own(threadId, id);
+    for (const row of rows) {
+      db.prepare("UPDATE questions SET escalated = ? WHERE repo = ? AND issue = ? AND thread_id = ?").run(
+        text, lead.repo, id, row.thread_id,
+      );
+    }
     changed();
     return "The user is shown that a question waits here. Ask it in this thread.";
   }
 
-  const escalated = (repo: string, id: string) =>
-    questions(repo, id).some((row) => row.escalated !== null) ? "Question for you" : null;
+  /** The Lead passes a question about the design on to the Design thread. */
+  async function consult(threadId: string, id: string, text: string): Promise<string> {
+    const { lead } = asked(threadId, id);
+    const { repo, issue: parent, project_id } = lead;
+    const reply = await serial(repo, parent, () => {
+      const { rows } = asked(threadId, id);
+      return consults.ask(
+        { repo, id, parent },
+        project_id,
+        text,
+        rows.map((row) => row.thread_id),
+        rows.some((row) => !row.consulted),
+      );
+    });
+    await flush();
+    return reply;
+  }
+
+  const escalated = (repo: string, id: string) => questions(repo, id).some((row) => row.escalated !== null);
 
   /** Why the issue as a whole needs the user because of its Lead or its questions, or null. */
   function blocker(repo: string, issue: IssueData, live: ReadonlyMap<string, LiveThread>): string | null {
@@ -423,10 +477,11 @@ export function createLead(context: FlowContext) {
     }
     const asks = db.prepare("SELECT * FROM questions WHERE repo = ? AND parent = ?").all(repo, issue.id) as QuestionRow[];
     // Questions about a subtask show on its own row.
-    if (escalated(repo, issue.id)) return "Question for you";
+    if (escalated(repo, issue.id)) return QUESTION;
     const owed = [
       ...(stage === "building" && wanted(repo, issue) !== null ? [lead.since] : []),
-      ...asks.filter((row) => row.escalated === null).map((row) => row.since),
+      // One that went to the Design thread is not the Lead's to answer.
+      ...asks.filter((row) => row.escalated === null && !row.consulted).map((row) => row.since),
     ];
     return thread && owed.length > 0 && context.stalled(thread, Math.min(...owed)) ? "Lead stalled" : null;
   }
@@ -439,38 +494,45 @@ export function createLead(context: FlowContext) {
     live: ReadonlyMap<string, LiveThread>,
   ): SubtaskState {
     const { id, title: name } = sub;
-    const state = { id, name, waiting: null, blocker: null };
+    const state = { id, name, waiting: null, blocker: null, asking: null };
     if (sub.state !== "open") return { ...state, stage: "done" };
     if (!sub.local) return { ...state, stage: "building", waiting: waitingOn(sub) };
     // Until approved it is shown like a design waiting in Ready.
     if (!isApproved(repo, id, parent)) return { ...state, stage: "ready" };
-    const asks = escalated(repo, id);
+    const pending = consults.pending(repo, id, live);
+    const asking = pending?.asking ?? null;
     const build = context.buildRow(repo, id);
     if (build) {
       const stage = context.reviewedPr(build, pr) ? "review" : "building";
-      return { ...state, stage, blocker: asks ?? context.blocker(repo, id, stage, pr, live) };
+      return { ...state, stage, asking, blocker: context.blocker(repo, id, stage, pr, live), waiting: pending?.waiting ?? null };
     }
     const row = subtaskRow(repo, id);
     if (row?.design && row.design !== "approved") {
       const stage = "talking";
-      if (asks) return { ...state, stage, blocker: asks };
+      if (pending?.blocker) return { ...state, stage, asking, blocker: pending.blocker };
       if (row.design === "ask") return { ...state, stage, blocker: "Design change needs your approval" };
+      if (pending) return { ...state, stage, asking, waiting: pending.waiting };
       const designer = live.get(row.design_thread!);
       if (row.design === "writing") {
         if (!designer) return { ...state, stage, blocker: "Design thread is gone" };
-        if (context.stalled(designer, row.since)) return { ...state, stage, blocker: "Design stalled" };
+        // Waiting for an answer is not stalling.
+        const unanswered = questions(repo, id).length > 0;
+        if (!unanswered && context.stalled(designer, row.since)) return { ...state, stage, blocker: "Design stalled" };
+        return { ...state, stage };
       }
-      if (row.design === "writing") return { ...state, stage };
       const checker = designers(repo, parent).map((designer) => live.get(designer)).find((thread) => thread !== undefined);
       // The user can approve the design when the check will not come.
       if (!checker || context.stalled(checker, row.since)) return { ...state, stage, blocker: "Design check stalled" };
       return { ...state, stage, waiting: "Checking design" };
     }
-    return { ...state, stage: "building", blocker: asks, waiting: waitingOn(sub) ?? "Not started" };
+    return {
+      ...state, stage: "building", asking, blocker: pending?.blocker ?? null,
+      waiting: pending?.waiting ?? waitingOn(sub) ?? "Not started",
+    };
   }
 
   return {
     leadRow, liveLead, saveLead, approveSubtasks, wanted, queueMessage, flush, request, designReady, designChecked,
-    approveSubtask, tick, question, answer, escalate, blocker, subtaskState, designers,
+    approveSubtask, tick, question, answer, escalate, consult, blocker, subtaskState, designers, consults,
   };
 }

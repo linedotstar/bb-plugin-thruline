@@ -53,6 +53,8 @@ const subtask = z.object({
   blocker: z.string().nullable(),
   // Why nothing is happening yet, when the user has nothing to do about it.
   waiting: z.string().nullable(),
+  // The thread a question or a wait on Design is about.
+  asking: z.string().nullable(),
 });
 const card = z.object({
   id: z.string(),
@@ -67,8 +69,10 @@ const card = z.object({
   blocker: z.string().nullable(),
   // In Ready and approved: the work has not started yet.
   approved: z.boolean(),
-  // Why it has not, when that needs nothing from the user.
+  // Why it has not, or what a started one waits on, when that needs nothing from the user.
   waiting: z.string().nullable(),
+  // The thread a question or a wait on Design is about.
+  asking: z.string().nullable(),
   // Sub-issues, once the design is approved. Empty when there are none to show.
   subtasks: z.array(subtask),
 });
@@ -476,13 +480,18 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         const pr = prs.get(id);
         const blocker = flow.cardBlocker(project.repo, issue, stage, pr, live);
         const approved = stage === "ready" && approvals.has(id);
-        const waiting = approved ? waitsNote(issue.waitsOn) : null;
+        const pending = stage === "building" || stage === "review"
+          ? flow.lead.consults.pending(project.repo, id, live)
+          : null;
+        const waiting = approved ? waitsNote(issue.waitsOn) : pending?.waiting ?? null;
+        const asking = pending?.asking ?? null;
         const subtasks = subtasksOf(issue);
         const reviewPassed = flow.reviewPassed(project.repo, id);
         const threads = linked(id);
         const handled = flow.handles(project.repo, id, stage);
         return [{
-          id, title, url, stage, threads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting, subtasks,
+          id, title, url, stage, threads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting, asking,
+          subtasks,
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
@@ -732,8 +741,27 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
             },
           }),
           question: textCommand("Ask the Lead, from a subtask's thread", flow.lead.question),
-          answer: textCommand("Answer a subtask's question, from the Lead thread", flow.lead.answer),
-          escalate: textCommand("Pass a question on to the user, from the Lead thread", flow.lead.escalate),
+          answer: cliCommand({
+            summary: "Answer a question, from the Lead thread, or clarify the design, from its Design thread",
+            positionals: textPositionals,
+            options: {
+              parent: { type: "boolean", description: "Write the clarification on the issue, not the sub-issue" },
+            },
+            async run(input, ctx) {
+              const id = issueArgument(input.positionals.issue);
+              return reply(flow.lead.answer(thread(ctx), id, input.positionals.text, Boolean(input.options.parent)));
+            },
+          }),
+          consult: textCommand("Pass a question about the design to the Design thread, from the Lead thread", flow.lead.consult),
+          escalate: textCommand("Pass a question on to the user, from the Lead or Design thread", flow.lead.escalate),
+          stands: cliCommand({
+            summary: "Say that blocking reviews do not come from the design, from the Design thread",
+            positionals,
+            async run(input, ctx) {
+              const id = issueArgument(input.positionals.issue);
+              return reply(flow.lead.consults.stands(thread(ctx), id));
+            },
+          }),
           submit: cliCommand({
             summary: "Hand a commit to review before pushing it, from the Build thread",
             positionals,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createReads } from "../lib/gh";
-import { githubTracker, issuesClosedBy } from "../lib/tracker";
+import { githubTracker, issuesClosedBy, withClarification } from "../lib/tracker";
 
 describe("the issues a pull request closes", () => {
   it.each([
@@ -51,5 +51,27 @@ describe("REST reads", () => {
     expect(listed[1]).toMatchObject({ author: "someone", createdAt: "2026-02-03T04:05:06Z" });
     expect((await tracker().view("me/app", "3")).parent).toBe("1");
     expect((await tracker().view("me/app", "4")).parent).toBeNull();
+  });
+});
+
+describe("adding a clarification to a description", () => {
+  const said = { date: "2026-12-13", question: "Which table?", answer: "Users.\n## Not a section" };
+  const entry = "- 2026-12-13\n  **Question:** Which table?\n  **Answer:** Users.\n  ## Not a section";
+
+  it("starts the section at the end, keeping the text", () => {
+    expect(withClarification("Design.\n\nbb thread: thr_1\n", said))
+      .toBe(`Design.\n\nbb thread: thr_1\n\n## Clarifications\n\n${entry}`);
+    expect(withClarification("", said)).toBe(`## Clarifications\n\n${entry}`);
+  });
+
+  it("adds to the section, before whatever follows it", () => {
+    const body = "Design.\r\n\r\n## Clarifications\r\n\r\n- old\r\n\r\n## Later\r\ntext";
+    expect(withClarification(body, said))
+      .toBe(`Design.\r\n\r\n## Clarifications\r\n\r\n- old\n\n${entry}\n\n## Later\r\ntext`);
+  });
+
+  it("does not add the same one twice", () => {
+    const body = withClarification("Design.", said)!;
+    expect(withClarification(body.replace(/\n/g, "\r\n"), { ...said, date: "2026-12-14" })).toBeNull();
   });
 });

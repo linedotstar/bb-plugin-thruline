@@ -1,6 +1,7 @@
 // The flow drawn under each open row: its steps, where each stands and what it opens.
 import type { Role, ThreadState } from "./board";
-import { subtaskNeed, type IssueRow, type ListThread, type Subtask } from "./list";
+import { QUESTION, WAITING_ON_DESIGN } from "./labels";
+import { askingAbout, subtaskNeed, type IssueRow, type ListThread, type Subtask } from "./list";
 
 export type StepKind = "issue" | "design" | "lead" | "build" | "review" | "pr" | "prs";
 export type StepState = "done" | "working" | "waiting" | "blocked" | "pending" | "unneeded";
@@ -29,7 +30,6 @@ function following(threads: ListThread[], role: Role) {
   return { latest: own[0], waiting: find("waiting"), failed: find("failed"), working: find("working") };
 }
 
-const QUESTION = "Question for you";
 const isReviewBlocker = (blocker: string) => /^Review|^Fork PR|^Unreviewed|blocking reviews$/.test(blocker);
 const isDesignBlocker = (blocker: string) => blocker.startsWith("Design");
 
@@ -41,24 +41,30 @@ function brief(label: string, blocker: string): string {
   return blocker.replace(new RegExp(`^${label} (thread )?(is )?`), "").replace(/: .*$/, "");
 }
 
+/** What a blocker's step opens: the thread asking, when it is about a question. */
+const opening = (blocker: string | null, asking: string | null | undefined, otherwise: ListThread | undefined) => {
+  const asked = askingAbout(blocker, asking);
+  return asked ? { kind: "thread" as const, threadId: asked } : toThread(otherwise);
+};
+
 /** What needs the user on a step: a waiting thread, then a failed one or a blocker. */
 function problem(
   label: string,
   waiting: ListThread | undefined,
   failed: ListThread | undefined,
   blocker: string | null,
-  opens: ListThread | undefined,
+  opens: Target | null,
 ): Standing | null {
   if (waiting) return { state: "waiting", note: "waiting on you", target: toThread(waiting) };
-  if (blocker === QUESTION) return { state: "waiting", note: "question", target: toThread(opens) };
+  if (blocker === QUESTION) return { state: "waiting", note: "question", target: opens };
   if (failed) return { state: "blocked", note: "failed", target: toThread(failed) };
-  return blocker ? { state: "blocked", note: brief(label, blocker), target: toThread(opens) } : null;
+  return blocker ? { state: "blocked", note: brief(label, blocker), target: opens } : null;
 }
 
 /** The Design step of a row or sub-issue whose design is still being written. */
 function designing(threads: ListThread[], blocker: string | null, note: string | null): Standing {
   const found = following(threads, "design");
-  const needs = problem("Design", found.waiting, found.failed, blocker, found.latest);
+  const needs = problem("Design", found.waiting, found.failed, blocker, toThread(found.latest));
   if (needs) return needs;
   if (found.working) return { state: "working", note: note ?? "working", target: toThread(found.working) };
   return { state: "pending", note: note ?? (found.latest ? "idle" : "pending"), target: toThread(found.latest) };
@@ -69,6 +75,19 @@ const awaitingApproval = (threads: ListThread[]): Standing =>
 
 const approved = (threads: ListThread[]): Standing =>
   ({ state: "done", note: "approved", target: toThread(following(threads, "design").latest) });
+
+/**
+ * The Design step of approved work that is with the Design thread again, or
+ * null. `threads` are those of the row or sub-issue and of its issue.
+ */
+function consulted(work: Pick<Subtask, "blocker" | "waiting" | "asking">, threads: ListThread[]): Standing | null {
+  const { blocker, waiting, asking } = work;
+  const target: Target | null = asking ? { kind: "thread", threadId: asking } : null;
+  if (blocker && isDesignBlocker(blocker)) return { state: "blocked", note: brief("Design", blocker), target };
+  if (!asking || waiting !== WAITING_ON_DESIGN) return null;
+  const busy = threads.some((thread) => thread.threadId === asking && thread.state === "working");
+  return { state: busy ? "working" : "pending", note: "clarifying", target };
+}
 
 /**
  * The Build step. `leads` are the Lead threads, and `ownsLead` is set when the
@@ -90,7 +109,7 @@ function building(
     found.waiting ?? (ownsLead ? lead.waiting : undefined),
     found.failed ?? (ownsLead ? lead.failed : undefined),
     blocker,
-    blocker === QUESTION || blocker?.startsWith("Lead") ? lead.latest : found.latest,
+    opening(blocker, work.asking, blocker === QUESTION || blocker?.startsWith("Lead") ? lead.latest : found.latest),
   );
   if (needs) return needs;
   if (found.working) return { state: "working", note: "working", target: toThread(found.working) };
@@ -105,7 +124,7 @@ function reviewing(work: Subtask): Standing {
   const target = toThread(found.latest);
   if (work.pr?.state === "merged") return { state: "done", note: "done", target };
   const blocker = work.blocker && isReviewBlocker(work.blocker) ? work.blocker : null;
-  const needs = problem("Review", found.waiting, found.failed, blocker, found.latest);
+  const needs = problem("Review", found.waiting, found.failed, blocker, toThread(found.latest));
   if (needs) return needs;
   if (found.working) return { state: "working", note: "working", target: toThread(found.working) };
   return work.stage === "review" || work.reviewPassed
@@ -151,8 +170,8 @@ export function rowSteps(row: IssueRow): Step[] {
     !threads.some((thread) => thread.role === "lead") && !(blocker && /^Lead|^Question/.test(blocker));
   const design: Standing = row.stage === "talking" ? designing(threads, null, null)
     : row.stage === "ready" && !row.approved ? awaitingApproval(threads)
-    : byHand ? { ...approved(threads), state: "unneeded", note: "not needed" }
-    : approved(threads);
+    : consulted(work, threads) ?? (byHand ? { ...approved(threads), state: "unneeded", note: "not needed" }
+    : approved(threads));
   const start = [step("issue", "Issue", { state: "done", note: "open", target: issue }), step("design", "Design", design)];
 
   if (!split) {
@@ -173,7 +192,8 @@ export function rowSteps(row: IssueRow): Step[] {
   const all = merged === row.subtasks.length;
   const lead = following(row.threads, "lead");
   const target = toThread(lead.latest);
-  const leading: Standing = problem("Lead", lead.waiting, lead.failed, row.blocker, lead.latest) ??
+  const opens = opening(row.blocker, row.asking, lead.latest);
+  const leading: Standing = problem("Lead", lead.waiting, lead.failed, row.blocker, opens) ??
     (all ? { state: "done", note: "done", target }
       : lead.working ? { state: "working", note: "working", target: toThread(lead.working) }
       : { state: "pending", note: row.waiting ?? (row.approved ? "starting" : lead.latest ? "idle" : "pending"), target });
@@ -214,9 +234,10 @@ export function subtaskSteps(row: IssueRow, work: Subtask): Step[] {
   const design: Standing = talking
     ? blocker === "Design change needs your approval"
       ? awaitingApproval(threads)
-      : designing(threads, blocker, waiting)
+      // Without `asking` the blocker is about the subtask's own design.
+      : (work.asking ? consulted(work, [...threads, ...row.threads]) : null) ?? designing(threads, blocker, waiting)
     : stage === "ready" ? awaitingApproval(threads)
-    : approved(threads);
+    : consulted(work, [...threads, ...row.threads]) ?? approved(threads);
   const build = building(work, {
     // While the design is being written, its blockers and notes belong to Design.
     blocker: talking || (blocker && (isReviewBlocker(blocker) || isDesignBlocker(blocker))) ? null : blocker,
