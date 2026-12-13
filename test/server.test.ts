@@ -90,7 +90,9 @@ async function setup(issues: FakeIssue[] = [], prs: object[] = [], extra: Return
   const call = <T = any>(method: string, input: unknown = null) =>
     harness.behavior.callRpc(method, input) as Promise<T>;
   const board = (refresh?: boolean) => call("board", { projectId: "proj_1", refresh });
-  return { gh, call, board, harness, state, poll };
+  const cli = (threadId: string, ...argv: string[]) =>
+    harness.behavior.runCli(argv, { threadId, projectId: threads.find((t) => t.id === threadId)?.projectId });
+  return { gh, call, board, cli, harness, state, poll };
 }
 
 const open = (number: number, labels: string[] = []): FakeIssue => ({
@@ -186,6 +188,144 @@ describe("promote and attach", () => {
     const { gh, call } = await setup();
     await expect(call("promote", { threadId: "thr_1", projectId: "proj_1", title: "x", body: "" })).rejects.toThrow("Track this thread");
     expect(gh.issues).toHaveLength(0);
+  });
+});
+
+describe("filing and attaching from a thread", () => {
+  it("files an issue from an untracked thread, which becomes its Design thread", async () => {
+    const { gh, cli, call, board } = await setup();
+    const result = await cli("thr_1", "new", "--title", " Dark mode ", "--body", "- Use the system setting.");
+    expect(result).toMatchObject({ exitCode: 0 });
+    expect(result.stdout).toContain("Created #1 in me/app, and linked this thread");
+    expect(result.stdout).toContain("You are the Design thread for me/app#1.");
+    expect(gh.issues[0]).toMatchObject({ title: "Dark mode", labels: ["thruline:talking"] });
+    expect(gh.issues[0]!.body).toMatch(/^- Use the system setting\.\n\nbb thread: thr_1\n/);
+    const listed = await board();
+    expect(listed.inbox).toEqual([]);
+    expect(listed.issues).toEqual([]);
+    expect(listed.cards).toMatchObject([{ id: "1", stage: "talking", threads: [{ threadId: "thr_1", role: "design" }, { threadId: "thr_2" }] }]);
+    expect((await call("tracked")).threads).toEqual([{ threadId: "thr_1", boardId: "proj_1" }]);
+  });
+
+  it("files an issue from a tracked thread, which leaves the Inbox", async () => {
+    const { cli, call, board } = await setup();
+    await call("track", { threadId: "thr_1" });
+    expect((await cli("thr_1", "new", "--title", "Dark mode")).exitCode).toBe(0);
+    const listed = await board();
+    expect(listed.inbox).toEqual([]);
+    expect(listed.cards).toHaveLength(1);
+  });
+
+  it.each(["thr_1", "thr_2", "thr_4"])("leaves a follow-up from %s unlinked, its thread being linked", async (from) => {
+    const grandchild = makeThreadResponse({ id: "thr_4", projectId: "proj_1", parentThreadId: "thr_2" });
+    const { gh, cli, call, board } = await setup([], [], [grandchild]);
+    await cli("thr_1", "new", "--title", "Dark mode");
+    const result = await cli(from, "new", "--title", "Follow-up", "--body", "Later.");
+    expect(result.stdout).toBe("Created #2 in me/app. It was left unlinked because this thread already belongs to #1.");
+    expect(gh.issues[1]).toMatchObject({ labels: [], body: "Later.", comments: [] });
+    const listed = await board();
+    expect(listed.issues).toMatchObject([{ id: "2" }]);
+    expect(listed.cards).toMatchObject([{ id: "1" }]);
+    expect((await call("tracked")).threads).toEqual([{ threadId: "thr_1", boardId: "proj_1" }]);
+  });
+
+  it("refuses what cannot be filed", async () => {
+    const { gh, cli, harness } = await setup();
+    expect((await cli("thr_1", "new")).stderr).toContain("--title");
+    expect((await cli("thr_1", "new", "--title", "x".repeat(201))).stderr).toContain("under 200");
+    expect((await cli("thr_1", "new", "--title", "x", "--body", "x".repeat(60_001))).stderr).toContain("under 60000");
+    expect((await cli("thr_3", "new", "--title", "x")).stderr).toContain("GitHub repository");
+    expect((await harness.behavior.runCli(["new", "--title", "x"], { projectId: "proj_1" })).stderr).toContain("from a thread");
+    expect((await harness.behavior.runCli(["attach", "1"], { projectId: "proj_1" })).stderr).toContain("from a thread");
+    expect(gh.issues).toHaveLength(0);
+  });
+
+  it("attaches a thread, tracking it, and changes nothing the second time", async () => {
+    const { gh, cli, board } = await setup([open(1)]);
+    const result = await cli("thr_1", "attach", "#1");
+    expect(result.stdout).toContain("Linked this thread as the Design thread of #1.\nYou are the Design thread for me/app#1.");
+    expect(gh.issues[0]!.labels).toEqual(["thruline:talking"]);
+    expect(gh.issues[0]!.comments).toHaveLength(1);
+    expect(gh.issues[0]!.comments[0]).toContain("bb thread: thr_1");
+    expect((await board()).cards[0].threads).toMatchObject([{ threadId: "thr_1", role: "design" }, { threadId: "thr_2" }]);
+
+    const again = await cli("thr_1", "attach", "1");
+    expect(again.exitCode).toBe(0);
+    expect(again.stdout).toContain("already the Design thread of #1");
+    expect(gh.issues[0]!.comments).toHaveLength(1);
+  });
+
+  it("keeps the role of a thread already linked to the issue", async () => {
+    const { cli, call } = await setup([open(1)]);
+    await call("track", { threadId: "thr_1" });
+    await call("attach", { threadId: "thr_1", projectId: "proj_1", id: "1", role: "build" });
+    const result = await cli("thr_1", "attach", "1");
+    expect(result.stdout).toBe("This thread is already linked to #1 as its build thread. Nothing changed.");
+  });
+
+  it("lets a child of a linked thread attach", async () => {
+    const { cli, board } = await setup([open(1), open(2)]);
+    await cli("thr_1", "attach", "1");
+    expect((await cli("thr_2", "attach", "2")).exitCode).toBe(0);
+    const { cards } = await board();
+    expect(cards).toMatchObject([
+      { id: "1", threads: [{ threadId: "thr_1" }] },
+      { id: "2", threads: [{ threadId: "thr_2", role: "design" }] },
+    ]);
+  });
+
+  it("refuses a second issue, naming the first", async () => {
+    const { gh, cli } = await setup([open(1), open(2)]);
+    await cli("thr_1", "attach", "1");
+    const result = await cli("thr_1", "attach", "2");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("already linked to #1");
+    expect(gh.issues[1]!.comments).toEqual([]);
+  });
+
+  it.each([
+    ["a closed issue", [{ ...open(1), state: "CLOSED" as const }], "#1 is closed"],
+    ["an issue in Building", [open(1, ["thruline:building"])], "#1 is in Building. To link this thread, use Attach in the Thruline Inbox."],
+    ["an issue in Your review", [open(1, ["thruline:review"])], "#1 is in Your review. To link this thread, use Attach"],
+  ])("refuses %s, leaving the thread untracked", async (_, issues, says) => {
+    const { gh, cli, call } = await setup(issues);
+    const result = await cli("thr_1", "attach", "1");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain(says);
+    expect(gh.issues[0]!.comments).toEqual([]);
+    expect((await call("tracked")).threads).toEqual([]);
+  });
+
+  it("refuses a sub-issue", async () => {
+    const { gh, cli } = await setup([open(1, ["thruline:talking"]), { ...open(2), parent: 1 } as FakeIssue]);
+    const result = await cli("thr_1", "attach", "2");
+    expect(result.stderr).toContain("#2 is a sub-issue of #1");
+    expect(gh.issues[1]!.comments).toEqual([]);
+  });
+
+  it("tells threads with no issue how to file one", async () => {
+    const { cli, harness } = await setup([open(1)]);
+    const told = async (id: string, gitRemoteUrl: string | null = project.gitRemoteUrl, pluginId: string | null = null) => {
+      const configured = await harness.behavior.resolveAgentConfiguration({
+        pluginMetadata: {},
+        thread: { id, title: null, parentThreadId: null, sourceThreadId: null },
+        project: { id: "proj_1", kind: "standard", name: "app", gitRemoteUrl },
+        environment: null,
+        host: null,
+        provider: { id: "claude-code", model: "m", capabilities: { supportsNativeUserQuestion: true } },
+        origin: { kind: null, pluginId },
+      });
+      expect([configured.tools, configured.skills]).toEqual([[], []]);
+      return configured.instructions;
+    };
+    expect(await told("thr_1")).toContain("bb thruline new --title");
+    expect(await told("thr_1")).toContain("bb thruline attach <number>");
+    expect(await told("thr_1", null)).toBeNull();
+    expect(await told("thr_1", "https://gitlab.com/me/app.git")).toBeNull();
+    expect(await told("thr_1", project.gitRemoteUrl, "side-chat")).toBeNull();
+    expect(await told("thr_1", project.gitRemoteUrl, "thruline")).toBeNull();
+    await cli("thr_1", "attach", "1");
+    expect(await told("thr_1")).toBeNull();
   });
 });
 
