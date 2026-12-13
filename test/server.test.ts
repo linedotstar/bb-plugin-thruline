@@ -226,6 +226,14 @@ describe("GitHub projects", () => {
     expect(listed(cards, NO_PROJECT)).toEqual([["No project", ["2"]]]);
   });
 
+  it("reads every page of an issue's projects", async () => {
+    const many = Array.from({ length: 125 }, (_, i) => ({ id: `PVT_${i}`, title: `Project ${i}` }));
+    const { board, gh } = await setup([inProjects(1, ...many)]);
+    expect((await board()).cards[0].projects).toEqual(many);
+    // The list, then 100 more, then the last 5.
+    expect(projectReads(gh.calls)).toBe(3);
+  });
+
   it("keeps projects with the same name apart", async () => {
     const { board } = await setup([inProjects(1, reporting), inProjects(2, { id: "PVT_twin", title: "Reporting" })]);
     expect(listed((await board()).cards)).toEqual([["Reporting", ["1"]], ["Reporting", ["2"]]]);

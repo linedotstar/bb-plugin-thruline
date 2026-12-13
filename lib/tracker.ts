@@ -195,9 +195,12 @@ function projectsError(error: unknown): string {
 }
 
 interface RawProjectItems {
-  number: number;
-  projectItems: { nodes: Array<{ project: (GithubProject & { closed: boolean }) | null } | null> };
+  pageInfo: { hasNextPage: boolean; endCursor: string };
+  nodes: Array<{ project: (GithubProject & { closed: boolean }) | null } | null>;
 }
+
+const projectItems = (size: number, after = "") =>
+  `projectItems(first: ${size}, includeArchived: false${after}) { pageInfo { hasNextPage endCursor } nodes { project { id title closed } } }`;
 
 // Reading. `gh issue` has no fields for sub-issues, so GraphQL and REST are used.
 
@@ -544,24 +547,45 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
 
   const view = async (repo: string, id: string): Promise<IssueData> => (await load(repo, id)).issue;
 
+  /** The pages of an issue's projects after the first. */
+  async function moreProjectItems(repo: string, number: number, first: RawProjectItems) {
+    const nodes = [...first.nodes];
+    let { pageInfo } = first;
+    while (pageInfo.hasNextPage) {
+      const found: { issue: { projectItems: RawProjectItems } } = await query(
+        repo,
+        `query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: $owner, name: $name) {
+          issue(number: $number) { ${projectItems(100, ", after: $cursor")} } } }`,
+        ["-F", `number=${number}`, "-f", `cursor=${pageInfo.endCursor}`],
+      );
+      nodes.push(...found.issue.projectItems.nodes);
+      pageInfo = found.issue.projectItems.pageInfo;
+    }
+    return nodes;
+  }
+
   async function readProjects(repo: string, limit: number): Promise<IssueProjects["byIssue"]> {
     const byIssue: IssueProjects["byIssue"] = {};
     let cursor: string | null = null;
     let read = 0;
     do {
       const size = Math.min(100, limit - read);
-      const page: { issues: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawProjectItems[] } } =
-        await query(
+      const page: {
+        issues: {
+          pageInfo: { hasNextPage: boolean; endCursor: string };
+          nodes: Array<{ number: number; projectItems: RawProjectItems }>;
+        };
+      } = await query(
           repo,
           `query($owner: String!, $name: String!, $size: Int!, $cursor: String) { repository(owner: $owner, name: $name) {
             issues(first: $size, after: $cursor, states: [OPEN], orderBy: { field: CREATED_AT, direction: DESC }) {
               pageInfo { hasNextPage endCursor }
-              nodes { number projectItems(first: 20, includeArchived: false) { nodes { project { id title closed } } } }
+              nodes { number ${projectItems(20)} }
             } } }`,
           ["-F", `size=${size}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])],
         );
-      for (const { number, projectItems } of page.issues.nodes) {
-        const found = projectItems.nodes.flatMap((item) =>
+      for (const { number, projectItems: first } of page.issues.nodes) {
+        const found = (await moreProjectItems(repo, number, first)).flatMap((item) =>
           item?.project && !item.project.closed ? [{ id: item.project.id, title: item.project.title }] : []);
         if (found.length > 0) byIssue[String(number)] = found;
       }
