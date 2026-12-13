@@ -232,12 +232,20 @@ export const MIGRATIONS = [
     issue TEXT NOT NULL,
     PRIMARY KEY (repo, issue)
   )`,
+  // REST responses, to revalidate with their ETags (lib/store.ts).
+  `CREATE TABLE responses (
+    path TEXT PRIMARY KEY,
+    etag TEXT NOT NULL,
+    body TEXT NOT NULL
+  )`,
 ];
 
 interface FlowDeps {
   bb: BbPluginApi;
   tracker: ReturnType<typeof githubTracker>;
   codeHost: ReturnType<typeof githubCodeHost>;
+  /** The repository as GitHub has it now. Throws when it cannot be read. */
+  current(repo: string): Promise<{ open: IssueData[]; pullRequests: Map<string, PullRequest> }>;
   db: ReturnType<BbPluginApi["storage"]["database"]>;
   projects(): Promise<Array<{ id: string; repo: string; hostId?: string }>>;
   allThreads(): Promise<Array<{ id: string }>>;
@@ -298,7 +306,7 @@ const stalled = (thread: LiveThread, since: number) =>
   thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
 
 export function createFlow({
-  bb, tracker, codeHost, db, projects, allThreads, changed, queue, builder, reviewer, leader,
+  bb, tracker, codeHost, current, db, projects, allThreads, changed, queue, builder, reviewer, leader,
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
@@ -852,7 +860,7 @@ export function createFlow({
     for (const repo of repos) {
       if (!known.has(repo)) continue;
       try {
-        const [open, prs] = await Promise.all([tracker.list(repo, "open", 200), codeHost.pullRequests(repo)]);
+        const { open, pullRequests: prs } = await current(repo);
         const attempt = async (key: string, id: string, work: () => Promise<void>) => {
           try {
             await serial(repo, id, work);

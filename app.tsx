@@ -18,13 +18,15 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 
 const PANEL = "board";
-// GitHub has no events for plugins, so an open board re-checks it.
+// The server says when GitHub changed. Reading this often also keeps the open
+// board's repository polled.
 const POLL_MS = 90_000;
 const fieldClass = "w-full rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground";
 
 type Projects = Array<{ id: string; name: string; repo: string }>;
 type Board = {
   repo: string;
+  sync: { syncedAt: number; error: string | null };
   cards: Card[];
   inbox: ThreadRef[];
   issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string }>;
@@ -721,9 +723,9 @@ function ListPage({ subPath }: { subPath: string }) {
     );
   }, [rpc]);
 
-  const refetch = useCallback(() => {
+  const refetch = useCallback((refresh = false) => {
     if (!selected) return;
-    rpc.call("board", { projectId: selected }).then(
+    rpc.call("board", { projectId: selected, refresh }).then(
       (result) => {
         setBoard(result);
         setError(null);
@@ -735,10 +737,10 @@ function ListPage({ subPath }: { subPath: string }) {
   useEffect(() => {
     setBoard(null);
     refetch();
-    const timer = setInterval(refetch, POLL_MS);
+    const timer = setInterval(() => refetch(), POLL_MS);
     return () => clearInterval(timer);
   }, [refetch]);
-  useRealtime("changed", refetch);
+  useRealtime("changed", () => refetch());
 
   const act: Act = async (work) => {
     try {
@@ -805,13 +807,18 @@ function ListPage({ subPath }: { subPath: string }) {
             </option>
           ))}
         </select>
-        <Button size="sm" variant="ghost" onClick={refetch}>
+        <Button size="sm" variant="ghost" onClick={() => refetch(true)}>
           Refresh
         </Button>
       </div>
       {error ? (
         <p role="alert" className="mt-3 text-sm text-destructive">
           {error}
+        </p>
+      ) : null}
+      {board?.sync.error ? (
+        <p role="alert" className="mt-3 text-sm text-destructive">
+          {board.sync.error} Showing what was read {age(new Date(board.sync.syncedAt).toISOString(), Date.now())} ago.
         </p>
       ) : null}
       {projects?.length === 0 ? (

@@ -39,7 +39,7 @@ describe("REST reads", () => {
   const all = [...issues, raw(9, ["thruline:review"])];
   const tracker = () =>
     githubTracker(async (args) => {
-      const path = args.find((arg) => arg.startsWith("repos/"))!;
+      const path = args.find((arg) => arg.startsWith("repos/"))!.split("?")[0]!;
       if (path.endsWith("/issues")) return JSON.stringify(issues);
       if (path.endsWith("/sub_issues")) return "[]";
       return JSON.stringify(all.find((issue) => path === `repos/me/app/issues/${issue.number}`));

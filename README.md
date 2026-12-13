@@ -112,8 +112,12 @@ question.
 A card also asks for you when its Lead, Design, Build or Review thread fails or is gone, or is
 stalled: idle for 10 minutes while something is due from it.
 
-The plugin cannot stop a push; it only tells the Build thread not to. A check every minute looks at
-each pull request, and the card asks for you when its latest commit did not pass review, or when it
+GitHub is read every 15 seconds into a local copy, which the list and the background check use;
+unchanged answers do not count against the rate limit. Actions and agent commands ask GitHub first,
+and Refresh reads it again. When GitHub cannot be read, the list shows the last copy and its age.
+
+The plugin cannot stop a push; it only tells the Build thread not to. A background check looks at
+each pull request when GitHub changes and every minute, and the card asks for you when its latest commit did not pass review, or when it
 comes from a fork. A passed commit that is not pushed is flagged once the Build thread has been idle
 for 10 minutes; submitting it again repeats the push instructions. GitHub only links `Closes #N` on
 pull requests against the default branch.

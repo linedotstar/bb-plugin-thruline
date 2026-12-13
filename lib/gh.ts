@@ -10,7 +10,8 @@ export const execGh: RunGh = (args) => {
   const bin = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].find((path) => existsSync(path)) ?? "gh";
   return new Promise((resolve, reject) => {
     execFile(bin, args, { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) reject(new Error(`GitHub: ${stderr.trim() || error.message}`));
+      // The output goes with the error: it holds the status of a 304.
+      if (error) reject(Object.assign(new Error(`GitHub: ${stderr.trim() || error.message}`), { stdout }));
       else resolve(stdout);
     });
   });
@@ -23,7 +24,7 @@ export type Reads = ReturnType<typeof createReads>;
  * at the same time. Only in-flight requests are shared: this prevents bursts
  * without making completed reads stale.
  */
-export function createReads() {
+export function createReads(written?: (repo: string) => void) {
   const reads = new Map<string, Promise<unknown>>();
 
   async function cached<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -43,6 +44,7 @@ export function createReads() {
   /** After a write, later reads of the repository must not join earlier ones. */
   function invalidate(repo: string): void {
     for (const key of reads.keys()) if (key.startsWith(`${repo}:`)) reads.delete(key);
+    written?.(repo);
   }
 
   return { cached, invalidate };
