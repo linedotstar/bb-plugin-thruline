@@ -1,6 +1,6 @@
 // The stored responses, and the checks and reviews that only the real `gh` reads.
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { githubCodeHost } from "../lib/codehost";
 import { MIGRATIONS } from "../lib/flow";
 import { createReads } from "../lib/gh";
@@ -53,46 +53,72 @@ describe("stored responses", () => {
   });
 });
 
+const rest = (number: number, patch: object = {}) => ({
+  number,
+  html_url: `https://github.com/me/app/pull/${number}`,
+  state: "open",
+  merged_at: null,
+  draft: false,
+  body: `Closes #${number}`,
+  updated_at: "2026-01-01T00:00:00Z",
+  head: { sha: `head${number}` },
+  base: { sha: "base" },
+  ...patch,
+});
+
+/** What GraphQL says about a pull request unless a test says otherwise: passed and mergeable. */
+const node = (number: number, checks: string | null = "SUCCESS", reviews: string[] = [], patch: object = {}) => ({
+  headRefOid: `head${number}`,
+  mergeable: "MERGEABLE",
+  commits: { nodes: [{ commit: { statusCheckRollup: checks ? { state: checks } : null } }] },
+  latestOpinionatedReviews: { nodes: reviews.map((state) => ({ state })) },
+  ...patch,
+});
+
+/** The pull requests each query names. */
+const asked = (query: string) => [...query.matchAll(/pullRequest\(number: (\d+)\)/g)].map(([, n]) => Number(n));
+
+/** The REST reads and the GraphQL query, about what a test sets. */
+function repository(count: number, units: number[] = []) {
+  const server = {
+    pulls: Array.from({ length: count }, (_, i) => rest(i + 1)) as object[],
+    tip: "tip1",
+    answer: (number: number, _query: string): object | null => node(number),
+    queries: [] as string[],
+    units: new Set(units.map(String)),
+  };
+  const codeHost = githubCodeHost(async (args) => {
+    if (args[1] === "graphql") {
+      const query = args[3]!;
+      server.queries.push(query);
+      return JSON.stringify({ data: { repository: Object.fromEntries(
+        asked(query).map((number) => [`p${number}`, server.answer(number, query)]),
+      ) } });
+    }
+    if (args[1] === "repos/me/app/commits?per_page=1") return JSON.stringify([{ sha: server.tip }]);
+    return JSON.stringify(server.pulls);
+  }, createReads(), true, () => server.units);
+  /** What one read asked GraphQL about, query by query. */
+  const reads = async () => {
+    server.queries.length = 0;
+    const found = await codeHost.pullRequests("me/app");
+    return { found, asked: server.queries.map(asked) };
+  };
+  return { server, codeHost, reads };
+}
+
 describe("checks and reviews", () => {
-  const rest = (number: number, patch: object = {}) => ({
-    number,
-    html_url: `https://github.com/me/app/pull/${number}`,
-    state: "open",
-    merged_at: null,
-    draft: false,
-    body: `Closes #${number}`,
-    head: { sha: `head${number}` },
-    base: { sha: "base" },
-    ...patch,
-  });
-  const node = (number: number, state: string | null, reviews: string[] = [], head = `head${number}`) => ({
-    number,
-    headRefOid: head,
-    commits: { nodes: [{ commit: { statusCheckRollup: state ? { state } : null } }] },
-    latestOpinionatedReviews: { nodes: reviews.map((review) => ({ state: review })) },
-  });
-
-  async function read(pulls: object[], nodes: object[]) {
-    let queries = 0;
-    const codeHost = githubCodeHost(async (args) => {
-      if (args[1] !== "graphql") return JSON.stringify(pulls);
-      queries++;
-      return JSON.stringify({ data: { repository: { pullRequests: { nodes } } } });
-    }, createReads(), true);
-    return { found: await codeHost.pullRequests("me/app"), queries };
-  }
-
   it("rolls up check states and requested changes for open pull requests", async () => {
     const states = ["FAILURE", "ERROR", "PENDING", "EXPECTED", "SUCCESS", null];
-    const { found, queries } = await read(
-      [...states.map((_, i) => rest(i + 1)), rest(7), rest(8)],
-      [
-        ...states.map((state, i) => node(i + 1, state)),
-        node(7, "SUCCESS", ["APPROVED", "CHANGES_REQUESTED"]),
-        node(8, "SUCCESS", [], "pushed-since"),
-      ],
-    );
-    expect(queries).toBe(1);
+    const { server, reads } = repository(8);
+    server.answer = (number) => {
+      if (number === 7) return node(7, "SUCCESS", ["APPROVED", "CHANGES_REQUESTED"]);
+      // Pushed to since it was listed.
+      if (number === 8) return node(8, "SUCCESS", [], { headRefOid: "pushed-since" });
+      return node(number, states[number - 1]!);
+    };
+    const { found, asked } = await reads();
+    expect(asked).toHaveLength(1);
     expect([...found.values()].map((pr) => pr.checks))
       .toEqual(["failing", "failing", "pending", "pending", "ok", "ok", "ok", "pending"]);
     expect([...found.values()].map((pr) => pr.changesRequested))
@@ -100,38 +126,32 @@ describe("checks and reviews", () => {
   });
 
   it("reads the checks by name of the open pull requests of units, in batches and every page", async () => {
-    const pulls = [
+    const { server, reads } = repository(0, Array.from({ length: 24 }, (_, i) => i + 1));
+    server.pulls = [
       ...Array.from({ length: 22 }, (_, i) => rest(i + 1)),
       rest(23, { head: { sha: "head23", repo: { full_name: "other/app" } } }),
       rest(24, { state: "closed", merged_at: "2026-01-01T00:00:00Z" }),
       rest(25),
     ];
-    const queries: string[] = [];
-    const codeHost = githubCodeHost(async (args) => {
-      if (args[1] !== "graphql") return JSON.stringify(pulls);
-      const query = args[3]!;
-      if (!query.includes("pullRequest(number:")) {
-        const nodes = [{ ...node(1, "FAILURE"), mergeable: "CONFLICTING" }, { ...node(2, null), mergeable: "UNKNOWN" }];
-        return JSON.stringify({ data: { repository: { pullRequests: { nodes } } } });
-      }
-      queries.push(query);
-      const asked = [...query.matchAll(/pullRequest\(number: (\d+)\)/g)].map(([, n]) => Number(n));
-      return JSON.stringify({ data: { repository: Object.fromEntries(asked.map((number) => {
-        const more = number === 1 && !query.includes("after:");
-        const contexts = {
-          pageInfo: { hasNextPage: more, endCursor: "next" },
-          nodes: more
-            ? [{ name: "test", detailsUrl: "u1", status: "COMPLETED", conclusion: "FAILURE" }]
-            : [{ context: "deploy", targetUrl: null, state: "PENDING" }],
-        };
+    server.answer = (number, query) => {
+      const more = number === 1 && !query.includes("after:");
+      const contexts = {
+        pageInfo: { hasNextPage: more, endCursor: "next" },
+        nodes: more
+          ? [{ name: "test", detailsUrl: "u1", status: "COMPLETED", conclusion: "FAILURE" }]
+          : [{ context: "deploy", targetUrl: null, state: "PENDING" }],
+      };
+      return {
+        ...node(number),
+        ...(number === 1 ? { mergeable: "CONFLICTING" } : {}),
         // Pushed to since it was listed.
-        const headRefOid = number === 2 ? "newer" : `head${number}`;
-        return [`p${number}`, { headRefOid, commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] } }];
-      })) } });
-    }, createReads(), true, () => new Set(Array.from({ length: 24 }, (_, i) => String(i + 1))));
-    const found = await codeHost.pullRequests("me/app");
+        ...(number === 2 ? { headRefOid: "newer" } : {}),
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", contexts } } }] },
+      };
+    };
+    const { found, asked } = await reads();
 
-    expect(queries.map((query) => query.match(/pullRequest\(number:/g)!.length)).toEqual([20, 3]);
+    expect(asked.map((numbers) => numbers.length)).toEqual([20, 5]);
     expect(found.get("1")).toMatchObject({
       mergeable: "conflicting",
       checkRuns: [
@@ -141,40 +161,150 @@ describe("checks and reviews", () => {
     });
     expect(found.get("2")).toMatchObject({ mergeable: "unknown", checkRuns: null });
     for (const issue of ["23", "24", "25"]) expect(found.get(issue)!.checkRuns).toBeNull();
+    // The fork and the one with no unit of work are read for their summaries alone.
+    for (const issue of ["23", "25"]) expect(found.get(issue)!.checks).toBe("failing");
   });
 
   it("reads every page of the reviews, comments and conversations", async () => {
-    const queries: string[] = [];
-    const codeHost = githubCodeHost(async (args) => {
-      if (args[1] !== "graphql") return JSON.stringify([rest(1)]);
-      const query = args[3]!;
-      if (!query.includes("pullRequest(number:")) {
-        return JSON.stringify({ data: { repository: { pullRequests: { nodes: [node(1, null)] } } } });
-      }
-      queries.push(query);
+    const { server, reads } = repository(1, [1]);
+    server.answer = (_, query) => {
       const first = !query.includes("after:");
       const page = (nodes: object[], more: boolean) => ({ pageInfo: { hasNextPage: more, endCursor: "next" }, nodes });
       const comment = (id: string) => ({ id, body: id, author: { __typename: "User", login: "alice" }, createdAt: "2026-01-01T00:00:00Z" });
-      return JSON.stringify({ data: { repository: { p1: {
-        headRefOid: "head1",
+      return {
+        ...node(1),
         ...(first ? { commits: { nodes: [] }, reviews: page([], false) } : {}),
         comments: page([comment(first ? "c1" : "c2")], first),
         ...(first ? { reviewThreads: page([], false) } : {}),
-      } } } });
-    }, createReads(), true, () => new Set(["1"]));
-    const found = await codeHost.pullRequests("me/app");
+      };
+    };
+    const { found } = await reads();
 
-    expect(queries).toHaveLength(2);
+    expect(server.queries).toHaveLength(2);
     // Only what has more to read is asked for again.
-    expect(queries[1]).toContain('comments(first: 100, after: "next")');
-    for (const part of ["commits", "reviews", "reviewThreads"]) expect(queries[1]).not.toContain(part);
+    expect(server.queries[1]).toContain('comments(first: 100, after: "next")');
+    for (const part of ["commits", "reviews", "reviewThreads", "mergeable"]) {
+      expect(server.queries[1]).not.toContain(part);
+    }
     expect(found.get("1")!.comments!.map((comment) => comment.id)).toEqual(["c1", "c2"]);
     expect(found.get("1")!.checkRuns).toEqual([]);
   });
 
   it("asks nothing when no pull request is open", async () => {
-    const { queries } = await read([rest(1, { state: "closed", merged_at: "2026-01-01T00:00:00Z" })], []);
-    expect(queries).toBe(0);
+    const { server, reads } = repository(0);
+    server.pulls = [rest(1, { state: "closed", merged_at: "2026-01-01T00:00:00Z" })];
+    expect((await reads()).asked).toEqual([]);
+  });
+});
+
+describe("when a pull request is read again", () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** Three open pull requests, read once. */
+  async function read(units: number[] = []) {
+    vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+    const world = repository(3, units);
+    expect((await world.reads()).asked).toEqual([[1, 2, 3]]);
+    return world;
+  }
+
+  it("asks nothing about an unchanged repository until 5 minutes have passed, and keeps what was read", async () => {
+    const { server, reads } = await read();
+    server.answer = (number) => node(number, "FAILURE");
+    vi.setSystemTime(5 * 60_000 - 1);
+    const kept = await reads();
+    expect(kept.asked).toEqual([]);
+    expect(kept.found.get("1")).toMatchObject({ checks: "ok", mergeable: "clean" });
+    vi.setSystemTime(5 * 60_000);
+    const read5 = await reads();
+    expect(read5.asked).toEqual([[1, 2, 3]]);
+    expect(read5.found.get("1")!.checks).toBe("failing");
+    expect((await reads()).asked).toEqual([]);
+  });
+
+  it("reads those whose head or last change moved, in one query", async () => {
+    const { server, reads } = await read();
+    server.pulls = [
+      rest(1, { updated_at: "2026-01-02T00:00:00Z" }), rest(2, { head: { sha: "new2" } }), rest(3),
+    ];
+    server.answer = (number) => node(number, "SUCCESS", [], number === 2 ? { headRefOid: "new2" } : {});
+    expect((await reads()).asked).toEqual([[1, 2]]);
+    expect((await reads()).asked).toEqual([]);
+  });
+
+  it("reads all of them when the default branch moved", async () => {
+    const { server, reads } = await read();
+    server.tip = "tip2";
+    expect((await reads()).asked).toEqual([[1, 2, 3]]);
+    expect((await reads()).asked).toEqual([]);
+  });
+
+  it.each([
+    ["checks are pending", { commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] } }],
+    ["mergeability is unknown", { mergeable: "UNKNOWN" }],
+    ["one check of a unit still runs", {
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", contexts: {
+        pageInfo: { hasNextPage: false, endCursor: "" },
+        nodes: [{ name: "test", status: "IN_PROGRESS", conclusion: null }],
+      } } } }] },
+    }],
+  ])("reads one again while its %s", async (_, patch) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+    const { server, reads } = repository(3, [2]);
+    server.answer = (number) => ({ ...node(number), ...(number === 2 ? patch : {}) });
+    await reads();
+    expect((await reads()).asked).toEqual([[2]]);
+    server.answer = (number) => node(number);
+    expect((await reads()).asked).toEqual([[2]]);
+    expect((await reads()).asked).toEqual([]);
+  });
+
+  it("reads all of them when the user refreshes, and after a restart", async () => {
+    const { codeHost, reads } = await read();
+    codeHost.refresh("me/app");
+    expect((await reads()).asked).toEqual([[1, 2, 3]]);
+    expect((await reads()).asked).toEqual([]);
+    // A restart starts with nothing read.
+    expect((await repository(3).reads()).asked).toEqual([[1, 2, 3]]);
+  });
+
+  it("reads one whose issue became a unit of work, and then keeps its details", async () => {
+    const { server, reads } = await read();
+    server.units.add("2");
+    server.answer = (number) => ({
+      ...node(number),
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS", contexts: {
+        pageInfo: { hasNextPage: false, endCursor: "" }, nodes: [],
+      } } } }] },
+    });
+    expect((await reads()).asked).toEqual([[2]]);
+    const kept = await reads();
+    expect(kept.asked).toEqual([]);
+    expect(kept.found.get("2")).toMatchObject({ checkRuns: [], comments: [] });
+  });
+
+  it("asks again after a query that failed", async () => {
+    const { server, reads } = await read();
+    server.tip = "tip2";
+    server.answer = () => { throw new Error("GitHub: rate limited"); };
+    await expect(reads()).rejects.toThrow("rate limited");
+    server.answer = (number) => node(number);
+    expect((await reads()).asked).toEqual([[1, 2, 3]]);
+  });
+
+  it("is told of Refresh by the store", async () => {
+    const calls: string[] = [];
+    const store = createStore({ list: async () => [] }, {
+      pullRequests: async () => { calls.push("read"); return new Map(); },
+      refresh: () => { calls.push("refresh"); },
+    });
+    await store.read("me/app", false);
+    await store.read("me/app", false);
+    // One already running is not enough for the user who asks.
+    const running = store.sync("me/app");
+    await store.read("me/app", true);
+    await running;
+    expect(calls).toEqual(["read", "read", "refresh", "read"]);
   });
 });
 
@@ -186,7 +316,7 @@ describe("failing syncs", () => {
       if (down) throw new Error("GitHub: rate limited");
       return [];
     };
-    const store = createStore({ list }, { pullRequests: async () => new Map() });
+    const store = createStore({ list }, { pullRequests: async () => new Map(), refresh: () => {} });
     for (const wait of [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]) {
       await store.sync("me/app");
       const failed = Date.now();
