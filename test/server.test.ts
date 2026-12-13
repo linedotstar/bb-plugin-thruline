@@ -1,6 +1,7 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardStatus } from "../lib/board";
+import { NO_PROJECT, projectGroups, rowOf } from "../lib/list";
 import { repoFromRemote, type PullRequest } from "../lib/codehost";
 import { isIssueId, parseIssueId, stageOf } from "../lib/tracker";
 import { createThruline } from "../server";
@@ -13,6 +14,7 @@ interface FakeIssue {
   labels: string[];
   comments: string[];
   body: string;
+  projects?: Array<{ id: string; title: string; closed?: boolean }>;
 }
 
 /** An in-memory stand-in for the `gh` commands the plugin runs. */
@@ -198,6 +200,78 @@ describe("moving cards", () => {
     const { gh, call } = await setup();
     await expect(call("move", { repo: "someone/else", id: "1", stage: "ready" })).rejects.toThrow("does not belong");
     expect(gh.calls).toEqual([]);
+  });
+});
+
+describe("GitHub projects", () => {
+  const reporting = { id: "PVT_reporting", title: "Reporting" };
+  const accounts = { id: "PVT_accounts", title: "Accounts" };
+  const inProjects = (number: number, ...projects: NonNullable<FakeIssue["projects"]>) => ({
+    ...open(number, ["thruline:talking"]), projects,
+  });
+  const listed = (cards: Parameters<typeof rowOf>[0][], filter = "") =>
+    projectGroups(cards.map(rowOf), filter).map((group) => [group.title, group.rows.map((row) => row.id)]);
+  const projectReads = (calls: string[][]) => calls.filter((args) => args.join(" ").includes("projectItems(")).length;
+
+  it("groups an issue under each of its open projects, and those in none last", async () => {
+    const { board } = await setup([
+      inProjects(1, reporting, accounts),
+      inProjects(2, { id: "PVT_old", title: "Archive", closed: true }),
+      inProjects(3, reporting),
+    ]);
+    const { cards, projectsError } = await board();
+    expect(projectsError).toBeNull();
+    expect(listed(cards)).toEqual([["Accounts", ["1"]], ["Reporting", ["1", "3"]], ["No project", ["2"]]]);
+    expect(listed(cards, reporting.id)).toEqual([["Reporting", ["1", "3"]]]);
+    expect(listed(cards, NO_PROJECT)).toEqual([["No project", ["2"]]]);
+  });
+
+  it("keeps projects with the same name apart", async () => {
+    const { board } = await setup([inProjects(1, reporting), inProjects(2, { id: "PVT_twin", title: "Reporting" })]);
+    expect(listed((await board()).cards)).toEqual([["Reporting", ["1"]], ["Reporting", ["2"]]]);
+  });
+
+  it("reorders within a group, keeping one order for the repository", async () => {
+    const { call, board } = await setup([inProjects(1, reporting), inProjects(2), inProjects(3, reporting)]);
+    await board();
+    // #3 moves up in its group, to the place of #1.
+    await call("reorder", { repo: "me/app", id: "3", target: "1" });
+    const { cards } = await board();
+    expect(cards.map((card: { id: string }) => card.id)).toEqual(["3", "1", "2"]);
+    expect(listed(cards)).toEqual([["Reporting", ["3", "1"]], ["No project", ["2"]]]);
+  });
+
+  it("reads them less often than issues, and again on Refresh", async () => {
+    const { board, gh, poll } = await setup([inProjects(1)]);
+    expect(listed((await board()).cards)).toEqual([["No project", ["1"]]]);
+    gh.issues[0]!.projects = [reporting];
+    await poll();
+    expect(projectReads(gh.calls)).toBe(1);
+    expect(listed((await board(true)).cards)).toEqual([["Reporting", ["1"]]]);
+    expect(projectReads(gh.calls)).toBe(2);
+  });
+
+  it.each([
+    [
+      "GitHub: gh: Your token has not been granted the required scopes to execute this query. ['read:project']",
+      "GitHub projects need the read:project scope. Run `gh auth refresh -s read:project`, then Refresh.",
+    ],
+    [
+      "GitHub: gh: Something went wrong\nmore",
+      "GitHub projects could not be read: GitHub: gh: Something went wrong " +
+        "If the read:project scope is missing, run `gh auth refresh -s read:project`.",
+    ],
+  ])("lists issues ungrouped and says why when projects cannot be read", async (failure, says) => {
+    const { board, gh } = await setup([inProjects(1, reporting)]);
+    const answer = gh.run;
+    gh.run = async (args) => {
+      if (args.join(" ").includes("projectItems(")) throw new Error(failure);
+      return answer(args);
+    };
+    const result = await board();
+    expect(result.projectsError).toBe(says);
+    expect(result.sync.error).toBeNull();
+    expect(result.cards).toMatchObject([{ id: "1", projects: [] }]);
   });
 });
 

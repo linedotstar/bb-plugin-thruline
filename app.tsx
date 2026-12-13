@@ -9,7 +9,7 @@ import {
 } from "./lib/board";
 import type { PullRequest } from "./lib/codehost";
 import {
-  age, needsYou, progress, rowOf, rowStatus, subtaskStatus,
+  NO_PROJECT, age, inProject, needsYou, progress, projectGroups, projectsOf, rowOf, rowStatus, subtaskStatus,
   type IssueRow, type ListThread, type Need, type Subtask,
 } from "./lib/list";
 import { isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
@@ -28,6 +28,7 @@ type Projects = Array<{ id: string; name: string; repo: string }>;
 type Board = {
   repo: string;
   sync: { syncedAt: number; error: string | null };
+  projectsError: string | null;
   cards: Card[];
   inbox: ThreadRef[];
   issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string }>;
@@ -407,9 +408,9 @@ function Flow({ name, steps }: { name: string; steps: Step[] }) {
   );
 }
 
-// The row of an issue in this list, found by its page.
-const rowOfIssue = (url: string) => document.querySelector<HTMLElement>(`[data-issue="${url}" i]`);
-const highlight = (url: string, on: boolean) => rowOfIssue(url)?.toggleAttribute("data-hot", on);
+// The rows of an issue in this list, found by its page. It has one in each of its groups.
+const rowsOfIssue = (url: string) => Array.from(document.querySelectorAll<HTMLElement>(`[data-issue="${url}" i]`));
+const highlight = (url: string, on: boolean) => rowsOfIssue(url).forEach((row) => row.toggleAttribute("data-hot", on));
 const hotClass = "data-[hot]:ring-2 data-[hot]:ring-timeline-accent";
 const HOT_MS = 1500;
 
@@ -430,11 +431,14 @@ function Blocker({ blocker: { name, url, local } }: { blocker: Blocked["by"][num
       onFocus={() => light(true)}
       onBlur={() => light(false)}
       onClick={(event) => {
-        const row = local ? rowOfIssue(url) : null;
+        const rows = local ? rowsOfIssue(url) : [];
+        const row = rows.find((candidate) => !candidate.closest("[hidden]")) ?? rows[0];
         // A modified click still opens the issue.
         if (!row || event.metaKey || event.ctrlKey || event.shiftKey) return;
         event.preventDefault();
-        row.scrollIntoView({ block: "center", behavior: "smooth" });
+        // Its group may be collapsed.
+        row.closest("[hidden]")?.closest("section")?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
+        requestAnimationFrame(() => row.scrollIntoView({ block: "center", behavior: "smooth" }));
         highlight(url, true);
         // The row may move from under the pointer, which ends the hover.
         setTimeout(() => highlight(url, false), HOT_MS);
@@ -547,6 +551,8 @@ function NeedLine({ need, row, projectId, repo, act }: {
 
 /** Priority controls of a queue row. */
 interface Ordering {
+  /** The project group the row is in, or "" when the queue is not grouped. */
+  group: string;
   previous: string | undefined;
   next: string | undefined;
   dragging: string | null;
@@ -560,6 +566,7 @@ function IssueItem({
   repo,
   act,
   ordering,
+  also,
   onStage,
 }: {
   row: IssueRow;
@@ -567,6 +574,8 @@ function IssueItem({
   repo: string;
   act: Act;
   ordering?: Ordering;
+  /** The other projects of a row shown under one of them. */
+  also?: string[];
   onStage?: (stage: OpenStage) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -610,6 +619,7 @@ function IssueItem({
           <span className="text-muted-foreground">#{row.id}</span> {row.title}
         </Toggle>
         {row.blocked ? <BlockedBadge blocked={row.blocked} /> : null}
+        {also?.length ? <span className="text-xs text-muted-foreground">also in {also.join(", ")}</span> : null}
         {flowing ? null : (
           <>
             <span className="text-xs text-muted-foreground">
@@ -625,7 +635,7 @@ function IssueItem({
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
               <Button
                 key={way}
-                id={`thruline-${way}-${row.id}`}
+                id={`thruline-${way}-${ordering.group}-${row.id}`}
                 size="sm"
                 variant="ghost"
                 aria-label={`Move #${row.id} ${way}`}
@@ -692,6 +702,36 @@ function IssueItem({
   );
 }
 
+// A collapsed group keeps its rows, so a blocker can still be found among them.
+function ProjectGroup({ title, rows, open, onToggle, children }: {
+  title: string;
+  rows: IssueRow[];
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const waiting = new Set(needsYou(rows).map((need) => need.id)).size;
+  const blocked = rows.filter((row) => row.blocked).length;
+  return (
+    <section aria-label={title} className="mt-3">
+      <h3 className="mb-2 border-b border-border py-1 text-[13px]">
+        <button type="button" className="flex w-full flex-wrap items-center gap-2 text-left font-semibold" aria-expanded={open} onClick={onToggle}>
+          <span aria-hidden className="text-muted-foreground">
+            {open ? "▾" : "▸"}
+          </span>
+          {title}
+          <span className="text-xs font-normal text-muted-foreground">
+            {rows.length} {rows.length === 1 ? "issue" : "issues"}
+            {waiting > 0 ? ` · ${waiting} waiting on you` : ""}
+            {blocked > 0 ? ` · ${blocked} blocked` : ""}
+          </span>
+        </button>
+      </h3>
+      <div hidden={!open}>{children}</div>
+    </section>
+  );
+}
+
 function Section({ title, count, note, children }: {
   title: string;
   count: number;
@@ -755,7 +795,10 @@ function ListPage({ subPath }: { subPath: string }) {
   const [projectId, setProjectId] = useState(() => localStorage.getItem("thruline:project") ?? "");
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [dragging, setDragging] = useState<string | null>(null);
+  const [dragging, setDragging] = useState<{ id: string; group: string } | null>(null);
+  const [grouping, setGrouping] = useState(() => localStorage.getItem("thruline:group") !== "off");
+  const [chosenFilter, setFilter] = useState(() => localStorage.getItem("thruline:github-project") ?? "");
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
   // The move button to focus again once its row has moved.
   const refocus = useRef<string | null>(null);
   const selected = projects?.find((p) => p.id === projectId)?.id ?? projects?.[0]?.id;
@@ -851,7 +894,54 @@ function ListPage({ subPath }: { subPath: string }) {
   const rows = board?.cards.map(rowOf) ?? [];
   const queue = rows.filter((row) => row.stage !== "done");
   const done = rows.filter((row) => row.stage === "done");
-  const waiting = new Set(needsYou(queue).map((need) => need.id)).size;
+  // With no issue in a project there is nothing to group or filter by.
+  const githubProjects = projectsOf(queue);
+  const inProjects = githubProjects.length > 0;
+  // A remembered project that no issue here is in filters nothing.
+  const filter = inProjects && (chosenFilter === NO_PROJECT || githubProjects.some((project) => project.id === chosenFilter))
+    ? chosenFilter
+    : "";
+  const shown = queue.filter((row) => inProject(row, filter));
+  const waiting = new Set(needsYou(shown).map((need) => need.id)).size;
+  const chooseFilter = (value: string) => {
+    localStorage.setItem("thruline:github-project", value);
+    setFilter(value);
+  };
+  const chooseGrouping = (on: boolean) => {
+    localStorage.setItem("thruline:group", on ? "on" : "off");
+    setGrouping(on);
+  };
+  const toggleGroup = (id: string) =>
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+
+  // Priority is one order per repository; moving a row only passes rows of its own list.
+  const queueList = (list: IssueRow[], group: string) => (
+    <ol className="space-y-2">
+      {list.map((row, index) => (
+        <IssueItem
+          key={row.id}
+          row={row}
+          projectId={selected!}
+          repo={board!.repo}
+          act={act}
+          also={group ? row.projects.filter((project) => project.id !== group).map((project) => project.title) : undefined}
+          ordering={{
+            group,
+            previous: list[index - 1]?.id,
+            next: list[index + 1]?.id,
+            dragging: dragging?.group === group ? dragging.id : null,
+            onDrag: (id) => setDragging(id === null ? null : { id, group }),
+            reorder,
+          }}
+          onStage={(stage) => void move(row.id, stage)}
+        />
+      ))}
+    </ol>
+  );
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-auto p-4">
@@ -871,6 +961,30 @@ function ListPage({ subPath }: { subPath: string }) {
         <Button size="sm" variant="ghost" onClick={() => refetch(true)}>
           Refresh
         </Button>
+        {inProjects ? (
+          <div className="ml-auto flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            <label className="flex items-center gap-1">
+              GitHub project
+              <select
+                className="max-w-48 rounded-md border border-border bg-background px-1 py-0.5 text-foreground"
+                value={filter}
+                onChange={(e) => chooseFilter(e.target.value)}
+              >
+                <option value="">All</option>
+                {githubProjects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.title}
+                  </option>
+                ))}
+                <option value={NO_PROJECT}>No project</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1">
+              <input type="checkbox" checked={grouping} onChange={(e) => chooseGrouping(e.target.checked)} />
+              Group
+            </label>
+          </div>
+        ) : null}
       </div>
       {error ? (
         <p role="alert" className="mt-3 text-sm text-destructive">
@@ -880,6 +994,11 @@ function ListPage({ subPath }: { subPath: string }) {
       {board?.sync.error ? (
         <p role="alert" className="mt-3 text-sm text-destructive">
           {board.sync.error} Showing what was read {age(new Date(board.sync.syncedAt).toISOString(), Date.now())} ago.
+        </p>
+      ) : null}
+      {board?.projectsError ? (
+        <p role="alert" className="mt-3 text-sm text-destructive">
+          {board.projectsError}
         </p>
       ) : null}
       {projects?.length === 0 ? (
@@ -896,27 +1015,21 @@ function ListPage({ subPath }: { subPath: string }) {
               </button>
             </p>
           ))}
-          <Section title="Queue" count={queue.length} note={waiting > 0 ? `${waiting} waiting on you` : null}>
-            {queue.length === 0 ? <Empty>No open issues.</Empty> : null}
-            <ol className="space-y-2">
-              {queue.map((row, index) => (
-                <IssueItem
-                  key={row.id}
-                  row={row}
-                  projectId={selected!}
-                  repo={board.repo}
-                  act={act}
-                  ordering={{
-                    previous: queue[index - 1]?.id,
-                    next: queue[index + 1]?.id,
-                    dragging,
-                    onDrag: setDragging,
-                    reorder,
-                  }}
-                  onStage={(stage) => void move(row.id, stage)}
-                />
-              ))}
-            </ol>
+          <Section title="Queue" count={shown.length} note={waiting > 0 ? `${waiting} waiting on you` : null}>
+            {shown.length === 0 ? <Empty>{queue.length === 0 ? "No open issues." : "No issues match the filter."}</Empty> : null}
+            {grouping && inProjects
+              ? projectGroups(shown, filter).map((group) => (
+                  <ProjectGroup
+                    key={group.id}
+                    title={group.title}
+                    rows={group.rows}
+                    open={!collapsed.has(group.id)}
+                    onToggle={() => toggleGroup(group.id)}
+                  >
+                    {queueList(group.rows, group.id)}
+                  </ProjectGroup>
+                ))
+              : queueList(shown, "")}
           </Section>
           <Section title="Inbox" count={board.inbox.length + board.issues.length}>
             <ul className="space-y-2">

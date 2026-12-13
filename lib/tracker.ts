@@ -50,6 +50,18 @@ export interface Blocked {
   unread: boolean;
 }
 
+/** A GitHub project. Two can share a title, so it is known by its ID. */
+export interface GithubProject {
+  id: string;
+  title: string;
+}
+
+/** The open projects each open issue is in, or why they could not be read. */
+export interface IssueProjects {
+  byIssue: Record<string, GithubProject[]>;
+  error: string | null;
+}
+
 export interface IssueRef {
   repo: string;
   id: string;
@@ -165,6 +177,27 @@ export function stageOf(labels: string[], open: boolean, stateReason: string): S
 
 const subState = (state: string, stateReason: string | null): SubIssue["state"] =>
   state === "OPEN" ? "open" : stateReason === "COMPLETED" ? "completed" : "dropped";
+
+// Projects. Only GraphQL has them, which costs points even when nothing has
+// changed, so they are read less often than issues.
+
+export const PROJECTS_REFRESH_MS = 5 * 60_000;
+const PROJECTS_COMMAND = "`gh auth refresh -s read:project`";
+const MISSING_SCOPE = /read:project|required scopes|INSUFFICIENT_SCOPES/i;
+
+function projectsError(error: unknown): string {
+  const said = error instanceof Error ? error.message : String(error);
+  if (MISSING_SCOPE.test(said)) {
+    return `GitHub projects need the read:project scope. Run ${PROJECTS_COMMAND}, then Refresh.`;
+  }
+  return `GitHub projects could not be read: ${said.split("\n")[0]!.slice(0, 200)} ` +
+    `If the read:project scope is missing, run ${PROJECTS_COMMAND}.`;
+}
+
+interface RawProjectItems {
+  number: number;
+  projectItems: { nodes: Array<{ project: (GithubProject & { closed: boolean }) | null } | null> };
+}
 
 // Reading. `gh issue` has no fields for sub-issues, so GraphQL and REST are used.
 
@@ -511,6 +544,52 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
 
   const view = async (repo: string, id: string): Promise<IssueData> => (await load(repo, id)).issue;
 
+  async function readProjects(repo: string, limit: number): Promise<IssueProjects["byIssue"]> {
+    const byIssue: IssueProjects["byIssue"] = {};
+    let cursor: string | null = null;
+    let read = 0;
+    do {
+      const size = Math.min(100, limit - read);
+      const page: { issues: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawProjectItems[] } } =
+        await query(
+          repo,
+          `query($owner: String!, $name: String!, $size: Int!, $cursor: String) { repository(owner: $owner, name: $name) {
+            issues(first: $size, after: $cursor, states: [OPEN], orderBy: { field: CREATED_AT, direction: DESC }) {
+              pageInfo { hasNextPage endCursor }
+              nodes { number projectItems(first: 20, includeArchived: false) { nodes { project { id title closed } } } }
+            } } }`,
+          ["-F", `size=${size}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])],
+        );
+      for (const { number, projectItems } of page.issues.nodes) {
+        const found = projectItems.nodes.flatMap((item) =>
+          item?.project && !item.project.closed ? [{ id: item.project.id, title: item.project.title }] : []);
+        if (found.length > 0) byIssue[String(number)] = found;
+      }
+      read += page.issues.nodes.length;
+      cursor = page.issues.pageInfo.hasNextPage ? page.issues.pageInfo.endCursor : null;
+    } while (cursor && read < limit);
+    return byIssue;
+  }
+
+  const projectReads = new Map<string, { at: number; found: Promise<IssueProjects> }>();
+
+  /** The projects of the newest open issues. A failure is returned, not thrown: the list works without them. */
+  function projects(repo: string, limit: number): Promise<IssueProjects> {
+    const last = projectReads.get(repo);
+    if (last && Date.now() - last.at < PROJECTS_REFRESH_MS) return last.found;
+    const found = readProjects(repo, limit).then(
+      (byIssue) => ({ byIssue, error: null }),
+      (error) => ({ byIssue: {}, error: projectsError(error) }),
+    );
+    projectReads.set(repo, { at: Date.now(), found });
+    return found;
+  }
+
+  /** The next read of the projects asks GitHub again. */
+  const refresh = (repo: string): void => {
+    projectReads.delete(repo);
+  };
+
   async function close(repo: string, id: string): Promise<void> {
     await run(["issue", "close", id, "--repo", repo, "--reason", "completed"]);
     reads.invalidate(repo);
@@ -552,5 +631,5 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     reads.invalidate(repo);
   }
 
-  return { list, view, create, setStage, comment, clarify, close };
+  return { list, view, projects, refresh, create, setStage, comment, clarify, close };
 }

@@ -10,6 +10,7 @@ export interface GraphqlIssue {
   author?: string | null;
   createdAt?: string;
   blockedBy?: number[];
+  projects?: Array<{ id: string; title: string; closed?: boolean }>;
 }
 
 export interface GraphqlPull {
@@ -81,6 +82,14 @@ export function graphql(
         })),
     },
   });
+  const connection = (nodes: object[]) => ({ pageInfo: { hasNextPage: false, endCursor: "" }, nodes });
+  if (value("query")!.includes("projectItems(")) {
+    const items = issues.filter((issue) => issue.state === "OPEN").map((issue) => ({
+      number: issue.number,
+      projectItems: { nodes: (issue.projects ?? []).map((project) => ({ project: { closed: false, ...project } })) },
+    }));
+    return JSON.stringify({ data: { repository: { issues: connection(items) } } });
+  }
   const state = /states: \[(\w+)\]/.exec(value("query")!)?.[1];
   const found = state
     ? { issues: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: issues.filter((i) => i.state === state).map(node) } }

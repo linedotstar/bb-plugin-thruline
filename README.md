@@ -41,6 +41,26 @@ focusing a number highlights that issue's row and clicking it scrolls there; a b
 here, or in another repository, opens on GitHub. A start that fails shows why on its row and is retried on the next check, without holding
 back other issues.
 
+## GitHub projects
+
+When an issue in the Queue is in a GitHub project, the Queue is grouped by project, in name order, with
+"No project" last. A group's heading counts its issues, those waiting on you and those blocked, and
+collapses it. An issue in several projects is in each of their groups, marked "also in <project>"; the
+Queue's own counts take it once. Subtasks stay under their issue. Priority is still one order per
+repository: dragging and the arrows move an issue within its group. **GitHub project** shows one project,
+or the issues in none (the selector at the top left picks the bb project). Untick **Group** for one list.
+Both choices are remembered. Closed projects are not shown, and Inbox and Done are not grouped.
+
+Reading projects needs the `read:project` scope:
+
+```sh
+gh auth refresh -s read:project
+```
+
+Without it, or when the read fails, the Queue is not grouped and the page says why. Projects are read
+with GraphQL every five minutes at most, so a change on GitHub can take that long; **Refresh** reads
+them at once.
+
 ## Issues written outside Thruline
 
 The Inbox lists open issues that have no stage, with their author and age. Sub-issues of an issue that
@@ -230,7 +250,9 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - Importing an issue on a live repository, and the REST reads of sub-issue parents and authors.
 - Consulting a Design thread, writing clarifications into a live issue and reviewing a commit again.
 - Sub-issues on a live repository. The GraphQL queries were run against GitHub on an issue without any.
-- The list page itself, including drag to reorder: only its logic is covered by tests.
+- The list page itself, including drag to reorder and project groups: only its logic is covered by tests.
+- Reading the projects of a live issue: the query was run against GitHub with a token without
+  `read:project`.
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.
 - That agents follow their role instructions.
 - The submit, review, push and pull request sequence on a live repository, including multi-line `--findings`.
@@ -240,7 +262,8 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 
 ## Requirements
 
-`gh` signed in on the machine running the bb server, and a bb project with a github.com remote.
+`gh` signed in on the machine running the bb server, and a bb project with a github.com remote. Grouping
+by GitHub project also needs the `read:project` scope (above).
 
 ## Develop
 

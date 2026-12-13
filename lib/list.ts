@@ -5,7 +5,7 @@ import {
 } from "./board";
 import type { PullRequest } from "./codehost";
 import { QUESTION, WAITING_ON_DESIGN } from "./labels";
-import type { Blocked } from "./tracker";
+import type { Blocked, GithubProject } from "./tracker";
 
 export interface ListThread {
   threadId: string;
@@ -53,19 +53,22 @@ export interface IssueRow {
   blocker: string | null;
   asking?: string | null;
   blocked?: Blocked | null;
+  /** The GitHub projects the issue is in. Its subtasks follow it. */
+  projects: GithubProject[];
   subtasks: Subtask[];
 }
 
 interface CardData extends Omit<Subtask, "name"> {
   title: string;
   url: string;
+  projects?: GithubProject[];
   subtasks?: Subtask[];
 }
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
-export function rowOf({ title, url, subtasks = [], ...work }: CardData): IssueRow {
+export function rowOf({ title, url, projects = [], subtasks = [], ...work }: CardData): IssueRow {
   const { id, stage, approved, waiting, threads, blocker, asking, blocked } = work;
-  const row = { id, title, url, stage, approved, waiting, asking, blocked };
+  const row = { id, title, url, stage, approved, waiting, asking, blocked, projects };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };
@@ -205,4 +208,38 @@ export function age(since: string, now: number): string {
   const days = Math.floor(hours / 24);
   if (days < 30) return `${days}d`;
   return days < 365 ? `${Math.floor(days / 30)}mo` : `${Math.floor(days / 365)}y`;
+}
+
+/** The filter value, and group, of the issues in no GitHub project. No project ID looks like it. */
+export const NO_PROJECT = "none";
+
+/** The GitHub projects the rows are in, in name order. */
+export function projectsOf(rows: IssueRow[]): GithubProject[] {
+  const found = new Map(rows.flatMap((row) => row.projects.map((project) => [project.id, project])));
+  return [...found.values()].sort((a, b) => a.title.localeCompare(b.title, "en") || a.id.localeCompare(b.id, "en"));
+}
+
+/** `filter` is a project's ID, NO_PROJECT, or "" for every row. */
+export function inProject(row: IssueRow, filter: string): boolean {
+  if (filter === "") return true;
+  return filter === NO_PROJECT ? row.projects.length === 0 : row.projects.some((project) => project.id === filter);
+}
+
+export interface Group {
+  id: string;
+  title: string;
+  /** In the order given. */
+  rows: IssueRow[];
+}
+
+/**
+ * One group per project that has rows, then those in none. A row in several is in
+ * each. With a filter, only its group.
+ */
+export function projectGroups(rows: IssueRow[], filter: string): Group[] {
+  return [...projectsOf(rows), { id: NO_PROJECT, title: "No project" }].flatMap(({ id, title }) => {
+    if (filter !== "" && filter !== id) return [];
+    const inside = rows.filter((row) => inProject(row, id));
+    return inside.length > 0 ? [{ id, title, rows: inside }] : [];
+  });
 }

@@ -4,12 +4,13 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { githubCodeHost, PullRequest } from "./codehost";
 import type { RunGh } from "./gh";
-import type { githubTracker, IssueData } from "./tracker";
+import type { githubTracker, IssueData, IssueProjects } from "./tracker";
 
 export const POLL_MS = 15_000;
 export const MAX_POLL_MS = 5 * 60_000;
 /** How long a repository stays polled after its board was read. */
 export const VIEWED_MS = 2 * 60_000;
+const OPEN_LIMIT = 200;
 
 const STATUS = /^HTTP\/[\d.]+ (\d+)/;
 const HEADERS_END = /\r?\n\r?\n/;
@@ -50,6 +51,7 @@ export interface Snapshot {
   open: IssueData[];
   closed: IssueData[];
   pullRequests: Map<string, PullRequest>;
+  projects: IssueProjects;
 }
 
 interface Repository {
@@ -70,7 +72,7 @@ interface Repository {
 }
 
 export function createStore(
-  tracker: Pick<ReturnType<typeof githubTracker>, "list">,
+  tracker: Pick<ReturnType<typeof githubTracker>, "list" | "projects" | "refresh">,
   codeHost: Pick<ReturnType<typeof githubCodeHost>, "pullRequests" | "refresh">,
 ) {
   const repositories = new Map<string, Repository>();
@@ -93,12 +95,13 @@ export function createStore(
       let snapshot: Snapshot | null = null;
       let failure: unknown;
       try {
-        const [open, closed, pullRequests] = await Promise.all([
-          tracker.list(repo, "open", 200),
+        const [open, closed, pullRequests, projects] = await Promise.all([
+          tracker.list(repo, "open", OPEN_LIMIT),
           tracker.list(repo, "closed", 30),
           codeHost.pullRequests(repo),
+          tracker.projects(repo, OPEN_LIMIT),
         ]);
-        snapshot = { open, closed, pullRequests };
+        snapshot = { open, closed, pullRequests, projects };
       } catch (error) {
         failure = error;
       }
@@ -110,7 +113,8 @@ export function createStore(
         entry.error = (failure instanceof Error ? failure.message : String(failure)).split("\n")[0]!.slice(0, 200);
         return;
       }
-      const serial = ({ open, closed, pullRequests }: Snapshot) => JSON.stringify([open, closed, [...pullRequests]]);
+      const serial = ({ open, closed, pullRequests, projects }: Snapshot) =>
+        JSON.stringify([open, closed, [...pullRequests], projects]);
       if (!entry.snapshot || serial(entry.snapshot) !== serial(snapshot)) entry.version++;
       Object.assign(entry, { snapshot, syncedAt: entry.triedAt, included: writes, error: null, failures: 0 });
       return;
@@ -143,6 +147,7 @@ export function createStore(
     entry.viewedAt = Date.now();
     if (refresh) {
       codeHost.refresh(repo);
+      tracker.refresh(repo);
       // One already running may have read before the user asked.
       await entry.running;
     }
