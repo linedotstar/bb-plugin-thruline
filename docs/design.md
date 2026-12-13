@@ -30,8 +30,8 @@ Code moves the cards. Agents do the work and report results.
 | --- | --- | --- |
 | Design | The conversation you were already having; writes the design into the issue | You start talking |
 | Lead | Drives the issue to done, however many pull requests; writes no code | You approve the design |
-| Build | Implements one subtask (or the whole issue) on its own branch in the issue's worktree and opens a PR with `Closes #123` | The Lead asks for it |
-| Review | A fresh thread that checks the PR against the design | The PR opens or gets a new commit |
+| Build | Implements one subtask (or the whole issue) on its own branch in the issue's worktree; once its commit passes review, pushes it and opens a PR with `Closes #123` | The Lead asks for it |
+| Review | A fresh thread that checks one commit against the design, before it is pushed | Build submits a commit |
 | Helpers | Research or side tasks, linked to the same card | A thread needs one |
 
 An issue and its subtasks share one worktree, and only Build changes files in it.
@@ -48,7 +48,8 @@ A **Track** button on a thread puts it in Talking. From there you can promote it
 ### After you approve a design
 
 - The plugin starts the build, then the review, and sends blocking findings back to the builder.
-- Each review covers one commit. The PR reaches Your review only after its latest commit has no blocking findings.
+- Each review covers one commit that has not been pushed. Its findings are recorded on the issue.
+- No PR is opened, and no commit pushed to one, until that commit has no blocking findings. A card reaches Your review when its PR is open.
 - After two review rounds with blocking findings, the card asks for you.
 - A stalled, failed or unavailable thread also flags the card.
 - You set a usage threshold as a share of your subscription limit, so helpers and reviews count too. Past it, no new builds start. Running work finishes and can go over.

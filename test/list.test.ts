@@ -9,7 +9,7 @@ const thread = (state: "waiting" | "failed" | "working" | "idle", role: "design"
   threadId: `thr_${role}`, title: role, state, role,
 });
 const work = (patch: Partial<Subtask> = {}): Subtask => ({
-  number: 1, name: "Part", stage: "building", queued: null, threads: [], pr: null, blocker: null, waiting: null, ...patch,
+  number: 1, name: "Part", stage: "building", queued: null, threads: [], pr: null, blocker: null, waiting: null, reviewPassed: false, ...patch,
 });
 const row = (patch: Partial<Subtask> = {}) => rowOf({ title: "Dark mode", url: "u", ...work(patch) });
 const need = (patch: Partial<Subtask>) => needsYou([row(patch)]).map(({ action, reason }) => ({ action, reason }));

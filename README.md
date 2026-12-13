@@ -17,6 +17,7 @@ The design is in [docs/design.md](docs/design.md).
 - Change an issue's stage from its expanded row. Closing an issue moves it to Done.
 
 - A Lead thread drives each approved issue, and each pull request has its own Build and Review threads (below).
+- Every commit is reviewed before it is pushed: no pull request opens, and none gets a new commit, until it passes.
 
 ## The list
 
@@ -56,8 +57,8 @@ under their issue once its design is approved, never as issues of their own.
 | Design | The conversation you promote or attach | Discuss, read code, write the design into the issue, split it into sub-issues, run `bb thruline ready <issue>`, check subtask designs |
 | Lead | New thread, one per issue | Start subtasks, answer their questions, write no code |
 | Subtask design | New thread, when the Lead asks | Write the detailed design into the sub-issue, run `bb thruline ready <sub-issue>` |
-| Build | New thread, one per pull request | Implement the approved design and open a PR with `Closes #N` |
-| Review | New thread, Codex by default | Review one commit, post findings on the PR, report a verdict |
+| Build | New thread, one per pull request | Implement the approved design, submit each commit for review, then push it and open a PR with `Closes #N` |
+| Review | New thread, Codex by default | Review one commit before it is pushed and report a verdict with findings |
 | Helper | Child of any of these | Research and side tasks |
 
 All of an issue's threads, its subtasks' included, share one worktree. The first thread Thruline starts
@@ -80,11 +81,16 @@ enforce anything: read the pull request yourself before merging.
 4. The issue's Design thread checks a subtask design with `bb thruline check <number>`: `--pass`
    starts the build, `--revise` sends it back and `--changes-design` asks you. You are also asked if
    the check cannot happen.
-5. A check every minute starts a Review thread for each new commit on the pull request.
-6. The review thread runs `bb thruline verdict <number> --commit <sha> --pass` (or `--blocking`).
-   A clean commit is ready for you; an issue without sub-issues moves to Your review.
+5. The Build thread commits and runs `bb thruline submit <number> --commit <sha>`, without pushing. A
+   Review thread starts for that commit and reads it from the shared repository.
+6. The review thread runs `bb thruline verdict <number> --commit <sha> --pass` (or `--blocking`) with
+   `--findings "<text>"`. The plugin posts the findings as a comment on the issue or sub-issue.
 7. Blocking findings go back to the Build thread twice in a row. The third time, the card asks for you.
    A clean commit or approving again restarts the count.
+8. After a pass, the plugin tells the Build thread to push exactly that commit and open the pull request,
+   with `Closes #N` and a summary of the review in its description. An issue without sub-issues moves
+   to Your review once its pull request has that commit. Later changes go through steps 5 to 8 again;
+   the card is back in Building meanwhile. A verdict for a commit that has been replaced asks for no push.
 
 A subtask thread asks the Lead with `bb thruline question`. The Lead replies with
 `bb thruline answer`, or `bb thruline escalate` to put the question in front of you. The plugin
@@ -94,8 +100,11 @@ question.
 A card also asks for you when its Lead, Design, Build or Review thread fails or is gone, or is
 stalled: idle for 10 minutes while something is due from it.
 
-Automatic reviews cover cards in Building or Your review that have a Build thread. They skip pull
-requests from forks, and the card asks for you instead. GitHub only links `Closes #N` on pull requests against the default branch.
+The plugin cannot stop a push; it only tells the Build thread not to. A check every minute looks at
+each pull request, and the card asks for you when its latest commit did not pass review, or when it
+comes from a fork. A passed commit that is not pushed is flagged once the Build thread has been idle
+for 10 minutes; submitting it again repeats the push instructions. GitHub only links `Closes #N` on
+pull requests against the default branch.
 
 Providers and models for Build, Review and Lead threads are plugin settings; subtask Design threads
 use the Lead's.
@@ -106,7 +115,7 @@ An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or
 subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved builds still waiting, which threads are
 tracked, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
-questions and unsent messages, and which threads were already started, so a restart or a double click
+questions and unsent messages, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
 does not start them again.
 
 ## Not verified
@@ -119,6 +128,7 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - The list page itself, including drag to reorder: only its logic is covered by tests.
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.
 - That agents follow their role instructions.
+- The submit, review, push and pull request sequence on a live repository, including multi-line `--findings`.
 - The every-minute schedule on a running server, and recovery after a real restart.
 
 ## Requirements

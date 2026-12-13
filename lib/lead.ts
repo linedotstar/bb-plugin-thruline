@@ -445,8 +445,7 @@ export function createLead(context: FlowContext) {
     const asks = escalated(repo, number);
     const build = context.buildRow(repo, number);
     if (build) {
-      const clean = pr && pr.state !== "merged" && context.reviewRow(repo, number, pr.head)?.verdict === "pass";
-      const stage = clean ? "review" : "building";
+      const stage = context.reviewedPr(build, pr) ? "review" : "building";
       return { ...state, stage, blocker: asks ?? context.blocker(repo, number, stage, pr, live) };
     }
     const row = subtaskRow(repo, number);
