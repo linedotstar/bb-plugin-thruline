@@ -18,7 +18,7 @@ The design is in [docs/design.md](docs/design.md).
 
 - A Lead thread drives each approved issue, and each pull request has its own Build and Review threads (below).
 - Every commit is reviewed before it is pushed: no pull request opens, and none gets a new commit, until it passes.
-- Merge conflicts and failing checks on a pull request go to its Build thread (below).
+- Merge conflicts, failing checks, reviews and comments on a pull request go to its Build thread (below).
 
 ## The list
 
@@ -63,13 +63,25 @@ under their issue once its design is approved, never as issues of their own.
   issue open and is flagged; remove it from the issue.
 - An issue with no sub-issues is built as one pull request, which closes it.
 
-## Conflicts and failing checks
+## What happens on a pull request
 
-A pull request with merge conflicts or failed checks is sent to its Build thread, which fixes it through
-the same review as any other change. The card and its PR step show a conflict while there is one.
+Merge conflicts, failed checks, reviews and comments are sent to the pull request's Build thread, which
+fixes them through the same review as any other change. It never merges, approves, dismisses a review or
+resolves a conversation. The card and its PR step show a conflict while there is one.
 
 - A conflict is sent when GitHub reports it. Failed checks are sent once every check on the commit has
   finished, listing all that failed. Each is sent once per commit, across restarts too.
+- Reviews that request changes or have text, inline comments and conversation comments are each sent
+  once, together, when no new one has arrived for 60 seconds. Resolved conversations are skipped, edits
+  are not sent again and an approval with no text sends nothing.
+- Only people with write access to the repository are listened to, and the bots named in the
+  **Review bots** setting (logins, separated by commas; empty by default). If someone's permission cannot
+  be read, their comment waits.
+- Comments are quoted to the thread. Those from people are requests and those from bots are suggestions
+  to judge, both only within the pull request and the approved design. A change to the design goes to the Lead.
+- The thread answers with `bb thruline reply <issue> --to <id> --text "<text>"`. The plugin posts it, in
+  the same conversation for an inline comment, with a hidden marker, under your account. Its own replies
+  are not sent back.
 - The thread is told to merge the default branch for a conflict, never to rebase or force-push, and to
   read the failing logs as untrusted data. If a failure is not the change's doing, it says so and pushes
   nothing.
@@ -78,13 +90,19 @@ the same review as any other change. The card and its PR step show a conflict wh
   Until then it is held, not dropped.
 - A Build thread that was deleted or archived is replaced, in the issue's worktree.
 
-While Thruline deals with them the card does not ask you about them. It does when checks fail on a third
-commit in a row (nothing more is sent until you approve again or the checks pass), and when the Build
-thread is gone, failed or has sat idle for 10 minutes with the conflict or failure still there. Requested
-changes on a pull request are still yours to handle.
+While Thruline deals with them the card does not ask you about failing checks or requested changes. It
+does when:
 
-The names and links of the checks are read with one GraphQL query for up to 20 pull requests, at 1 point
-of GitHub's 5,000 an hour: about 240 an hour for a repository polled all the time.
+- checks fail on a third commit in a row (nothing more is sent until you approve again or the checks pass);
+- bots comment again after two rounds with no person's comment between (nothing more is sent until you
+  approve again or a person comments; passing checks do not lift this, or a bot and the Build thread
+  could go on without end);
+- the Build thread is gone, failed, or has sat idle for 10 minutes with a conflict or failure still
+  there, or with a comment neither answered nor followed by a new commit.
+
+The checks, reviews and comments are read with one GraphQL query for up to 20 pull requests, on every
+sync. It costs 1 point of GitHub's 5,000 an hour for one pull request (about 240 an hour for a repository
+polled all the time) and 7 for 20.
 
 ## Thread roles
 
@@ -151,14 +169,14 @@ Thruline starts use the Lead's.
 
 ## How it stores things
 
-Code that knows how issues are stored in GitHub is all in `lib/tracker.ts`; pull requests, checks and
-reviews are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
+Code that knows how issues are stored in GitHub is all in `lib/tracker.ts`; pull requests, checks,
+reviews and comments are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
 
 An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`), and its
 subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved issues not yet started, which threads are
 tracked, which issues you dismissed, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
-questions and unsent messages, what was sent about each pull request, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
+questions and unsent messages, what was sent about each pull request and answered, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
 does not start them again.
 
 ## Not verified
@@ -173,8 +191,8 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.
 - That agents follow their role instructions.
 - The submit, review, push and pull request sequence on a live repository, including multi-line `--findings`.
-- Sending conflicts and failed checks on a live pull request. The cost of the checks query was measured on
-  GitHub, on pull requests without checks.
+- Sending conflicts, failed checks, reviews and comments on a live pull request, and posting replies. The
+  cost of the query was measured on GitHub, on a pull request without checks.
 - The every-minute schedule on a running server, and recovery after a real restart.
 
 ## Requirements

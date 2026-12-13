@@ -9,6 +9,7 @@ import {
   type LinkRole, type Role,
 } from "./lib/board";
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
+import { botName } from "./lib/events";
 import { MIGRATIONS, createFlow } from "./lib/flow";
 import { createQueue } from "./lib/queue";
 import { waitsNote } from "./lib/subtasks";
@@ -18,6 +19,7 @@ import { githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } fr
 
 const CHANGED = "changed";
 const MAX_FINDINGS = 30_000;
+const MAX_REPLY = 30_000;
 
 const threadRef = z.object({
   threadId: z.string(),
@@ -44,7 +46,7 @@ const subtask = z.object({
   approved: z.boolean(),
   threads: z.array(cardThread),
   pr: pullRequest.nullable(),
-  // Conflicts and failing checks go to the Build thread, not to the user.
+  // What happens on the pull request goes to the Build thread, not to the user.
   handled: z.boolean(),
   // The commit last handed to review passed it.
   reviewPassed: z.boolean(),
@@ -226,6 +228,12 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         description: "Leave empty for the provider's default.",
         default: "",
       },
+      reviewBots: {
+        type: "string",
+        label: "Review bots",
+        description: "Logins of bots whose pull request reviews and comments go to Build threads, separated by commas.",
+        default: "",
+      },
     });
 
     const changed = () => bb.realtime.publish(CHANGED, {});
@@ -319,6 +327,9 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       async leader() {
         const { leadProvider, leadModel } = await settings.get();
         return { providerId: leadProvider.trim(), model: leadModel.trim() };
+      },
+      async reviewBots() {
+        return new Set((await settings.get()).reviewBots.split(",").map(botName).filter(Boolean));
       },
     });
     // One check at a time. A change seen while one runs starts another after it.
@@ -732,6 +743,22 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
               if (!commit) throw new PluginCliError("Give --commit.");
               const id = issueArgument(input.positionals.issue);
               return reply(flow.submit(thread(ctx), id, commit));
+            },
+          }),
+          reply: cliCommand({
+            summary: "Reply to a pull request comment or review you were sent, from the Build thread",
+            positionals,
+            options: {
+              to: { type: "string", description: "The id of the comment or review" },
+              text: { type: "string", description: "The reply" },
+            },
+            async run(input, ctx) {
+              const { to } = input.options;
+              const text = input.options.text?.trim();
+              if (!to || !text) throw new PluginCliError("Give --to and --text.");
+              if (text.length > MAX_REPLY) throw new PluginCliError(`Keep the reply under ${MAX_REPLY} characters.`);
+              const id = issueArgument(input.positionals.issue);
+              return reply(flow.reply(thread(ctx), id, to, text));
             },
           }),
           verdict: cliCommand({

@@ -123,7 +123,7 @@ function pullRequest(work: Subtask, issue: string): Standing {
   const requested = pr.changesRequested ? "changes requested" : null;
   const trouble = broken ?? requested;
   // Blocked only when the row points here, not while an agent is still on it.
-  const asked = (work.handled ? null : broken) ?? requested;
+  const asked = work.handled ? null : trouble;
   if (asked && subtaskNeed(work, issue)?.action.kind === "pr") return { state: "blocked", note: asked, target };
   if (stage === "review" && pr.state !== "draft") return { state: "waiting", note: "review", target };
   const note = pr.state === "draft" ? "draft"

@@ -17,6 +17,25 @@ export interface PullRequest {
   mergeable: "clean" | "conflicting" | "unknown";
   /** The head's checks by name, or null when they were not read. */
   checkRuns: Check[] | null;
+  /** Reviews and comments, without those of resolved conversations and Thruline's replies. Unset when not read. */
+  comments?: PrComment[];
+}
+
+export interface PrComment {
+  id: string;
+  /** A review, a comment on a line or one in the pull request's conversation. */
+  kind: "review" | "inline" | "comment";
+  author: string;
+  /** GitHub marks the author as a bot. */
+  bot: boolean;
+  body: string;
+  /** When it was posted, in milliseconds. */
+  at: number;
+  changesRequested: boolean;
+  file: string | null;
+  line: number | null;
+  /** For an inline comment, the comment its conversation started with, which a reply goes under. */
+  replyTo: string | null;
 }
 
 export interface Check {
@@ -104,15 +123,44 @@ const mergeability = (value: string | undefined): PullRequest["mergeable"] =>
   value === "MERGEABLE" ? "clean" : value === "CONFLICTING" ? "conflicting" : "unknown";
 
 // The checks by name, since the rolled-up state can read as failing while others
-// still run. Pull requests share a query: 20 of them cost 1 point.
+// still run, and what was said on the pull request. Pull requests share a query:
+// 1 of them costs 1 point and 20 cost 7.
 const CHECK_BATCH = 20;
 
-const checkRunsOf = (number: number, after: string | null) =>
-  `p${number}: pullRequest(number: ${number}) { headRefOid commits(last: 1) { nodes { commit { statusCheckRollup {
-    contexts(first: 100${after ? `, after: ${JSON.stringify(after)}` : ""}) { pageInfo { hasNextPage endCursor } nodes {
+/** Starts a Thruline reply, which carries the user's account. */
+const REPLY_MARKER = "<!-- thruline -->";
+
+const AUTHOR = "author { __typename login }";
+const PAGE = "pageInfo { hasNextPage endCursor }";
+
+const after = (cursor: string | null) => (cursor ? `, after: ${JSON.stringify(cursor)}` : "");
+
+/** What is read of each pull request, a page at a time. */
+const PARTS = {
+  checks: (cursor: string | null) =>
+    `commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100${after(cursor)}) { ${PAGE} nodes {
       ... on CheckRun { name detailsUrl status conclusion }
       ... on StatusContext { context targetUrl state }
-    } } } } } } }`;
+    } } } } } }`,
+  reviews: (cursor: string | null) =>
+    `reviews(first: 100, states: [APPROVED, CHANGES_REQUESTED, COMMENTED]${after(cursor)}) { ${PAGE} nodes { id state body submittedAt ${AUTHOR} } }`,
+  comments: (cursor: string | null) =>
+    `comments(first: 100${after(cursor)}) { ${PAGE} nodes { id body createdAt ${AUTHOR} } }`,
+  // Each conversation counts against the query's cost, its comments do not.
+  reviewThreads: (cursor: string | null) =>
+    `reviewThreads(first: 30${after(cursor)}) { ${PAGE} nodes { isResolved path line originalLine comments(last: 100) { nodes {
+      id replyTo { fullDatabaseId } fullDatabaseId state body createdAt publishedAt ${AUTHOR}
+    } } } }`,
+};
+type Part = keyof typeof PARTS;
+/** The parts still to be read, each with where to go on from. */
+type Cursors = Partial<Record<Part, string | null>>;
+const FIRST_PAGES: Cursors = { checks: null, reviews: null, comments: null, reviewThreads: null };
+
+const pullRequestQuery = (number: number, cursors: Cursors) =>
+  `p${number}: pullRequest(number: ${number}) { headRefOid ${
+    (Object.entries(cursors) as Array<[Part, string | null]>).map(([part, cursor]) => PARTS[part](cursor)).join("\n")
+  } }`;
 
 /** A check run, or a commit status, which has a context and a state. */
 interface RawCheck {
@@ -125,13 +173,91 @@ interface RawCheck {
   state?: string;
 }
 
+interface Connection<T> {
+  pageInfo: { hasNextPage: boolean; endCursor: string };
+  nodes: T[];
+}
+
+interface RawComment {
+  id: string;
+  body: string;
+  /** Null for a deleted account. */
+  author: { __typename: string; login: string } | null;
+  createdAt?: string;
+  publishedAt?: string | null;
+  submittedAt?: string | null;
+  state?: string;
+  fullDatabaseId?: string;
+  replyTo?: { fullDatabaseId: string } | null;
+}
+
+interface RawThread {
+  isResolved: boolean;
+  path: string;
+  line: number | null;
+  originalLine: number | null;
+  comments: { nodes: RawComment[] };
+}
+
 interface CheckedPullRequest {
   headRefOid: string;
-  commits: {
-    nodes: Array<{ commit: { statusCheckRollup: {
-      contexts: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawCheck[] };
-    } | null } }>;
+  commits?: { nodes: Array<{ commit: { statusCheckRollup: { contexts: Connection<RawCheck> } | null } }> };
+  reviews?: Connection<RawComment>;
+  comments?: Connection<RawComment>;
+  reviewThreads?: Connection<RawThread>;
+}
+
+function toComment(
+  raw: RawComment,
+  kind: PrComment["kind"],
+  where: Partial<Pick<PrComment, "file" | "line" | "replyTo">> = {},
+): PrComment[] {
+  if (!raw.author || raw.body.startsWith(REPLY_MARKER)) return [];
+  return [{
+    id: raw.id,
+    kind,
+    author: raw.author.login,
+    bot: raw.author.__typename === "Bot",
+    body: raw.body,
+    at: Date.parse(raw.submittedAt ?? raw.publishedAt ?? raw.createdAt ?? ""),
+    changesRequested: raw.state === "CHANGES_REQUESTED",
+    file: null,
+    line: null,
+    replyTo: null,
+    ...where,
+  }];
+}
+
+/** What one page says. A review with no text that requests nothing says nothing. */
+const commentsOf = (node: CheckedPullRequest): PrComment[] => [
+  ...(node.reviews?.nodes ?? [])
+    .filter((raw) => raw.state === "CHANGES_REQUESTED" || raw.body.trim())
+    .flatMap((raw) => toComment(raw, "review")),
+  ...(node.comments?.nodes ?? []).flatMap((raw) => toComment(raw, "comment")),
+  ...(node.reviewThreads?.nodes ?? []).filter((thread) => !thread.isResolved).flatMap((thread) =>
+    thread.comments.nodes
+      // A pending comment is part of a review its author has not submitted.
+      .filter((raw) => raw.state !== "PENDING")
+      .flatMap((raw) => toComment(raw, "inline", {
+        file: thread.path,
+        line: thread.line ?? thread.originalLine,
+        replyTo: raw.replyTo?.fullDatabaseId ?? raw.fullDatabaseId!,
+      })),
+  ),
+];
+
+/** Where to go on from, or null when everything has been read. */
+function nextPages(node: CheckedPullRequest): Cursors | null {
+  const connections = {
+    checks: node.commits?.nodes[0]?.commit.statusCheckRollup?.contexts,
+    reviews: node.reviews,
+    comments: node.comments,
+    reviewThreads: node.reviewThreads,
   };
+  const more = Object.entries(connections).flatMap(([part, found]) =>
+    found?.pageInfo.hasNextPage ? [[part, found.pageInfo.endCursor]] : [],
+  );
+  return more.length > 0 ? Object.fromEntries(more) as Cursors : null;
 }
 
 const FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
@@ -152,7 +278,7 @@ const toCheck = (raw: RawCheck): Check => ({
 
 /**
  * `rest` chooses the REST reads, which the real `gh` uses. `units` names the
- * issues with work under way, whose pull requests' checks are read by name.
+ * issues with work under way, whose pull requests' checks and comments are read.
  */
 export function githubCodeHost(
   run: RunGh,
@@ -179,12 +305,12 @@ export function githubCodeHost(
     }
   }
 
-  async function addCheckRuns(repo: string, found: Map<string, PullRequest>): Promise<void> {
+  async function addDetails(repo: string, found: Map<string, PullRequest>): Promise<void> {
     const [owner, name] = repo.split("/") as [string, string];
     const wanted = units(repo);
     const queue = [...found]
       .filter(([issue, pr]) => wanted.has(issue) && pr.state !== "merged" && !pr.fork)
-      .map(([, pr]) => ({ pr, after: null as string | null, runs: [] as Check[] }));
+      .map(([, pr]) => ({ pr, cursors: FIRST_PAGES, runs: [] as Check[], comments: [] as PrComment[] }));
     while (queue.length > 0) {
       // A pull request that closes two issues is asked for once.
       const batch = new Map<number, typeof queue>();
@@ -195,7 +321,7 @@ export function githubCodeHost(
       const out = await run([
         "api", "graphql", "-f",
         `query=query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
-          ${[...batch].map(([number, [first]]) => checkRunsOf(number, first!.after)).join("\n")} } }`,
+          ${[...batch].map(([number, [first]]) => pullRequestQuery(number, first!.cursors)).join("\n")} } }`,
         "-f", `owner=${owner}`, "-f", `name=${name}`,
       ]);
       const { data } = JSON.parse(out) as { data: { repository: Record<string, CheckedPullRequest | null> } };
@@ -204,10 +330,12 @@ export function githubCodeHost(
         for (const entry of entries) {
           // Pushed to since it was listed: what was read is not about this head.
           if (!node || node.headRefOid !== entry.pr.head) continue;
-          const contexts = node.commits.nodes[0]?.commit.statusCheckRollup?.contexts;
+          const contexts = node.commits?.nodes[0]?.commit.statusCheckRollup?.contexts;
           entry.runs.push(...(contexts?.nodes.map(toCheck) ?? []));
-          if (contexts?.pageInfo.hasNextPage) queue.push({ ...entry, after: contexts.pageInfo.endCursor });
-          else entry.pr.checkRuns = entry.runs;
+          entry.comments.push(...commentsOf(node));
+          const cursors = nextPages(node);
+          if (cursors) queue.push({ ...entry, cursors });
+          else Object.assign(entry.pr, { checkRuns: entry.runs, comments: entry.comments });
         }
       }
     }
@@ -252,7 +380,7 @@ export function githubCodeHost(
   async function pullRequests(repo: string): Promise<Map<string, PullRequest>> {
     return reads.cached(`${repo}:pullRequests`, async () => {
       const found = (rest ? await restPullRequests(repo) : null) ?? await listPullRequests(repo);
-      await addCheckRuns(repo, found);
+      await addDetails(repo, found);
       return found;
     });
   }
@@ -285,5 +413,22 @@ export function githubCodeHost(
     return found;
   }
 
-  return { pullRequests };
+  /** Whether the user can write to the repository. Throws when that cannot be read. */
+  async function canWrite(repo: string, login: string): Promise<boolean> {
+    const out = await run(["api", `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`]);
+    return ["admin", "write"].includes((JSON.parse(out) as { permission: string }).permission);
+  }
+
+  /** Posts under an inline comment, or else on the pull request. Returns the new comment's ID. */
+  async function reply(repo: string, pr: number, replyTo: string | null, text: string): Promise<string> {
+    const path = replyTo
+      ? `repos/${repo}/pulls/${pr}/comments/${replyTo}/replies`
+      : `repos/${repo}/issues/${pr}/comments`;
+    // -f takes the text as it is; -F would read a file named by a leading "@".
+    const out = await run(["api", "--method", "POST", path, "-f", `body=${REPLY_MARKER}\n${text}`]);
+    reads.invalidate(repo);
+    return (JSON.parse(out) as { node_id: string }).node_id;
+  }
+
+  return { pullRequests, canWrite, reply };
 }
