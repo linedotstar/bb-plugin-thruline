@@ -101,7 +101,7 @@ export function graphql(
   }
   const state = /states: \[(\w+)\]/.exec(value("query")!)?.[1];
   const found = state
-    ? { issues: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: issues.filter((i) => i.state === state).map(node) } }
+    ? { issues: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: issues.filter((i) => i.state === state).slice(0, Number(value("size"))).map(node) } }
     : { issue: node(find(Number(value("number")))) };
   return JSON.stringify({ data: { repository: found } });
 }

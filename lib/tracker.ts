@@ -651,13 +651,18 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     reads.invalidate(repo);
   }
 
-  async function clarify(repo: string, id: string, clarification: Clarification): Promise<void> {
+  /** The description as GitHub has it now. */
+  async function body(repo: string, id: string): Promise<string> {
     const out = await run(["issue", "view", id, "--repo", repo, "--json", "body"]);
-    const body = withClarification((JSON.parse(out) as { body: string }).body, clarification);
-    if (body === null) return;
-    await run(["issue", "edit", id, "--repo", repo, `--body=${body}`]);
+    return (JSON.parse(out) as { body: string }).body;
+  }
+
+  async function clarify(repo: string, id: string, clarification: Clarification): Promise<void> {
+    const changed = withClarification(await body(repo, id), clarification);
+    if (changed === null) return;
+    await run(["issue", "edit", id, "--repo", repo, `--body=${changed}`]);
     reads.invalidate(repo);
   }
 
-  return { list, view, projects, refresh, create, setStage, comment, clarify, close };
+  return { list, view, body, projects, refresh, create, setStage, comment, clarify, close };
 }

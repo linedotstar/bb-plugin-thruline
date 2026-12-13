@@ -2,6 +2,7 @@
 // are its subtasks; the plugin database remembers which threads are tracked, what they
 // link to and what the automation in lib/flow.ts has already done. The page and
 // the background check read GitHub from the copy in lib/store.ts.
+import { createHash } from "node:crypto";
 import { PluginCliError, cliCommand, defineCli, defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -86,12 +87,68 @@ const card = z.object({
   blocked,
   // The open GitHub projects of an open issue.
   projects: z.array(z.object({ id: z.string(), title: z.string() })),
+  // How many sub-issues the issue has, approved or not.
+  subIssueCount: z.number(),
   // Sub-issues, once the design is approved. Empty when there are none to show.
   subtasks: z.array(subtask),
 });
 export type Card = z.infer<typeof card>;
 export type ThreadRef = z.infer<typeof threadRef>;
 export type CardThread = z.infer<typeof cardThread>;
+
+// What a thread's banner and design tab show.
+const threadCard = z.discriminatedUnion("kind", [
+  // Neither tracked nor linked to an issue.
+  z.object({ kind: z.literal("none") }),
+  // Tracked, with no issue yet.
+  z.object({
+    kind: z.literal("inbox"),
+    thread: threadRef,
+    // The repository New issue and Attach act on, and the others to choose from
+    // when the thread's own project has none.
+    projectId: z.string().nullable(),
+    projects: z.array(z.object({ id: z.string(), name: z.string() })),
+    attachable: z.array(z.object({ id: z.string(), title: z.string() })),
+    error: z.string().nullable(),
+  }),
+  z.object({
+    kind: z.literal("issue"),
+    projectId: z.string(),
+    repo: z.string(),
+    card,
+    designThreadId: z.string().nullable(),
+  }),
+]);
+export type ThreadCard = z.infer<typeof threadCard>;
+
+// An issue's description and subtasks, as GitHub has them now.
+const design = z.object({
+  title: z.string(),
+  url: z.string(),
+  body: z.string(),
+  // Sent with an approval, which is refused if the design is not this one any more.
+  version: z.string(),
+  subtasks: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    url: z.string(),
+    state: z.enum(["open", "completed", "dropped"]),
+    blocked,
+  })),
+});
+export type Design = z.infer<typeof design>;
+
+/**
+ * Changes with what the design tab shows: the description and, of each subtask,
+ * its title, state and blockers. A closed one's blockers are not shown.
+ */
+const designVersion = (body: string, { subIssues }: IssueData): string =>
+  createHash("sha256")
+    .update(JSON.stringify([body.replace(/\r\n?/g, "\n").trim(), subIssues.map((sub) =>
+      [sub.id, sub.title, sub.state, sub.state === "open" ? [...sub.waitsOn].sort() : []])]))
+    .digest("hex");
+
+class DesignChanged extends Error {}
 
 const repoName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
 const issueId = z.string().refine(isIssueId, "Not an issue ID");
@@ -148,10 +205,21 @@ export const rpcContract = defineRpcContract({
     input: z.object({ threadId: z.string(), projectId: z.string(), id: issueId, role: z.enum(LINK_ROLES) }),
     output: ok,
   },
+  threadCard: {
+    // projectId picks the repository for a tracked thread whose own project has none.
+    // An archived thread, or one whose environment is gone, has nothing unless the design tab asks.
+    input: z.object({ threadId: z.string(), projectId: z.string().optional(), tab: z.boolean().optional() }),
+    output: threadCard,
+  },
+  issueDesign: {
+    input: z.object({ repo: repoName, id: issueId }),
+    output: design,
+  },
   approve: {
-    input: z.object({ projectId: z.string(), id: issueId }),
-    // Null while the issue is blocked.
-    output: z.object({ threadId: z.string().nullable() }),
+    // `seen` is the version of the design the user read.
+    input: z.object({ projectId: z.string(), id: issueId, seen: z.string().optional() }),
+    // Null while the issue is blocked. `stale`: nothing was approved, the design has changed.
+    output: z.object({ threadId: z.string().nullable(), stale: z.boolean().optional() }),
   },
   // Importing an issue written outside Thruline.
   design: {
@@ -162,8 +230,8 @@ export const rpcContract = defineRpcContract({
   dismissIssue: { input: z.object({ repo: repoName, id: issueId }), output: ok },
   // A sub-issue added since the design was approved, or with a changed design.
   approveSubtask: {
-    input: z.object({ repo: repoName, parent: issueId, id: issueId }),
-    output: ok,
+    input: z.object({ repo: repoName, parent: issueId, id: issueId, seen: z.string().optional() }),
+    output: z.object({ ok: z.boolean(), stale: z.boolean().optional() }),
   },
   // Gives an issue the priority of the target.
   reorder: {
@@ -178,6 +246,7 @@ interface Row {
   repo: string | null;
   issue: string | null;
   role: LinkRole | "lead";
+  tracked: number;
 }
 
 /** `expose` gives tests one round of the poller. */
@@ -593,7 +662,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         const handled = flow.handles(project.repo, id, stage);
         return [{
           id, title, url, stage, threads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting, asking,
-          blocked, projects: githubProjects.byIssue[id] ?? [], subtasks,
+          blocked, projects: githubProjects.byIssue[id] ?? [], subIssueCount: issue.subIssues.length, subtasks,
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
@@ -635,7 +704,133 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       }
     }
 
+    /** The tracked row a thread belongs to: its own, or for a helper its parent's. */
+    async function threadRow(threadId: string) {
+      const thread = await bb.sdk.threads.get({ threadId });
+      let current = thread;
+      const seen = new Set<string>();
+      while (!seen.has(current.id)) {
+        seen.add(current.id);
+        const row = rowFor(current.id);
+        if (row?.tracked) {
+          // A helper of a thread with no issue has nothing to show.
+          return current === thread || row.issue !== null ? { thread, row } : null;
+        }
+        if (!current.parentThreadId || current.visibility === "hidden") return null;
+        current = await bb.sdk.threads.get({ threadId: current.parentThreadId });
+      }
+      return null;
+    }
+
+    /** Archived, or left without the environment it had. */
+    async function ended({ archivedAt, environmentId }: { archivedAt: number | null; environmentId: string | null }) {
+      if (archivedAt !== null) return true;
+      // None yet while a new thread is being prepared.
+      if (environmentId === null) return false;
+      try {
+        const { status, lifecycle } = await bb.sdk.environments.get({ environmentId });
+        return status === "destroyed" || lifecycle.phase === "teardown" || lifecycle.phase === "destroyed";
+      } catch (error) {
+        // Any other failure does not say that it is gone.
+        return (error as { status?: number }).status === 404;
+      }
+    }
+
+    async function cardOfThread(threadId: string, chosen?: string, tab?: boolean): Promise<ThreadCard> {
+      // Most threads are not Thruline's, so GitHub is not read for them.
+      const found = await threadRow(threadId).catch(() => null);
+      if (!found) return { kind: "none" };
+      const { thread, row } = found;
+      if (!tab && (await ended(thread))) return { kind: "none" };
+      const all = await projects();
+      const own = row.repo ?? all.find((project) => project.id === row.project_id)?.repo ?? null;
+      const usable = own ? all.filter((project) => project.repo === own) : all;
+      const project = usable.find((candidate) => candidate.id === chosen) ??
+        usable.find((candidate) => candidate.id === row.project_id) ?? usable[0];
+      if (row.issue === null) {
+        let attachable: Array<{ id: string; title: string }> = [];
+        let error: string | null = null;
+        if (project) {
+          try {
+            const { cards, offBoard } = await board(project.id);
+            attachable = [...cards.filter((candidate) => candidate.stage !== "done"), ...offBoard]
+              .map(({ id, title }) => ({ id, title }));
+          } catch (cause) {
+            error = cause instanceof Error ? cause.message : String(cause);
+          }
+        }
+        return {
+          kind: "inbox",
+          thread: {
+            threadId,
+            title: thread.title ?? thread.titleFallback ?? "Untitled thread",
+            state: threadState(thread),
+          },
+          projectId: project?.id ?? null,
+          projects: usable.map(({ id, name }) => ({ id, name })),
+          attachable,
+          error,
+        };
+      }
+      if (!project) return { kind: "none" };
+      const { repo } = project;
+      const { cards } = await board(project.id);
+      const holds = (id: string) =>
+        cards.find((candidate) => candidate.id === id || candidate.subtasks.some((sub) => sub.id === id));
+      let shown = holds(row.issue);
+      if (!shown) {
+        // A subtask not listed yet, or an issue closed too long ago to be listed.
+        const linked = await tracker.view(repo, row.issue);
+        const issue = linked.parent === null ? linked : await tracker.view(repo, linked.parent);
+        shown = holds(issue.id);
+        if (!shown && issue.stage === "done") {
+          const { id, title, url } = issue;
+          shown = {
+            id, title, url, stage: "done", threads: [], pr: null, handled: false, reviewPassed: false, blocker: null,
+            approved: false, waiting: null, asking: null, blocked: null, projects: [],
+            subIssueCount: issue.subIssues.length, subtasks: [],
+          };
+        }
+      }
+      if (!shown) return { kind: "none" };
+      const live = new Set((await allThreads()).map((candidate) => candidate.id));
+      const designThreadId = flow.lead.designers(repo, shown.id).find((id) => live.has(id)) ?? null;
+      return { kind: "issue", projectId: project.id, repo, card: shown, designThreadId };
+    }
+
+    async function readDesign(repo: string, id: string): Promise<Design> {
+      const [issue, body] = await Promise.all([tracker.view(repo, id), tracker.body(repo, id)]);
+      return {
+        title: issue.title,
+        url: issue.url,
+        body,
+        version: designVersion(body, issue),
+        subtasks: issue.subIssues.map((sub) => ({
+          id: sub.id,
+          title: sub.title,
+          url: sub.url,
+          state: sub.state,
+          blocked: sub.state === "open" ? blockedOf(repo, sub.waitsOn) : null,
+        })),
+      };
+    }
+
+    /** Refuses an approval of a design that has changed since it was read. */
+    const unchanged = (repo: string, seen: string | undefined) =>
+      seen === undefined
+        ? undefined
+        : async (issue: IssueData) => {
+          if (designVersion(await tracker.body(repo, issue.id), issue) !== seen) throw new DesignChanged();
+        };
+
     bb.rpc.register(rpcContract, {
+      threadCard({ threadId, projectId, tab }) {
+        return cardOfThread(threadId, projectId, tab);
+      },
+      async issueDesign({ repo, id }) {
+        await requireProject(repo);
+        return readDesign(repo, id);
+      },
       async projects() {
         return { projects: await projects() };
       },
@@ -695,15 +890,25 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         flow.dismiss(repo, id);
         return { ok: true as const };
       },
-      async approve({ projectId, id }) {
+      async approve({ projectId, id, seen }) {
         const repo = await repoFor(projectId);
         if (!repo) throw new Error("That project has no GitHub repository.");
-        return flow.approve(projectId, repo, id);
+        try {
+          return await flow.approve(projectId, repo, id, unchanged(repo, seen));
+        } catch (error) {
+          if (error instanceof DesignChanged) return { threadId: null, stale: true };
+          throw error;
+        }
       },
-      async approveSubtask({ repo, parent, id }) {
+      async approveSubtask({ repo, parent, id, seen }) {
         await requireProject(repo);
-        await flow.approveSubtask(repo, parent, id);
-        return { ok: true as const };
+        try {
+          await flow.approveSubtask(repo, parent, id, unchanged(repo, seen));
+        } catch (error) {
+          if (error instanceof DesignChanged) return { ok: false, stale: true };
+          throw error;
+        }
+        return { ok: true };
       },
       async reorder({ repo, id, target }) {
         await requireProject(repo);

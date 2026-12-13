@@ -713,7 +713,13 @@ export function createFlow({
   }
 
   /** Approving starts the work at once. Returns the Lead thread, or null while the issue is blocked. */
-  async function approve(projectId: string, repo: string, id: string): Promise<{ threadId: string | null }> {
+  async function approve(
+    projectId: string,
+    repo: string,
+    id: string,
+    // Throws when the issue is not what the user approved.
+    guard?: (issue: IssueData) => Promise<void>,
+  ): Promise<{ threadId: string | null }> {
     const failure = await serial(repo, id, async () => {
       const issue = await tracker.view(repo, id);
       const stage = issue.stage;
@@ -721,6 +727,8 @@ export function createFlow({
       if (stage === "building" && ((await lead.liveLead(repo, id)) || (await liveBuild(repo, id)))) return null;
       if (stage !== "ready") throw new Error(`#${id} is not in Ready.`);
       if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}. Approve that one.`);
+      // The subtasks approved below are the ones checked here.
+      await guard?.(issue);
       lead.approveSubtasks(repo, issue);
       queue.approve(repo, id, projectId);
       errors.delete(keyOf(repo, id));
@@ -732,8 +740,13 @@ export function createFlow({
   }
 
   /** Approves one subtask: added since the approval, or with a changed design. */
-  async function approveSubtask(repo: string, parent: string, id: string): Promise<void> {
-    await lead.approveSubtask(repo, parent, id);
+  async function approveSubtask(
+    repo: string,
+    parent: string,
+    id: string,
+    guard?: (issue: IssueData) => Promise<void>,
+  ): Promise<void> {
+    await lead.approveSubtask(repo, parent, id, guard);
     await serial(repo, parent, async () => lead.tick(repo, await tracker.view(repo, parent)))
       .then(() => lead.flush())
       .catch((error) => bb.log.warn(`${keyOf(repo, parent)} not advanced yet: ${String(error)}`));

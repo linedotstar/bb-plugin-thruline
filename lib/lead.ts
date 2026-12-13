@@ -324,9 +324,16 @@ export function createLead(context: FlowContext) {
   }
 
   /** The user approves a subtask added since the design was approved, or a changed design. */
-  async function approveSubtask(repo: string, parent: string, id: string): Promise<void> {
+  async function approveSubtask(
+    repo: string,
+    parent: string,
+    id: string,
+    // Throws when the issue is not what the user approved.
+    guard?: (issue: IssueData) => Promise<void>,
+  ): Promise<void> {
     await serial(repo, parent, async () => {
       const issue = await tracker.view(repo, parent);
+      await guard?.(issue);
       if (!issue.subIssues.some((sub) => sub.id === id && sub.local)) {
         throw new Error(`#${id} is not a subtask of #${parent}.`);
       }

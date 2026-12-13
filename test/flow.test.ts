@@ -2214,3 +2214,152 @@ describe("poller", () => {
     await vi.waitFor(() => expect(w.started()).toEqual(["1"]));
   });
 });
+
+describe("from an issue's threads", () => {
+  type World = ReturnType<typeof world>;
+  const threadCard = (w: World, threadId: string) =>
+    w.harness.behavior.callRpc("threadCard", { threadId }) as Promise<any>;
+  const read = (w: World, id = "1") => w.harness.behavior.callRpc("issueDesign", { repo: "me/app", id }) as Promise<any>;
+  const approveSeen = (w: World, seen: string) =>
+    w.harness.behavior.callRpc("approve", { projectId: "proj_1", id: "1", seen }) as Promise<any>;
+  const attach = async (w: World) => {
+    await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "design" });
+  };
+
+  it("shows nothing for an untracked thread, and reads nothing from GitHub for it", async () => {
+    const w = world();
+    w.gh.down = true;
+    expect(await threadCard(w, "thr_design")).toEqual({ kind: "none" });
+  });
+
+  it("has no banner on an archived thread or one whose environment is gone, but keeps the design tab", async () => {
+    const w = world();
+    await attach(w);
+    const [design] = w.threads;
+    const environmentId = w.addEnvironment("proj_1");
+    const gone = w.addEnvironment("proj_1", { status: "destroyed" });
+    const removing = w.addEnvironment("proj_1", { lifecycle: { phase: "teardown" } });
+    const kind = async (patch: object, tab?: boolean) => {
+      w.threads[0] = { ...design!, ...patch };
+      const input = { threadId: "thr_design", tab };
+      return ((await w.harness.behavior.callRpc("threadCard", input)) as any).kind;
+    };
+    expect(await kind({ environmentId })).toBe("issue");
+    for (const patch of [{ archivedAt: 1 }, { environmentId: gone }, { environmentId: removing }, { environmentId: "env_deleted" }]) {
+      expect(await kind(patch)).toBe("none");
+      expect(await kind(patch, true)).toBe("issue");
+    }
+  });
+
+  it("offers a tracked thread with no issue what the Inbox does", async () => {
+    const w = world();
+    await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
+    expect(await threadCard(w, "thr_design")).toMatchObject({
+      kind: "inbox", projectId: "proj_1", thread: { threadId: "thr_design", title: "Design chat" },
+      attachable: [{ id: "1" }],
+    });
+    // Its helpers are neither tracked nor linked.
+    w.threads.push(makeThreadResponse({ id: "thr_help", projectId: "proj_1", parentThreadId: "thr_design" }));
+    expect(await threadCard(w, "thr_help")).toEqual({ kind: "none" });
+  });
+
+  it("finds the issue of a linked thread, of its helpers and of a subtask's thread", async () => {
+    const w = world();
+    w.issues.push({ number: 2, state: "OPEN", labels: [], parent: 1 });
+    await attach(w);
+    w.threads.push(makeThreadResponse({ id: "thr_help", projectId: "proj_1", parentThreadId: "thr_design" }));
+    for (const threadId of ["thr_design", "thr_help"]) {
+      expect(await threadCard(w, threadId)).toMatchObject({
+        kind: "issue", projectId: "proj_1", repo: "me/app", designThreadId: "thr_design",
+        card: { id: "1", stage: "ready", subIssueCount: 1 },
+      });
+    }
+    await w.approve();
+    await w.cli(w.threadOf("lead")!, "start", "2");
+    expect(await threadCard(w, w.threadOf("build", 2)!)).toMatchObject({ kind: "issue", card: { id: "1" } });
+  });
+
+  it("shows an issue closed too long ago to be listed as done", async () => {
+    const w = world();
+    await attach(w);
+    w.issue.state = "CLOSED";
+    w.issue.stateReason = "COMPLETED";
+    // The fake lists in this order, and only the first thirty closed ones are read.
+    w.issues.unshift(...Array.from({ length: 30 }, (_, i) => (
+      { number: i + 2, state: "CLOSED", stateReason: "COMPLETED", labels: ["thruline:review"] }
+    )));
+    expect(await threadCard(w, "thr_design")).toMatchObject({ kind: "issue", card: { id: "1", stage: "done" } });
+  });
+
+  it("reads the description and subtasks of an issue", async () => {
+    const w = world();
+    w.issue.body = "## Goal";
+    w.issues.push({ number: 2, state: "OPEN", labels: [], parent: 1 });
+    w.issues.push({ number: 3, state: "OPEN", labels: [], parent: 1, blockedBy: [2] });
+    expect(await read(w)).toMatchObject({
+      body: "## Goal",
+      subtasks: [{ id: "2", state: "open", blocked: null }, { id: "3", blocked: { by: [{ name: "#2" }] } }],
+    });
+  });
+
+  it("approves the design that was read", async () => {
+    const w = world();
+    w.issue.body = "Use the system setting.";
+    const { version } = await read(w);
+    expect(await approveSeen(w, version)).toMatchObject({ threadId: "thr_1" });
+    expect(w.stageNow()).toBe("building");
+  });
+
+  it("asks for a reread when the description or the subtasks changed", async () => {
+    const w = world();
+    w.issue.body = "Use the system setting.";
+    const first = await read(w);
+    w.issue.body = "Add a switch.";
+    expect(await approveSeen(w, first.version)).toEqual({ threadId: null, stale: true });
+    const second = await read(w);
+    w.issues.push({ number: 2, state: "OPEN", labels: [], parent: 1 });
+    expect(await approveSeen(w, second.version)).toEqual({ threadId: null, stale: true });
+    expect(w.spawns).toEqual([]);
+    expect(w.stageNow()).toBe("ready");
+    expect(await approveSeen(w, (await read(w)).version)).toMatchObject({ threadId: "thr_1" });
+  });
+
+  it("asks for a reread when a subtask's title, state or blockers changed", async () => {
+    const w = world();
+    w.issues.push({ number: 2, state: "OPEN", labels: [], parent: 1 });
+    w.issues.push({ number: 3, state: "OPEN", labels: [], parent: 1 });
+    const first: GraphqlIssue = w.issues[1]!;
+    const second: GraphqlIssue = w.issues[2]!;
+    for (const change of [
+      () => { second.title = "Renamed"; },
+      () => { second.blockedBy = [2]; },
+      () => { second.blockedBy = []; },
+      () => { first.state = "CLOSED"; first.stateReason = "COMPLETED"; },
+      () => { first.stateReason = "NOT_PLANNED"; },
+    ]) {
+      const { version } = await read(w);
+      change();
+      expect(await approveSeen(w, version)).toEqual({ threadId: null, stale: true });
+    }
+    expect(w.spawns).toEqual([]);
+    expect(await approveSeen(w, (await read(w)).version)).toMatchObject({ threadId: "thr_1" });
+  });
+
+  it("asks for a reread before approving a subtask of a changed design", async () => {
+    const w = world();
+    w.issues.push({ number: 2, state: "OPEN", labels: [], parent: 1 });
+    await w.approve();
+    w.issues.push({ number: 3, state: "OPEN", labels: [], parent: 1 });
+    const { version } = await read(w);
+    w.issue.body = "Changed.";
+    const approveNew = (seen: string) =>
+      w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: "1", id: "3", seen });
+    expect(await approveNew(version)).toEqual({ ok: false, stale: true });
+    expect((await w.card()).subtasks[1]).toMatchObject({ id: "3", stage: "ready" });
+    const reread = (await read(w)).version;
+    (w.issues[1] as GraphqlIssue).blockedBy = [3];
+    expect(await approveNew(reread)).toEqual({ ok: false, stale: true });
+    expect(await approveNew((await read(w)).version)).toEqual({ ok: true });
+  });
+});
