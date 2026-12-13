@@ -83,7 +83,7 @@ function repository(count: number, units: number[] = []) {
   const server = {
     pulls: Array.from({ length: count }, (_, i) => rest(i + 1)) as object[],
     tip: "tip1",
-    answer: (number: number, _query: string): object | null => node(number),
+    answer: ((number) => node(number)) as (number: number, query: string) => object | null,
     queries: [] as string[],
     units: new Set(units.map(String)),
   };

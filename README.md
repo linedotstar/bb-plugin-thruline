@@ -213,6 +213,7 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 ```sh
 npm install --include=dev
 npm test
+npm run lint
 npm run typecheck
 bb plugin install .
 bb plugin dev
