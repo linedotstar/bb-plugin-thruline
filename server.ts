@@ -9,12 +9,14 @@ import {
   LINK_ROLES, OPEN_STAGES, STAGE_TITLES, threadState,
   type LinkRole, type Role,
 } from "./lib/board";
+import { createCleanup, type Archived } from "./lib/cleanup";
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { botName } from "./lib/events";
 import { MIGRATIONS, createFlow } from "./lib/flow";
 import { createQueue } from "./lib/queue";
 import { waitsNote } from "./lib/subtasks";
 import { createReads, execGh, type RunGh } from "./lib/gh";
+import { execGit, type RunGit } from "./lib/git";
 import { FILING_NOTE, designRules } from "./lib/roles";
 import { POLL_MS, conditionalReads, createStore } from "./lib/store";
 import { blockedOf, githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
@@ -91,6 +93,12 @@ const card = z.object({
   subIssueCount: z.number(),
   // Sub-issues, once the design is approved. Empty when there are none to show.
   subtasks: z.array(subtask),
+  // A Done row of an issue closed as not planned, listed while it can be archived.
+  notPlanned: z.boolean(),
+  // A Done row with threads the Archive button would archive.
+  archivable: z.boolean(),
+  // Why something of a closed issue is left.
+  note: z.string().nullable(),
 });
 export type Card = z.infer<typeof card>;
 export type ThreadRef = z.infer<typeof threadRef>;
@@ -233,6 +241,12 @@ export const rpcContract = defineRpcContract({
     input: z.object({ repo: repoName, parent: issueId, id: issueId, seen: z.string().optional() }),
     output: z.object({ ok: z.boolean(), stale: z.boolean().optional() }),
   },
+  // Cleans up a closed issue at once. `confirmed` are the environments to
+  // archive the threads of even with uncommitted changes.
+  archive: {
+    input: z.object({ repo: repoName, id: issueId, confirmed: z.array(z.string()).optional() }),
+    output: z.object({ left: z.number(), unconfirmed: z.array(z.string()) }),
+  },
   // Gives an issue the priority of the target.
   reorder: {
     input: z.object({ repo: repoName, id: issueId, target: issueId }),
@@ -250,7 +264,11 @@ interface Row {
 }
 
 /** `expose` gives tests one round of the poller. */
-export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>) => void) {
+export function createThruline(
+  runGh: RunGh,
+  expose?: (poll: () => Promise<void>) => void,
+  runGit: RunGit = execGit,
+) {
   return function thruline(bb: BbPluginApi) {
     const db = bb.storage.database();
     const reads = createReads((repo) => store.outdate(repo));
@@ -467,11 +485,13 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       });
     }
 
-    async function allThreads() {
+    async function allThreads(includeHidden = false) {
       const limit = 200;
       const found = [];
       for (let offset = 0; ; offset += limit) {
-        const page = await bb.sdk.threads.list({ archived: false, limit, offset });
+        const page = await bb.sdk.threads.list({
+          archived: false, limit, offset, ...(includeHidden && { includeHidden }),
+        });
         found.push(...page);
         if (page.length < limit) return found;
       }
@@ -486,7 +506,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       current: store.current,
       db,
       projects,
-      allThreads,
+      allThreads: () => allThreads(),
       changed,
       async builder() {
         const { buildProvider, buildModel } = await settings.get();
@@ -504,6 +524,9 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         return new Set((await settings.get()).reviewBots.split(",").map(botName).filter(Boolean));
       },
     });
+    const cleanup = createCleanup({
+      bb, db, tracker, current: store.current, serial: flow.serial, changed, runGh: run, runGit,
+    });
     // One check at a time. A change seen while one runs starts another after it.
     let checking: Promise<void> | null = null;
     let again = false;
@@ -514,6 +537,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
           do {
             again = false;
             await flow.check();
+            await cleanup.check();
           } while (again);
         } finally {
           checking = null;
@@ -578,10 +602,11 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       if (!project) throw new Error("That project has no GitHub repository.");
       const [{ open, closed, pullRequests: prs, projects: githubProjects, syncedAt, error }, threads] = await Promise.all([
         store.read(project.repo, refresh),
-        allThreads(),
+        // Cleaning up takes hidden threads too.
+        allThreads(true),
       ]);
       const live = new Map(
-        threads.map((thread) => [
+        threads.filter((thread) => thread.visibility !== "hidden").map((thread) => [
           thread.id,
           {
             thread,
@@ -611,12 +636,23 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         }
         return found;
       };
-      const linked = (id: string) => {
-        const direct = rows.flatMap((row) => {
-          const found = row.repo === project.repo && row.issue === id ? live.get(row.thread_id) : undefined;
+      const archived = cleanup.archived(project.repo);
+      /** `past` adds the archived threads of a Done row, after the live ones. */
+      const linked = (id: string, past = false) => {
+        const own = rows.filter((row) => row.repo === project.repo && row.issue === id);
+        const direct = own.flatMap((row) => {
+          const found = live.get(row.thread_id);
           return found ? [{ ...found.ref, role: row.role as Role }] : [];
         });
-        return [...direct, ...helpers(new Set(direct.map((thread) => thread.threadId)))];
+        const above = past ? own.map((row) => row.thread_id) : direct.map((thread) => thread.threadId);
+        const found = [...direct, ...helpers(new Set(above))];
+        if (!past) return found;
+        const shown = new Set(found.map((thread) => thread.threadId));
+        const gone = ({ issue, threadId }: Archived) => issue === id && !live.has(threadId) && !shown.has(threadId);
+        return [
+          ...found,
+          ...archived.filter(gone).map(({ threadId, title, role }) => ({ threadId, title, role, state: "idle" as const })),
+        ];
       };
       // Sub-issues are rows under their issue, never issues of their own.
       const top = (issues: IssueData[]) => issues.filter((issue) => issue.parent === null);
@@ -626,7 +662,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       const approvals = new Set(queue.approved(project.repo).map((approval) => approval.issue));
       const ordered = [...issues].sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
       /** The issue's sub-issues, once there is an approval for them to show. */
-      const subtasksOf = (issue: IssueData) => {
+      const subtasksOf = (issue: IssueData, past: boolean) => {
         const approved = flow.lead.leadRow(project.repo, issue.id) !== undefined;
         if (!approved) return [];
         return issue.subIssues.map((sub) => {
@@ -634,7 +670,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
           return {
             ...flow.lead.subtaskState(project.repo, issue.id, sub, pr, live),
             approved: false,
-            threads: linked(sub.id),
+            threads: linked(sub.id, past),
             pr: pr ?? null,
             url: sub.url,
             blocked: sub.state === "open" ? blockedOf(project.repo, sub.waitsOn) : null,
@@ -644,9 +680,15 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         });
       };
       const cards = [...ordered, ...top(closed)].flatMap((issue) => {
-        const { stage } = issue;
         const { id, title, url } = issue;
+        const archivable = !issue.open && (issue.stage === "done" || issue.closeReason === "not_planned") &&
+          cleanup.archivable(project.repo, cleanup.unit(project.repo, issue, open), threads);
+        // Closed as not planned, it is listed only while there is something to archive.
+        const notPlanned = issue.closeReason === "not_planned" && archivable;
+        const stage = notPlanned ? "done" : issue.stage;
         if (!stage) return [];
+        const note = archivable ? cleanup.note(project.repo, id) : null;
+        const past = stage === "done";
         const pr = prs.get(id);
         const blocker = flow.cardBlocker(project.repo, issue, stage, pr, live);
         const approved = stage === "ready" && approvals.has(id);
@@ -656,13 +698,14 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         const waiting = approved ? waitsNote(issue.waitsOn) : pending?.waiting ?? null;
         const asking = pending?.asking ?? null;
         const blocked = issue.open ? blockedOf(project.repo, issue.waitsOn) : null;
-        const subtasks = subtasksOf(issue);
+        const subtasks = subtasksOf(issue, past);
         const reviewPassed = flow.reviewPassed(project.repo, id);
-        const threads = linked(id);
+        const cardThreads = linked(id, past);
         const handled = flow.handles(project.repo, id, stage);
         return [{
-          id, title, url, stage, threads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting, asking,
-          blocked, projects: githubProjects.byIssue[id] ?? [], subIssueCount: issue.subIssues.length, subtasks,
+          id, title, url, stage, threads: cardThreads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting,
+          asking, blocked, projects: githubProjects.byIssue[id] ?? [], subIssueCount: issue.subIssues.length, subtasks,
+          notPlanned, archivable, note,
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
@@ -776,7 +819,9 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       const { repo } = project;
       const { cards } = await board(project.id);
       const holds = (id: string) =>
-        cards.find((candidate) => candidate.id === id || candidate.subtasks.some((sub) => sub.id === id));
+        // A banner says nothing about an issue closed as not planned.
+        cards.find((candidate) =>
+          !candidate.notPlanned && (candidate.id === id || candidate.subtasks.some((sub) => sub.id === id)));
       let shown = holds(row.issue);
       if (!shown) {
         // A subtask not listed yet, or an issue closed too long ago to be listed.
@@ -788,7 +833,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
           shown = {
             id, title, url, stage: "done", threads: [], pr: null, handled: false, reviewPassed: false, blocker: null,
             approved: false, waiting: null, asking: null, blocked: null, projects: [],
-            subIssueCount: issue.subIssues.length, subtasks: [],
+            subIssueCount: issue.subIssues.length, subtasks: [], notPlanned: false, archivable: false, note: null,
           };
         }
       }
@@ -909,6 +954,10 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
           throw error;
         }
         return { ok: true };
+      },
+      async archive({ repo, id, confirmed }) {
+        await requireProject(repo);
+        return cleanup.archive(repo, id, confirmed);
       },
       async reorder({ repo, id, target }) {
         await requireProject(repo);
@@ -1149,7 +1198,9 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       });
     }
     bb.events.on("thread.deleted", ({ thread }) => {
-      if (db.prepare("DELETE FROM threads WHERE thread_id = ?").run(thread.id).changes > 0) changed();
+      const removed = ["threads", "archived"]
+        .map((table) => db.prepare(`DELETE FROM ${table} WHERE thread_id = ?`).run(thread.id).changes);
+      if (removed.some((count) => count > 0)) changed();
     });
   };
 }

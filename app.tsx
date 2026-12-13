@@ -20,7 +20,7 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { DesignTab } from "@/components/design-tab";
 import {
-  InboxActions, LinkChip, NeedAction, chipClass, fieldClass, message, type Act,
+  ArchiveButton, InboxActions, LinkChip, NeedAction, chipClass, fieldClass, message, type Act,
 } from "@/components/shared";
 import { ThreadBanner } from "@/components/thread-banner";
 import { DESIGN_TAB } from "@/components/thread-card";
@@ -482,6 +482,7 @@ function IssueItem({
             </span>
             <StatusBadge status={rowStatus(row)} />
             {single?.pr ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
+            {row.archivable ? <ArchiveButton id={row.id} repo={repo} act={act} /> : null}
           </>
         ) : null}
         {ordering ? (
@@ -502,6 +503,7 @@ function IssueItem({
           </div>
         ) : null}
       </div>
+      {row.note ? <p className="text-xs text-muted-foreground">{row.note}</p> : null}
       {flowing ? flow(row.id, rowSteps(row)) : null}
       {listed ? (
         <ul className="space-y-2">

@@ -13,6 +13,8 @@ export interface IssueData {
   /** ISO 8601. */
   createdAt: string;
   open: boolean;
+  /** Why it is closed, or null while it is open. */
+  closeReason: CloseReason | null;
   /** Null when the issue is not shown in the list. */
   stage: Stage | null;
   /** Thruline manages it, whether or not it has a stage to show. */
@@ -24,6 +26,8 @@ export interface IssueData {
   /** In the order the tracker keeps them. */
   subIssues: SubIssue[];
 }
+
+export type CloseReason = "completed" | "not_planned" | "duplicate";
 
 /** A subtask: one sub-issue, worked in one pull request. */
 export interface SubIssue {
@@ -177,6 +181,10 @@ export function stageOf(labels: string[], open: boolean, stateReason: string): S
   // With more than one stage label, the furthest along wins.
   return [...OPEN_STAGES].reverse().find((stage) => labels.includes(stageLabel(stage))) ?? null;
 }
+
+/** A close with no reason recorded counts as completed, as GitHub shows it. */
+const closeReasonOf = (open: boolean, stateReason: string): CloseReason | null =>
+  open ? null : stateReason === "NOT_PLANNED" ? "not_planned" : stateReason === "DUPLICATE" ? "duplicate" : "completed";
 
 const subState = (state: string, stateReason: string | null): SubIssue["state"] =>
   state === "OPEN" ? "open" : stateReason === "COMPLETED" ? "completed" : "dropped";
@@ -341,6 +349,7 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     author: raw.author?.login ?? DELETED_AUTHOR,
     createdAt: raw.createdAt,
     open,
+    closeReason: closeReasonOf(open, raw.stateReason ?? ""),
     stage: stageOf(labels, open, raw.stateReason ?? ""),
     onBoard: isOnBoard(labels),
     parent: parent && isOnBoard(names(parent.labels)) ? String(parent.number) : null,
@@ -387,6 +396,7 @@ function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Om
     author: raw.user?.login ?? DELETED_AUTHOR,
     createdAt: raw.created_at,
     open,
+    closeReason: closeReasonOf(open, restState(raw).stateReason),
     stage: stageOf(labels, open, restState(raw).stateReason),
     onBoard: isOnBoard(labels),
       waitsOn,

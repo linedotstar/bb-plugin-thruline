@@ -285,6 +285,27 @@ export const MIGRATIONS = [
   `ALTER TABLE questions ADD COLUMN consulted INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE builds ADD COLUMN checked INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE reviews ADD COLUMN clarified INTEGER NOT NULL DEFAULT 0`,
+  // What was cleaned up after an issue was closed (lib/cleanup.ts).
+  `CREATE TABLE cleanups (
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    seen_at INTEGER NOT NULL,
+    threads_done_at INTEGER,
+    branches_done_at INTEGER,
+    note TEXT,
+    asked INTEGER NOT NULL DEFAULT 0,
+    kept TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (repo, issue)
+  )`,
+  // The threads archived then, for their Done rows to keep opening.
+  `CREATE TABLE archived (
+    thread_id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    role TEXT NOT NULL,
+    title TEXT NOT NULL,
+    closing INTEGER NOT NULL
+  )`,
 ];
 
 interface FlowDeps {
