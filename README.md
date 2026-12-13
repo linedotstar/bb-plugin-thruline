@@ -95,7 +95,8 @@ does when:
 
 - checks fail on a third commit in a row (nothing more is sent until you approve again or the checks pass);
 - bots comment again after two rounds with no person's comment between (nothing more is sent until you
-  approve again or a person comments);
+  approve again or a person comments; passing checks do not lift this, or a bot and the Build thread
+  could go on without end);
 - the Build thread is gone, failed, or has sat idle for 10 minutes with a conflict or failure still
   there, or with a comment neither answered nor followed by a new commit.
 

@@ -57,7 +57,12 @@ export function createEvents(db: ReturnType<BbPluginApi["storage"]["database"]>)
     );
   }
 
-  /** The checks passed or the work was approved again: the count restarts and what was held back can be sent. */
+  /**
+   * The checks passed or the work was approved again: the failing-heads count
+   * restarts and what that limit held back can be sent. The bot limit is not
+   * lifted by passing checks, which most fixes end in, so it would never apply:
+   * only a person's comment or an approval does that.
+   */
   function reset(repo: string, id: string): void {
     db.prepare("DELETE FROM events WHERE repo = ? AND issue = ? AND delivered_at IS NULL").run(repo, id);
     db.prepare("UPDATE events SET counted = 0 WHERE repo = ? AND issue = ?").run(repo, id);
