@@ -77,8 +77,6 @@ function IssueDesign({ threadId, data, act, error }: {
   }, []);
 
   const approvals = needsYou([rowOf(card)]).flatMap(({ action }) => (action.kind === "approve" ? [action] : []));
-  // A thread waiting on you takes the row's place, but the design can still be approved.
-  if (card.stage === "ready" && !card.approved && approvals.length === 0) approvals.push({ kind: "approve" });
 
   const requestChanges = () => {
     if (designThreadId === null) return;

@@ -579,7 +579,7 @@ describe("review before the pull request", () => {
   it("leaves a card moved back by hand in Building", async () => {
     const w = await building();
     await w.round(1, "pass");
-    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "1", stage: "building" });
+    w.issues[0]!.labels = ["thruline:building"];
     await w.check();
     expect(w.stageNow()).toBe("building");
   });
@@ -1298,8 +1298,9 @@ describe("starting approved work", () => {
     w.bbState.spawnFails = true;
     await expect(w.approve()).rejects.toThrow("no such provider");
     w.bbState.spawnFails = false;
-    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "1", stage: "talking" });
-    await w.harness.behavior.callRpc("move", { repo: "me/app", id: "1", stage: "ready" });
+    w.issues[0]!.labels = ["thruline:talking"];
+    await w.check();
+    w.issues[0]!.labels = ["thruline:ready"];
     await w.check();
     expect(w.spawns).toEqual([]);
     expect(await w.card()).toMatchObject({ approved: false, blocker: null });

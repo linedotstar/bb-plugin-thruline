@@ -18,7 +18,7 @@ Not included: team ownership and permissions, sprints or estimates, auto-merge a
 | Your review | PR ready | Review and QA |
 | Done | Merged | No |
 
-A small fix can go from Talking straight to Building. Changes you ask for in Your review send the card back to Building.
+Changes you ask for in Your review send the card back to Building.
 
 Each card shows what is happening, such as building, agent review or waiting. A separate "needs you" flag appears only for design approval, a blocker or your final review.
 
@@ -55,7 +55,6 @@ A **Track** button on a thread puts it in Talking. From there you can promote it
 - A stalled, failed or unavailable thread also flags the card.
 - You set a usage threshold as a share of your subscription limit, so helpers and reviews count too. Past it, no new builds start. Running work finishes and can go over.
 - A paused card says why and when it can resume.
-- A small fix can go straight from Talking to Building when you choose that. The issue text serves as its design.
 
 ### Recovery
 

@@ -61,6 +61,11 @@ describe("banner needs", () => {
     expect(text(row({ stage: "ready" }), 0)).toEqual(["Design is ready"]);
   });
 
+  it("offers a ready design even while its thread is waiting", () => {
+    const asked = row({ stage: "ready", threads: [thread("d", "design", "waiting")] });
+    expect(text(asked, 0)).toEqual(["Design is ready", "Design thread is waiting on you"]);
+  });
+
   it("names the subtask that needs you", () => {
     const split = row({ subtasks: [part("43", { stage: "ready" }), part("44")] });
     expect(text(split, 2)).toEqual(["Control Thruline from its threads › Part 43: Design is ready"]);

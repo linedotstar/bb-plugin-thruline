@@ -92,6 +92,9 @@ export const keepThreadNotes = `Keep any "${THREAD_NOTE_PREFIX}" lines already i
 
 export const SUB_ISSUES = "GitHub sub-issues";
 
+/** What threads are told not to file an issue with, since it links no thread. */
+export const UNLINKED_CREATE_COMMAND = "gh issue create";
+
 /** The description. Outside a terminal, `--comments` prints only the comments. */
 export const viewCommand = ({ repo, id }: IssueRef): string => `gh issue view ${id} --repo ${repo}`;
 
@@ -619,11 +622,12 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     reads.invalidate(repo);
   }
 
-  /** Creates an issue in Talking. */
-  async function create(repo: string, title: string, body: string): Promise<string> {
-    await ensureLabels(repo);
+  /** Creates an issue in the stage, or in none, which leaves it off the board. */
+  async function create(repo: string, title: string, body: string, stage: OpenStage | null): Promise<string> {
+    if (stage) await ensureLabels(repo);
     const out = await run([
-      "issue", "create", "--repo", repo, `--title=${title}`, `--body=${body}`, "--label", stageLabel("talking"),
+      "issue", "create", "--repo", repo, `--title=${title}`, `--body=${body}`,
+      ...(stage ? ["--label", stageLabel(stage)] : []),
     ]);
     const match = /\/issues\/(\d+)\s*$/.exec(out.trim());
     if (!match) throw new Error(`GitHub: could not read the new issue number from "${out.trim()}"`);
