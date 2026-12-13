@@ -4,7 +4,7 @@
 import { EDIT_COMMAND, fetchCommands, openCommand, pushCommand, type PrComment, type PullRequest } from "./codehost";
 import type { Trouble } from "./events";
 import {
-  CLARIFICATIONS, SUB_ISSUES, closingKeyword, editCommand, keepThreadNotes, readCommand, splitInstructions, viewCommand,
+  CLARIFICATIONS, SUB_ISSUES, UNLINKED_CREATE_COMMAND, closingKeyword, editCommand, keepThreadNotes, readCommand, splitInstructions, viewCommand,
   type IssueRef as TrackedIssue,
 } from "./tracker";
 
@@ -45,6 +45,10 @@ export const designRules = (issue: IssueRef): string =>
     `When the design is written in the issue, run \`bb thruline ready ${issue.id}\`.`,
     `Later you may be asked to clarify the design, or to check a subtask's detailed design against it.`,
   ].join("\n");
+
+/** Added to the instructions of threads that have no issue yet. */
+export const FILING_NOTE =
+  `To file a GitHub issue for this project, run \`bb thruline new --title "<title>" --body "$(cat <file>)"\` instead of \`${UNLINKED_CREATE_COMMAND}\`. To become the designer of an existing issue, run \`bb thruline attach <number>\`. (Sub-issues are still created as your role says.)`;
 
 /** For the Design thread Thruline starts for an issue written outside it. */
 export const importedDesignRules = (issue: IssueRef): string =>
