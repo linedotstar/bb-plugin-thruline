@@ -55,7 +55,7 @@ export function cardStatus(
   threads: ReadonlyArray<{ state: ThreadState }>,
   pr: PullRequest | null = null,
   blocker: string | null = null,
-  queued: number | null = null,
+  approved = false,
 ): Status {
   const any = (state: ThreadState) => threads.some((thread) => thread.state === state);
   const open = pr && pr.state !== "merged" ? pr : null;
@@ -69,8 +69,7 @@ export function cardStatus(
   if (open?.checks === "pending") return { label: "Checks running", tone: "active" };
   if (pr?.state === "merged") return { label: "PR merged", tone: "quiet" };
   if (stage === "ready") {
-    if (queued === null) return { label: "Approve design", tone: "you" };
-    return { label: queued === 1 ? "Queued, next" : `Queued, number ${queued}`, tone: "quiet" };
+    return approved ? { label: "Starting", tone: "quiet" } : { label: "Approve design", tone: "you" };
   }
   if (stage === "review") {
     return open?.state === "draft" ? { label: "Draft PR", tone: "quiet" } : { label: "Needs your review", tone: "you" };
@@ -87,6 +86,8 @@ export interface IssueData {
   labels: string[];
   /** The issue of this repository it is a sub-issue of, when that one is on the board. */
   parent: number | null;
+  /** What "blocked by" still waits on, such as "#12". */
+  waitsOn: string[];
   /** In the order GitHub keeps them. */
   subIssues: SubIssue[];
 }

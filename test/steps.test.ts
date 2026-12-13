@@ -10,7 +10,7 @@ const thread = (role: Role, state: ThreadState = "idle", threadId = `thr_${role}
   threadId, title: role, state, role,
 });
 const work = (patch: Partial<Subtask> = {}): Subtask => ({
-  number: 1, name: "Part", stage: "building", queued: null, threads: [thread("lead")], pr: null, blocker: null,
+  number: 1, name: "Part", stage: "building", approved: false, threads: [thread("lead")], pr: null, blocker: null,
   waiting: null, ...patch,
 });
 const row = (patch: Partial<Subtask> = {}) => rowOf({ title: "Dark mode", url: "issue-url", ...work(patch) });
@@ -44,7 +44,7 @@ describe("an issue without sub-issues", () => {
     expect(single({ stage: "talking", threads: [thread("design", "failed"), thread("design", "waiting")] }, "design"))
       .toBe("waiting: waiting on you");
     expect(single({ stage: "ready", threads: [] }, "design")).toBe("waiting: approve");
-    expect(single({ stage: "ready", queued: 1, threads: [] }, "design")).toBe("done: approved");
+    expect(single({ stage: "ready", approved: true, threads: [] }, "design")).toBe("done: approved");
   });
 
   it("does not need a design when moved past Ready by hand", () => {
@@ -52,9 +52,13 @@ describe("an issue without sub-issues", () => {
     expect(single({ threads: [], blocker: "Lead thread is gone" }, "design")).toBe("done: approved");
   });
 
-  it("says where the build is in the queue", () => {
-    expect(single({ stage: "ready", queued: 1, threads: [] }, "build")).toBe("pending: queued, next");
-    expect(single({ stage: "ready", queued: 2, threads: [] }, "build")).toBe("pending: queued, number 2");
+  it("says what an approved issue is doing before it starts", () => {
+    const approved = { stage: "ready" as const, approved: true, threads: [] };
+    expect(single(approved, "build")).toBe("pending: starting");
+    expect(single({ ...approved, waiting: "Waits on #4" }, "build")).toBe("pending: Waits on #4");
+    expect(at(rowSteps(row({ ...approved, waiting: "Waits on #4" })), "build").short).toBe("Waits on #4");
+    expect(single({ ...approved, blocker: "Build could not start, retrying: no such provider" }, "build"))
+      .toBe("blocked: could not start, retrying");
   });
 
   it("is built once there is a pull request and the builder has stopped", () => {
@@ -143,7 +147,8 @@ describe("a split issue", () => {
     expect(lead({ threads: [thread("lead", "working")] })).toBe("lead working: working");
     expect(lead({ blocker: "Lead stalled" })).toBe("lead blocked: stalled");
     expect(lead({ blocker: "Question for you" })).toBe("lead waiting: question");
-    expect(lead({ stage: "ready", queued: 1 })).toBe("lead pending: queued, next");
+    expect(lead({ stage: "ready", approved: true })).toBe("lead pending: starting");
+    expect(lead({ stage: "ready", approved: true, waiting: "Waits on #4" })).toBe("lead pending: Waits on #4");
   });
 
   const steps = (patch: Partial<Subtask>) => summary(subtaskSteps(split([]), part(patch)));

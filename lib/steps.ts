@@ -36,7 +36,8 @@ const isDesignBlocker = (blocker: string) => blocker.startsWith("Design");
 /** A blocker as a note: the step's own name goes without saying. */
 function brief(label: string, blocker: string): string {
   if (blocker.startsWith("Fork PR")) return "fork PR";
-  return blocker.replace(new RegExp(`^${label} (thread )?(is )?`), "");
+  // What went wrong with a failed start is spelled out under the row.
+  return blocker.replace(new RegExp(`^${label} (thread )?(is )?`), "").replace(/: .*$/, "");
 }
 
 /** What needs the user on a step: a waiting thread, then a failed one or a blocker. */
@@ -74,9 +75,8 @@ const approved = (threads: ListThread[]): Standing =>
  */
 function building(
   work: Subtask,
-  { blocker, queued, note, leads, ownsLead }: {
+  { blocker, note, leads, ownsLead }: {
     blocker: string | null;
-    queued: number | null;
     note: string | null;
     leads: ListThread[];
     ownsLead: boolean;
@@ -95,10 +95,7 @@ function building(
   if (found.working) return { state: "working", note: "working", target: toThread(found.working) };
   const target = toThread(found.latest);
   if (work.pr) return { state: "done", note: "done", target };
-  if (queued !== null) {
-    return { state: "pending", note: queued === 1 ? "queued, next" : `queued, number ${queued}`, target };
-  }
-  return { state: "pending", note: note ?? (found.latest ? "idle" : "pending"), target };
+  return { state: "pending", note: note ?? (work.approved ? "starting" : found.latest ? "idle" : "pending"), target };
 }
 
 function reviewing(work: Subtask): Standing {
@@ -130,6 +127,9 @@ function pullRequest(work: Subtask, issue: number): Standing {
 /** True once the list has sub-issues for the row, however many. */
 export const isSplit = (row: IssueRow): boolean => row.subtasks.some((subtask) => subtask.number !== row.number);
 
+/** What an issue waits on stays readable when there is no room for text. */
+const whenNarrow = (row: IssueRow) => (row.waiting ? { short: row.waiting } : {});
+
 const step = (kind: StepKind, label: string, standing: Standing): Step => ({ kind, label, ...standing });
 
 /** The row's own flow. A split issue's sub-issues have theirs from `subtaskSteps`. */
@@ -143,7 +143,7 @@ export function rowSteps(row: IssueRow): Step[] {
   const byHand = !split && (row.stage === "building" || row.stage === "review") &&
     !threads.some((thread) => thread.role === "lead") && !(blocker && /^Lead|^Question/.test(blocker));
   const design: Standing = row.stage === "talking" ? designing(threads, null, null)
-    : row.stage === "ready" && row.queued === null ? awaitingApproval(threads)
+    : row.stage === "ready" && !row.approved ? awaitingApproval(threads)
     : byHand ? { ...approved(threads), state: "unneeded", note: "not needed" }
     : approved(threads);
   const start = [step("issue", "Issue", { state: "done", note: "open", target: issue }), step("design", "Design", design)];
@@ -152,9 +152,10 @@ export function rowSteps(row: IssueRow): Step[] {
     const own = blocker && !isReviewBlocker(blocker) && !isDesignBlocker(blocker) ? blocker : null;
     return [
       ...start,
-      step("build", "Build", building(work, {
-        blocker: own, queued: row.queued, note: work.waiting, leads: threads, ownsLead: true,
-      })),
+      {
+        ...step("build", "Build", building(work, { blocker: own, note: work.waiting, leads: threads, ownsLead: true })),
+        ...whenNarrow(row),
+      },
       step("review", "Review", reviewing(work)),
       step("pr", "PR", pullRequest(work, row.number)),
     ];
@@ -168,12 +169,10 @@ export function rowSteps(row: IssueRow): Step[] {
   const leading: Standing = problem("Lead", lead.waiting, lead.failed, row.blocker, lead.latest) ??
     (all ? { state: "done", note: "done", target }
       : lead.working ? { state: "working", note: "working", target: toThread(lead.working) }
-      : row.queued !== null
-        ? { state: "pending", note: row.queued === 1 ? "queued, next" : `queued, number ${row.queued}`, target }
-        : { state: "pending", note: lead.latest ? "idle" : "pending", target });
+      : { state: "pending", note: row.waiting ?? (row.approved ? "starting" : lead.latest ? "idle" : "pending"), target });
   return [
     ...start,
-    step("lead", "Lead", leading),
+    { ...step("lead", "Lead", leading), ...whenNarrow(row) },
     {
       ...step("prs", "PRs", {
         state: all ? "done" : "pending",
@@ -214,7 +213,6 @@ export function subtaskSteps(row: IssueRow, work: Subtask): Step[] {
   const build = building(work, {
     // While the design is being written, its blockers and notes belong to Design.
     blocker: talking || (blocker && (isReviewBlocker(blocker) || isDesignBlocker(blocker))) ? null : blocker,
-    queued: work.queued,
     note: talking ? null : waiting,
     leads: row.threads,
     ownsLead: false,

@@ -17,8 +17,8 @@ export interface Subtask {
   number: number;
   name: string;
   stage: Stage;
-  /** Place in the build queue, 1 being next; null when not waiting to be built. */
-  queued: number | null;
+  /** In Ready and approved: the work has not started yet. */
+  approved: boolean;
   threads: ListThread[];
   pr: PullRequest | null;
   blocker: string | null;
@@ -31,7 +31,9 @@ export interface IssueRow {
   title: string;
   url: string;
   stage: Stage;
-  queued: number | null;
+  approved: boolean;
+  /** Why an approved issue has not started, when that needs nothing from the user. */
+  waiting: string | null;
   /** Threads that belong to the whole issue rather than to one subtask. */
   threads: ListThread[];
   /** Why the issue itself needs the user, apart from its subtasks. */
@@ -39,7 +41,7 @@ export interface IssueRow {
   subtasks: Subtask[];
 }
 
-interface CardData extends Omit<Subtask, "name" | "waiting"> {
+interface CardData extends Omit<Subtask, "name"> {
   title: string;
   url: string;
   subtasks?: Subtask[];
@@ -47,17 +49,17 @@ interface CardData extends Omit<Subtask, "name" | "waiting"> {
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
 export function rowOf({ title, url, subtasks = [], ...work }: CardData): IssueRow {
-  const { number, stage, queued, threads, blocker } = work;
-  const row = { number, title, url, stage, queued };
+  const { number, stage, approved, waiting, threads, blocker } = work;
+  const row = { number, title, url, stage, approved, waiting };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
-    : { ...row, threads: [], blocker: null, subtasks: [{ name: title, waiting: null, ...work }] };
+    : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };
 }
 
 export function subtaskStatus(subtask: Subtask): Status {
-  const { stage, threads, pr, blocker, queued, waiting } = subtask;
+  const { stage, threads, pr, blocker, approved, waiting } = subtask;
   const quiet = !blocker && !pr && threads.every((thread) => thread.state === "idle");
-  return waiting && quiet ? { label: waiting, tone: "quiet" } : cardStatus(stage, threads, pr, blocker, queued);
+  return waiting && quiet ? { label: waiting, tone: "quiet" } : cardStatus(stage, threads, pr, blocker, approved);
 }
 
 const URGENCY: Tone[] = ["you", "bad", "active", "quiet"];
@@ -66,7 +68,7 @@ const URGENCY: Tone[] = ["you", "bad", "active", "quiet"];
 export function rowStatus(row: IssueRow): Status {
   const statuses = row.subtasks.map(subtaskStatus);
   if (row.blocker || row.threads.some((thread) => thread.state !== "idle")) {
-    statuses.push(cardStatus(row.stage, row.threads, null, row.blocker));
+    statuses.push(cardStatus(row.stage, row.threads, null, row.blocker, row.approved));
   }
   return statuses.sort((a, b) => URGENCY.indexOf(a.tone) - URGENCY.indexOf(b.tone))[0]!;
 }
@@ -107,12 +109,12 @@ function threadNeed(threads: ListThread[]): Pick<Need, "action" | "reason"> | nu
 
 /** What one unit of work needs from the user. */
 export function subtaskNeed(subtask: Subtask, issue: number): Pick<Need, "action" | "reason"> | null {
-  const { stage, queued, threads, pr, blocker } = subtask;
+  const { stage, approved, threads, pr, blocker } = subtask;
   if (stage === "done") return null;
   const waiting = threadNeed(threads);
   if (waiting) return waiting;
   const approve: Action = subtask.number === issue ? { kind: "approve" } : { kind: "approve", subtask: subtask.number };
-  if (stage === "ready" && queued === null) return { action: approve, reason: "Design is ready" };
+  if (stage === "ready" && !approved) return { action: approve, reason: "Design is ready" };
 
   const open = pr && pr.state !== "merged" ? pr : null;
   const openPr: Action | null = open ? { kind: "pr", url: open.url } : null;

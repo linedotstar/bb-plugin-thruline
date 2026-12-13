@@ -86,7 +86,7 @@ const open = (number: number, labels: string[] = []): FakeIssue => ({
 
 describe("card logic", () => {
   const issue = (patch: Partial<IssueData>): IssueData => ({
-    number: 1, title: "t", url: "u", state: "OPEN", stateReason: "", labels: [], parent: null, subIssues: [], ...patch,
+    number: 1, title: "t", url: "u", state: "OPEN", stateReason: "", labels: [], parent: null, waitsOn: [], subIssues: [], ...patch,
   });
 
   it("places issues by label and state", () => {

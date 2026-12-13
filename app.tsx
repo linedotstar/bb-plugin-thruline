@@ -577,7 +577,7 @@ function IssueItem({
                 </select>
               </label>
             ) : null}
-            {row.stage === "ready" && row.queued === null && !offers("approve") ? (
+            {row.stage === "ready" && !row.approved && !offers("approve") ? (
               <ApproveButton number={row.number} projectId={projectId} act={act} />
             ) : null}
           </div>

@@ -21,12 +21,14 @@ export const execGh: RunGh = (args) => {
 
 // `gh issue` has no fields for sub-issues, so issues are read with GraphQL.
 const BLOCKER_LIMIT = 20;
+const BLOCKED_BY = `blockedBy(first: ${BLOCKER_LIMIT}) { pageInfo { hasNextPage } nodes { number state stateReason repository { nameWithOwner } } }`;
 const ISSUE_FIELDS = `number title url state stateReason
+  ${BLOCKED_BY}
   labels(first: 50) { nodes { name } }
   parent { number repository { nameWithOwner } labels(first: 50) { nodes { name } } }
   subIssues(first: 100) { nodes {
     number title url state stateReason repository { nameWithOwner }
-    blockedBy(first: ${BLOCKER_LIMIT}) { pageInfo { hasNextPage } nodes { number state stateReason repository { nameWithOwner } } }
+    ${BLOCKED_BY}
   } }`;
 
 interface Labels {
@@ -40,6 +42,11 @@ interface RawRef {
   repository: { nameWithOwner: string };
 }
 
+interface RawBlockers {
+  pageInfo: { hasNextPage: boolean };
+  nodes: RawRef[];
+}
+
 interface RawIssue {
   number: number;
   title: string;
@@ -47,12 +54,13 @@ interface RawIssue {
   state: "OPEN" | "CLOSED";
   stateReason: string | null;
   labels: Labels;
+  blockedBy: RawBlockers;
   parent: { number: number; repository: { nameWithOwner: string }; labels: Labels } | null;
   subIssues: {
     nodes: Array<RawRef & {
       title: string;
       url: string;
-      blockedBy: { pageInfo: { hasNextPage: boolean }; nodes: RawRef[] };
+      blockedBy: RawBlockers;
     }>;
   };
 }
@@ -69,7 +77,20 @@ interface RestIssue {
   repository?: { full_name?: string } | null;
   pull_request?: unknown;
   sub_issues_summary?: { total?: number };
+  issue_dependencies_summary?: { total_blocked_by?: number } | null;
 }
+
+interface RestBlocker {
+  number: number;
+  state: "open" | "closed";
+  state_reason?: string | null;
+  repository?: { full_name?: string } | null;
+  repository_url?: string;
+}
+
+// What REST returns for one page; an issue with this many may have more.
+const REST_PAGE = 100;
+const UNREADABLE = "unreadable links";
 
 interface RestPullRequest {
   number: number;
@@ -87,12 +108,18 @@ const sameRepo = (repo: string, other: { nameWithOwner: string }) =>
 
 const names = (labels: Labels) => labels.nodes.map((label) => label.name);
 
-function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): SubIssue {
-  const waitsOn = raw.blockedBy.nodes
+/** The blockers not yet closed as completed, such as "#12" or "other/repo#3". */
+const openBlockers = (repo: string, blockers: RawRef[]): string[] =>
+  blockers
     .filter((blocker) => !(blocker.state === "CLOSED" && blocker.stateReason === "COMPLETED"))
     .map((blocker) => `${sameRepo(repo, blocker.repository) ? "" : blocker.repository.nameWithOwner}#${blocker.number}`);
+
+function waitsOnOf(repo: string, { pageInfo, nodes }: RawBlockers): string[] {
   // Links that were not read must not count as unblocked.
-  if (raw.blockedBy.pageInfo.hasNextPage) waitsOn.push("more issues");
+  return [...openBlockers(repo, nodes), ...(pageInfo.hasNextPage ? ["more issues"] : [])];
+}
+
+function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): SubIssue {
   return {
     number: raw.number,
     title: raw.title,
@@ -100,7 +127,7 @@ function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): 
     state: raw.state,
     stateReason: raw.stateReason ?? "",
     local: sameRepo(repo, raw.repository),
-    waitsOn,
+    waitsOn: waitsOnOf(repo, raw.blockedBy),
   };
 }
 
@@ -114,6 +141,7 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     stateReason: raw.stateReason ?? "",
     labels: names(raw.labels),
     parent: parent && isOnBoard({ labels: names(parent.labels) }) ? parent.number : null,
+    waitsOn: waitsOnOf(repo, raw.blockedBy),
     subIssues: raw.subIssues.nodes.map((node) => toSubIssue(repo, node)),
   };
 }
@@ -148,37 +176,48 @@ const issueNumberFromUrl = (url: string | null | undefined): number | null => {
   return match ? Number(match[1]) : null;
 };
 
-function restSubIssue(repo: string, raw: RestIssue, waitsOn: number[]): SubIssue {
+const restRepository = (repo: string, raw: { repository?: { full_name?: string } | null; repository_url?: string }) =>
+  raw.repository?.full_name ?? /\/repos\/([^/]+\/[^/]+)$/.exec(raw.repository_url ?? "")?.[1] ?? repo;
+
+// REST spells in lower case what GraphQL, and so the rest of the plugin, spells in upper.
+const restState = (raw: { state: "open" | "closed"; state_reason?: string | null }) => ({
+  state: raw.state.toUpperCase() as "OPEN" | "CLOSED",
+  stateReason: raw.state_reason?.toUpperCase() ?? "",
+});
+
+const isBlocker = (value: unknown): value is RestBlocker => {
+  const blocker = value as Partial<RestBlocker> | null;
+  return typeof blocker?.number === "number" && (blocker.state === "open" || blocker.state === "closed");
+};
+
+function restSubIssue(repo: string, raw: RestIssue, waitsOn: string[]): SubIssue {
   const repository = raw.repository?.full_name ?? repo;
   return {
     number: raw.number,
     title: raw.title,
     url: raw.html_url,
-    state: raw.state.toUpperCase() as "OPEN" | "CLOSED",
-    stateReason: raw.state_reason ?? "",
+    ...restState(raw),
     local: sameRepo(repo, { nameWithOwner: repository }),
-    waitsOn: waitsOn.map((number) => `#${number}`),
+    waitsOn,
   };
 }
 
-function restIssue(repo: string, raw: RestIssue, subIssues: SubIssue[]): IssueData {
+function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): IssueData {
   return {
     number: raw.number,
     title: raw.title,
     url: raw.html_url,
-    state: raw.state.toUpperCase() as "OPEN" | "CLOSED",
-    stateReason: raw.state_reason ?? "",
+    ...restState(raw),
     labels: raw.labels.map((label) => label.name),
     parent: issueNumberFromUrl(raw.parent_issue_url),
+    waitsOn,
     subIssues,
   };
 }
 
-export function github(run: RunGh) {
+/** Tests and embedders may give a command-shaped fake that only knows the GraphQL fixture. */
+export function github(run: RunGh, useRest = run === execGh) {
   const labelled = new Set<string>();
-  // Tests and embedders may provide a command-shaped fake that only knows the
-  // GraphQL fixture. The production runner can use the REST fallback.
-  const useRest = run === execGh;
   // Board refreshes and the background check can ask for the same expensive
   // GraphQL/`gh pr list` data at the same time. Share only in-flight requests:
   // this prevents bursts without making completed reads stale.
@@ -222,6 +261,31 @@ export function github(run: RunGh) {
     return (JSON.parse(out) as { data: { repository: T } }).data.repository;
   }
 
+  /** What an open issue still waits on. Links that cannot be read count as a blocker. */
+  async function restWaitsOn(repo: string, issue: RestIssue): Promise<string[]> {
+    const total = issue.issue_dependencies_summary?.total_blocked_by;
+    if (issue.state !== "open" || total === 0) return [];
+    try {
+      const out = await run(["api", `repos/${repo}/issues/${issue.number}/dependencies/blocked_by?per_page=${REST_PAGE}`]);
+      const found: unknown = JSON.parse(out);
+      if (!Array.isArray(found) || !found.every(isBlocker)) return [UNREADABLE];
+      const refs = found.map((blocker) => {
+        const { state, stateReason } = restState(blocker);
+        return { number: blocker.number, state, stateReason, repository: { nameWithOwner: restRepository(repo, blocker) } };
+      });
+      const unread = found.length === REST_PAGE || found.length < (total ?? 0);
+      return [...openBlockers(repo, refs), ...(unread ? [UNREADABLE] : [])];
+    } catch {
+      return [UNREADABLE];
+    }
+  }
+
+  /** A sub-issue of another repository waits for that reason alone, so its links are not read. */
+  async function restSub(repo: string, sub: RestIssue): Promise<SubIssue> {
+    const local = sameRepo(repo, { nameWithOwner: sub.repository?.full_name ?? repo });
+    return restSubIssue(repo, sub, local ? await restWaitsOn(repo, sub) : []);
+  }
+
   /** REST avoids the expensive GraphQL connection-cost calculation. */
   async function restList(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[] | null> {
     const found: IssueData[] = [];
@@ -235,18 +299,13 @@ export function github(run: RunGh) {
       if (!Array.isArray(raw)) return null;
       const issues = raw.filter((issue) => !issue.pull_request);
       const converted = await Promise.all(issues.map(async (issue) => {
-        if (!(issue.sub_issues_summary?.total ?? 0)) return restIssue(repo, issue, []);
+        const waitsOn = await restWaitsOn(repo, issue);
+        if (!(issue.sub_issues_summary?.total ?? 0)) return restIssue(issue, waitsOn, []);
         const subOut = await run(["api", `repos/${repo}/issues/${issue.number}/sub_issues`]);
         let subs: RestIssue[];
         try { subs = JSON.parse(subOut) as RestIssue[]; } catch { return null; }
         if (!Array.isArray(subs)) return null;
-        const subIssues = await Promise.all(subs.map(async (sub) => {
-          const blockedOut = await run(["api", `repos/${repo}/issues/${sub.number}/dependencies/blocked_by`]);
-          let blocked: Array<{ number: number }>;
-          try { blocked = JSON.parse(blockedOut) as Array<{ number: number }>; } catch { blocked = []; }
-          return restSubIssue(repo, sub, blocked.map((issue) => issue.number));
-        }));
-        return restIssue(repo, issue, subIssues);
+        return restIssue(issue, waitsOn, await Promise.all(subs.map((sub) => restSub(repo, sub))));
       }));
       if (converted.some((issue) => issue === null)) return null;
       found.push(...converted as IssueData[]);
@@ -264,13 +323,8 @@ export function github(run: RunGh) {
     let subs: RestIssue[];
     try { subs = JSON.parse(subOut) as RestIssue[]; } catch { return null; }
     if (!Array.isArray(subs)) return null;
-    const subIssues = await Promise.all(subs.map(async (sub) => {
-        const blockedOut = await run(["api", `repos/${repo}/issues/${sub.number}/dependencies/blocked_by`]);
-      let blocked: Array<{ number: number }>;
-      try { blocked = JSON.parse(blockedOut) as Array<{ number: number }>; } catch { blocked = []; }
-      return restSubIssue(repo, sub, blocked.map((blockedIssue) => blockedIssue.number));
-    }));
-    return restIssue(repo, issue, subIssues);
+    const subIssues = await Promise.all(subs.map((sub) => restSub(repo, sub)));
+    return restIssue(issue, await restWaitsOn(repo, issue), subIssues);
   }
 
   function closingIssues(repo: string, body: string | null): number[] {
