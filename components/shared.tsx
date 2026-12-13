@@ -5,6 +5,7 @@ import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { ThreadRef, rpcContract } from "../server";
 import { LINK_ROLES, ROLE_TITLES, type LinkRole } from "../lib/board";
 import type { Need } from "../lib/list";
+import { set } from "../lib/rpc-input";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -141,8 +142,8 @@ export function ApproveButton({ id, projectId, act, repo, subtask, seen, disable
     setApproving(true);
     await act(async () => {
       const result = subtask === undefined
-        ? await rpc.call("approve", { projectId, id, seen })
-        : await rpc.call("approveSubtask", { repo: repo!, parent: id, id: subtask, seen });
+        ? await rpc.call("approve", set({ projectId, id, seen }))
+        : await rpc.call("approveSubtask", set({ repo: repo!, parent: id, id: subtask, seen }));
       if (result.stale) onStale?.();
     });
     setApproving(false);
