@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { ThreadCard, rpcContract } from "../server";
+import { set } from "../lib/rpc-input";
 import { message, type Act } from "@/components/shared";
 
 export const DESIGN_TAB = { id: "design", context: { kind: "thread" }, availability: "action" } as const;
@@ -17,7 +18,7 @@ export function useThreadCard(threadId: string, projectId?: string, tab?: boolea
   const asked = useRef(0);
   const refetch = useCallback(() => {
     const mine = ++asked.current;
-    rpc.call("threadCard", { threadId, projectId, tab }).then(
+    rpc.call("threadCard", set({ threadId, projectId, tab })).then(
       (data) => {
         if (mine === asked.current) setRead({ threadId, data, error: null });
       },
