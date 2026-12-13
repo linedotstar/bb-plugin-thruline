@@ -8,10 +8,14 @@ export const completed = (sub: SubIssue): boolean => sub.state === "completed";
 export const allCompleted = (issue: IssueData): boolean =>
   issue.subIssues.length > 0 && issue.subIssues.every(completed);
 
+/** What a row says while open "blocked by" links hold its work, or null. */
+export const waitsNote = (waitsOn: string[]): string | null =>
+  waitsOn.length > 0 ? `Waits on ${waitsOn.join(", ")}` : null;
+
 /** Why a subtask cannot be started, or null. */
 export function waitingOn(sub: SubIssue): string | null {
   if (!sub.local) return "In another repository";
-  return sub.waitsOn.length > 0 ? `Waits on ${sub.waitsOn.join(", ")}` : null;
+  return waitsNote(sub.waitsOn);
 }
 
 /**

@@ -1,4 +1,4 @@
-// Priority order and approved-but-not-started builds. Both live only in the
+// Priority order and approved issues whose work has not started. Both live only in the
 // plugin database: the tracker's issues have no order of their own.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { compareIds } from "./tracker";
@@ -35,7 +35,7 @@ export function createQueue(db: ReturnType<BbPluginApi["storage"]["database"]>) 
     db.transaction(() => ids.forEach((issue, index) => update.run(index + 1, repo, issue)))();
   }
 
-  /** Approved builds waiting to start, highest priority first. */
+  /** Approved issues that are blocked or failed to start, highest priority first. */
   const approved = (repo: string) =>
     db
       .prepare(

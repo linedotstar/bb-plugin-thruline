@@ -30,10 +30,11 @@ The design is in [docs/design.md](docs/design.md).
 The order is stored in the plugin database. It does not show on GitHub and is lost if the plugin's
 data is deleted.
 
-Approving a design queues the issue. The highest queued issue starts when a build slot is free. An
-issue holds its slot while it is in Building and its Lead or a Build thread exists, including while
-it waits on you. **Builds at a time** (default 1) is a plugin setting, counted per repository. If an
-issue cannot start, it is retried before anything below it; move it down to let the others start.
+Approving a design starts the work at once, however many issues are already running. The order of the
+list does not decide what starts. An issue with a GitHub "blocked by" link waits, showing
+"Waits on #N", until every blocker is closed as completed; links that cannot be read count as
+blocking. A start that fails shows why on its row and is retried on the next check, without holding
+back other issues.
 
 ## Subtasks
 
@@ -73,8 +74,8 @@ and cannot change their role or verdict. That lowers the risk of prompt injectio
 enforce anything: read the pull request yourself before merging.
 
 1. Promoting or attaching a thread sends it the rules for its role.
-2. **Approve design** on a Ready issue queues it. When a build slot is free, its Lead starts and the
-   issue moves to Building.
+2. **Approve design** on a Ready issue starts its Lead and moves it to Building. A blocked issue
+   stays in Ready and starts on a later check, once it is unblocked.
 3. The Lead runs `bb thruline start <number>` to have the plugin start a Build thread, or
    `start <number> --design` for a subtask that needs more detail. An attached Build thread is used
    instead of starting another. Repeating a request starts nothing twice.
@@ -116,7 +117,7 @@ reviews are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
 
 An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`), and its
 subtasks are its GitHub sub-issues.
-The plugin database records the priority order, the approved builds still waiting, which threads are
+The plugin database records the priority order, the approved issues not yet started, which threads are
 tracked, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
 questions and unsent messages, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
 does not start them again.
