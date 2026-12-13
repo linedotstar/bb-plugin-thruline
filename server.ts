@@ -15,6 +15,7 @@ import { createReads, execGh, type RunGh } from "./lib/gh";
 import { githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
+const MAX_FINDINGS = 30_000;
 
 const threadRef = z.object({
   threadId: z.string(),
@@ -39,6 +40,8 @@ const subtask = z.object({
   approved: z.boolean(),
   threads: z.array(cardThread),
   pr: pullRequest.nullable(),
+  // The commit last handed to review passed it.
+  reviewPassed: z.boolean(),
   blocker: z.string().nullable(),
   // Why nothing is happening yet, when the user has nothing to do about it.
   waiting: z.string().nullable(),
@@ -50,6 +53,7 @@ const card = z.object({
   stage: z.enum([...OPEN_STAGES, "done"]),
   threads: z.array(cardThread),
   pr: pullRequest.nullable(),
+  reviewPassed: z.boolean(),
   // Why the card needs the user, when the automation is stuck.
   blocker: z.string().nullable(),
   // In Ready and approved: the work has not started yet.
@@ -357,6 +361,7 @@ export function createThruline(runGh: RunGh) {
             approved: false,
             threads: linked(sub.id),
             pr: pr ?? null,
+            reviewPassed: flow.reviewPassed(project.repo, sub.id),
           };
         });
       };
@@ -369,8 +374,10 @@ export function createThruline(runGh: RunGh) {
         const approved = stage === "ready" && approvals.has(id);
         const waiting = approved ? waitsNote(issue.waitsOn) : null;
         const subtasks = subtasksOf(issue);
+        const reviewPassed = flow.reviewPassed(project.repo, id);
+        const threads = linked(id);
         return [{
-          id, title, url, stage, threads: linked(id), pr: pr ?? null, blocker, approved, waiting, subtasks,
+          id, title, url, stage, threads, pr: pr ?? null, reviewPassed, blocker, approved, waiting, subtasks,
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
@@ -601,22 +608,40 @@ export function createThruline(runGh: RunGh) {
           question: textCommand("Ask the Lead, from a subtask's thread", flow.lead.question),
           answer: textCommand("Answer a subtask's question, from the Lead thread", flow.lead.answer),
           escalate: textCommand("Pass a question on to the user, from the Lead thread", flow.lead.escalate),
+          submit: cliCommand({
+            summary: "Hand a commit to review before pushing it, from the Build thread",
+            positionals,
+            options: { commit: { type: "string", description: "The full id of the commit to review" } },
+            async run(input, ctx) {
+              const { commit } = input.options;
+              if (!commit) throw new PluginCliError("Give --commit.");
+              const id = issueArgument(input.positionals.issue);
+              return reply(flow.submit(thread(ctx), id, commit));
+            },
+          }),
           verdict: cliCommand({
             summary: "Report a review result, from the review thread",
             positionals,
             options: {
               commit: { type: "string", description: "The commit that was reviewed" },
               pass: { type: "boolean", description: "No blocking findings" },
-              blocking: { type: "boolean", description: "Blocking findings are posted on the pull request" },
+              blocking: { type: "boolean", description: "There are blocking findings" },
+              findings: { type: "string", description: "What the review found" },
             },
             async run(input, ctx) {
               const { commit, pass, blocking } = input.options;
+              const findings = input.options.findings?.trim();
               if (!ctx.threadId) throw new PluginCliError("Run this from the review thread.");
               if (!commit || Boolean(pass) === Boolean(blocking)) {
                 throw new PluginCliError("Give --commit and exactly one of --pass or --blocking.");
               }
+              if (!findings) throw new PluginCliError("Give the findings with --findings, or say there are none.");
+              // They are posted as one GitHub comment, which has a size limit.
+              if (findings.length > MAX_FINDINGS) {
+                throw new PluginCliError(`Keep the findings under ${MAX_FINDINGS} characters.`);
+              }
               const id = issueArgument(input.positionals.issue);
-              return reply(flow.verdict(ctx.threadId, id, commit, pass ? "pass" : "blocking"));
+              return reply(flow.verdict(ctx.threadId, id, commit, pass ? "pass" : "blocking", findings));
             },
           }),
         },

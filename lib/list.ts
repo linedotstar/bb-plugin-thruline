@@ -22,6 +22,8 @@ export interface Subtask {
   approved: boolean;
   threads: ListThread[];
   pr: PullRequest | null;
+  /** The commit last handed to review passed it. */
+  reviewPassed: boolean;
   blocker: string | null;
   /** Why nothing is happening yet, when the user has nothing to do about it. */
   waiting: string | null;
@@ -125,7 +127,7 @@ export function subtaskNeed(subtask: Subtask, issue: string): Pick<Need, "action
   };
   if (blocker) {
     // These are settled on the pull request, not in a thread.
-    if (open && openPr && /^Fork PR|blocking reviews$/.test(blocker)) {
+    if (open && openPr && /^Fork PR|^Unreviewed|blocking reviews$/.test(blocker)) {
       return { action: openPr, reason: `PR #${open.number}: ${blocker}` };
     }
     if (/^Design (change|check)/.test(blocker)) return { action: approve, reason: blocker };

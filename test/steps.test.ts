@@ -12,7 +12,7 @@ const thread = (role: Role, state: ThreadState = "idle", threadId = `thr_${role}
 });
 const work = (patch: Partial<Subtask> = {}): Subtask => ({
   id: "1", name: "Part", stage: "building", approved: false, threads: [thread("lead")], pr: null, blocker: null,
-  waiting: null, ...patch,
+  waiting: null, reviewPassed: false, ...patch,
 });
 const row = (patch: Partial<Subtask> = {}) => rowOf({ title: "Dark mode", url: "issue-url", ...work(patch) });
 const split = (subtasks: Subtask[], patch: Partial<IssueRow> = {}): IssueRow => ({
@@ -69,6 +69,14 @@ describe("an issue without sub-issues", () => {
     expect(single({ pr: pr(), threads: builder("idle"), blocker: "Build stalled" }, "build")).toBe("blocked: stalled");
   });
 
+  it("shows Build and Review done before there is a pull request, and PR pending", () => {
+    const threads = [thread("lead"), thread("build"), thread("review")];
+    expect(single({ threads }, "build")).toBe("done: done");
+    expect(single({ threads }, "review")).toBe("pending: pending");
+    expect(single({ threads, reviewPassed: true }, "review")).toBe("done: done");
+    expect(single({ threads, reviewPassed: true }, "pr")).toBe("pending: pending");
+  });
+
   it("shows the Lead's problems, questions and errors on Build", () => {
     expect(single({ threads: [thread("lead", "waiting")] }, "build")).toBe("waiting: waiting on you");
     expect(single({ threads: [thread("lead", "failed")] }, "build")).toBe("blocked: failed");
@@ -85,6 +93,7 @@ describe("an issue without sub-issues", () => {
       ["Review thread failed", "failed"],
       ["3 blocking reviews", "3 blocking reviews"],
       ["Fork PR, not reviewed", "fork PR"],
+      ["Unreviewed commit on PR", "unreviewed commit"],
     ]) {
       expect(single({ pr: pr(), blocker }, "review")).toBe(`blocked: ${note}`);
       expect(single({ pr: pr(), blocker }, "build")).toBe("done: done");
