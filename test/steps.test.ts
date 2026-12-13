@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { PullRequest, Role, ThreadState } from "../lib/board";
+import type { Role, ThreadState } from "../lib/board";
+import type { PullRequest } from "../lib/codehost";
 import { rowOf, type IssueRow, type ListThread, type Subtask } from "../lib/list";
 import { isSplit, rowSteps, subtaskSteps, type Step, type StepKind } from "../lib/steps";
 
@@ -10,14 +11,14 @@ const thread = (role: Role, state: ThreadState = "idle", threadId = `thr_${role}
   threadId, title: role, state, role,
 });
 const work = (patch: Partial<Subtask> = {}): Subtask => ({
-  number: 1, name: "Part", stage: "building", queued: null, threads: [thread("lead")], pr: null, blocker: null,
+  id: "1", name: "Part", stage: "building", queued: null, threads: [thread("lead")], pr: null, blocker: null,
   waiting: null, reviewPassed: false, ...patch,
 });
 const row = (patch: Partial<Subtask> = {}) => rowOf({ title: "Dark mode", url: "issue-url", ...work(patch) });
 const split = (subtasks: Subtask[], patch: Partial<IssueRow> = {}): IssueRow => ({
   ...row(), threads: [thread("design"), thread("lead")], subtasks, ...patch,
 });
-const part = (patch: Partial<Subtask> = {}) => work({ number: 2, threads: [], ...patch });
+const part = (patch: Partial<Subtask> = {}) => work({ id: "2", threads: [], ...patch });
 
 const at = (steps: Step[], kind: StepKind) => steps.find((step) => step.kind === kind)!;
 const summary = (steps: Step[]) => steps.map((step) => `${step.kind} ${step.state}: ${step.note}`);
@@ -136,7 +137,7 @@ describe("a split issue", () => {
   });
 
   it("counts merged pull requests", () => {
-    const steps = rowSteps(split([merged, part({ number: 3 })]));
+    const steps = rowSteps(split([merged, part({ id: "3" })]));
     expect(summary(steps)).toEqual([
       "issue done: open",
       "design done: approved",
