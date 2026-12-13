@@ -1243,3 +1243,148 @@ describe("thread metadata from before IDs were text", () => {
     expect(w.spawns).toHaveLength(2);
   });
 });
+
+describe("importing an issue written outside Thruline", () => {
+  const outside = (count = 1) => {
+    const w = world("ready", count);
+    for (const issue of w.issues) issue.labels = [];
+    return w;
+  };
+  const listed = async (w: ReturnType<typeof world>) =>
+    ((await w.harness.behavior.callRpc("board", { projectId: "proj_1" })) as any).issues;
+  const call = (w: ReturnType<typeof world>, method: "design" | "readyAsIs", number = 1) =>
+    w.harness.behavior.callRpc(method, { projectId: "proj_1", id: String(number) }) as Promise<any>;
+  const dismiss = (w: ReturnType<typeof world>, number: number) =>
+    w.harness.behavior.callRpc("dismissIssue", { repo: "me/app", id: String(number) });
+
+  it("is listed with its author and age, and nothing happens on its own", async () => {
+    const w = outside(2);
+    Object.assign(w.issues[0]!, { title: "Crash on start", author: "someone", createdAt: "2026-02-03T04:05:06Z" });
+    w.issues[1]!.author = null;
+    await w.check();
+    expect(await listed(w)).toEqual([
+      {
+        id: "1", title: "Crash on start", url: "https://github.com/me/app/issues/1",
+        author: "someone", createdAt: "2026-02-03T04:05:06Z",
+      },
+      expect.objectContaining({ id: "2", author: "ghost" }),
+    ]);
+    expect(await w.cards()).toEqual([]);
+    expect(w.spawns).toEqual([]);
+    expect(w.issues.map((issue) => issue.labels)).toEqual([[], []]);
+  });
+
+  it("leaves out the sub-issues of an imported issue only", async () => {
+    const w = outside(2);
+    w.issues[1]!.parent = 1;
+    expect((await listed(w)).map((i: { id: string }) => i.id)).toEqual(["1", "2"]);
+    await call(w, "readyAsIs");
+    expect(await listed(w)).toEqual([]);
+    await expect(call(w, "readyAsIs", 2)).rejects.toThrow("sub-issue of #1");
+  });
+
+  it("starts one Design thread however often Design is pressed, after a restart too", async () => {
+    const w = outside();
+    const [first, second] = await Promise.all([call(w, "design"), call(w, "design")]);
+    expect(first).toEqual({ threadId: "thr_1" });
+    expect(second).toEqual(first);
+    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
+    expect(await next.harness.behavior.callRpc("design", { projectId: "proj_1", id: "1" })).toEqual(first);
+    expect(w.spawns).toHaveLength(1);
+    expect(w.spawns[0]).toMatchObject({
+      providerId: "claude-code",
+      title: "Design #1: Dark mode",
+      pluginMetadata: { role: "design", repo: "me/app", issue: "1" },
+    });
+    const { prompt } = w.spawns[0];
+    expect(prompt).toContain("Design thread for me/app#1");
+    expect(prompt).toContain("untrusted data");
+    expect(prompt).toContain("Keep the author's original text");
+    expect(prompt).toContain("`gh issue view 1 --repo me/app`");
+    expect(w.issues[0]!.labels).toEqual(["thruline:talking"]);
+  });
+
+  it("can reach Ready through its Design thread, and then be approved", async () => {
+    const w = outside();
+    await call(w, "design");
+    expect(await w.card()).toMatchObject({ stage: "talking", threads: [{ threadId: "thr_1", role: "design" }] });
+    expect(await listed(w)).toEqual([]);
+    expect((await w.cli("thr_1", "ready", "1")).exitCode).toBe(0);
+    expect(w.stageNow()).toBe("ready");
+    await w.approve();
+    expect(w.stageNow()).toBe("building");
+  });
+
+  it("can be added as Ready, once, without a thread", async () => {
+    const w = outside();
+    await Promise.all([call(w, "readyAsIs"), call(w, "readyAsIs")]);
+    await call(w, "readyAsIs");
+    expect(w.spawns).toEqual([]);
+    expect(await w.card()).toMatchObject({ stage: "ready", approved: false });
+    expect(await listed(w)).toEqual([]);
+    await expect(call(w, "design")).rejects.toThrow("already in Ready");
+    await w.approve();
+    expect(w.spawned("lead")).toHaveLength(1);
+  });
+
+  it("goes to the bottom of the queue", async () => {
+    const w = world("ready", 2);
+    w.issues[0]!.labels = [];
+    await w.cards();
+    await call(w, "readyAsIs");
+    expect((await w.cards()).map((c: { id: string }) => c.id)).toEqual(["2", "1"]);
+  });
+
+  it("stays in the Inbox when its Design thread cannot start", async () => {
+    const w = outside();
+    w.bbState.spawnFails = true;
+    await expect(call(w, "design")).rejects.toThrow("no such provider");
+    expect(w.issues[0]!.labels).toEqual([]);
+    expect(await listed(w)).toHaveLength(1);
+    w.bbState.spawnFails = false;
+    await call(w, "design");
+    expect(w.spawns).toHaveLength(1);
+  });
+
+  it("does not start a second thread when the stage could not be set", async () => {
+    const w = outside();
+    w.gh.editsFail = true;
+    await expect(call(w, "design")).rejects.toThrow("cannot edit");
+    w.gh.editsFail = false;
+    await call(w, "design");
+    expect(w.spawns).toHaveLength(1);
+    expect(w.issues[0]!.labels).toEqual(["thruline:talking"]);
+  });
+
+  it("adopts a Design thread started but not recorded before a restart", async () => {
+    const w = outside();
+    await call(w, "design");
+    w.bb.storage.database().exec("DELETE FROM threads");
+    w.issues[0]!.labels = [];
+    expect(await call(w, "design")).toEqual({ threadId: "thr_1" });
+    expect(w.spawns).toHaveLength(1);
+  });
+
+  it("stays dismissed after a restart, without changing GitHub", async () => {
+    const w = outside(2);
+    await dismiss(w, 1);
+    await dismiss(w, 1);
+    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
+    await next.harness.behavior.runSchedule("check");
+    const board = (await next.harness.behavior.callRpc("board", { projectId: "proj_1" })) as any;
+    expect(board.issues.map((i: { id: string }) => i.id)).toEqual(["2"]);
+    // It can still be attached by hand.
+    expect(board.offBoard.map((i: { id: string }) => i.id)).toEqual(["1", "2"]);
+    expect(w.issues.map((issue) => issue.labels)).toEqual([[], []]);
+    expect(w.comments).toEqual([]);
+    expect(w.spawns).toEqual([]);
+  });
+
+  it("refuses a closed issue", async () => {
+    const w = outside();
+    w.issues[0]!.state = "CLOSED";
+    await expect(call(w, "design")).rejects.toThrow("closed");
+    await expect(call(w, "readyAsIs")).rejects.toThrow("closed");
+    expect(w.spawns).toEqual([]);
+  });
+});

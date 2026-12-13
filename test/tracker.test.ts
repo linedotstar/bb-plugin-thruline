@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { issuesClosedBy } from "../lib/tracker";
+import { createReads } from "../lib/gh";
+import { githubTracker, issuesClosedBy } from "../lib/tracker";
 
 describe("the issues a pull request closes", () => {
   it.each([
@@ -20,5 +21,35 @@ describe("the issues a pull request closes", () => {
     "A prefix #15",
   ])("ignores %j", (body) => {
     expect(issuesClosedBy("me/app", body)).toEqual([]);
+  });
+});
+
+describe("REST reads", () => {
+  const raw = (number: number, labels: string[], parent?: string) => ({
+    number, title: `Issue ${number}`, html_url: `u${number}`, state: "open", state_reason: null,
+    issue_dependencies_summary: { total_blocked_by: 0 },
+    user: { login: "someone" }, created_at: "2026-02-03T04:05:06Z", labels: labels.map((name) => ({ name })),
+    ...(parent && { parent_issue_url: `https://api.github.com/repos/${parent}` }),
+  });
+  // #3's parent is on the board, #4's is not, #5's is closed and so not listed, #6's is elsewhere.
+  const issues = [
+    raw(1, ["thruline:talking"]), raw(2, []), raw(3, [], "me/app/issues/1"), raw(4, [], "me/app/issues/2"),
+    raw(5, [], "me/app/issues/9"), raw(6, [], "me/other/issues/1"),
+  ];
+  const all = [...issues, raw(9, ["thruline:review"])];
+  const tracker = () =>
+    githubTracker(async (args) => {
+      const path = args.find((arg) => arg.startsWith("repos/"))!;
+      if (path.endsWith("/issues")) return JSON.stringify(issues);
+      if (path.endsWith("/sub_issues")) return "[]";
+      return JSON.stringify(all.find((issue) => path === `repos/me/app/issues/${issue.number}`));
+    }, createReads(), true);
+
+  it("counts a parent only when it is on the board", async () => {
+    const listed = await tracker().list("me/app", "open", 200);
+    expect(listed.map((issue) => issue.parent)).toEqual([null, null, "1", null, "9", null]);
+    expect(listed[1]).toMatchObject({ author: "someone", createdAt: "2026-02-03T04:05:06Z" });
+    expect((await tracker().view("me/app", "3")).parent).toBe("1");
+    expect((await tracker().view("me/app", "4")).parent).toBeNull();
   });
 });

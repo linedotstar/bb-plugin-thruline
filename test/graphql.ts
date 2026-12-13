@@ -6,6 +6,9 @@ export interface GraphqlIssue {
   stateReason?: string | null;
   labels: string[];
   parent?: number;
+  /** Null for a deleted account. */
+  author?: string | null;
+  createdAt?: string;
   blockedBy?: number[];
 }
 
@@ -30,6 +33,8 @@ export function graphql(args: string[], issues: GraphqlIssue[]): string {
     blockedBy: blockedBy(issue),
     title: issue.title ?? "Dark mode",
     url: `https://github.com/${repo}/issues/${issue.number}`,
+    author: issue.author === null ? null : { login: issue.author ?? "octocat" },
+    createdAt: issue.createdAt ?? "2026-01-01T00:00:00Z",
     labels: labels(issue),
     parent: issue.parent === undefined
       ? null

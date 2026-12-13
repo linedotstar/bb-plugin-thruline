@@ -5,15 +5,15 @@
 // has none, and each has its own Build thread, reviews and pull request. All
 // the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { OpenStage, ThreadState } from "./board";
+import { STAGE_TITLES, type OpenStage, type ThreadState } from "./board";
 import type { githubCodeHost, PullRequest } from "./codehost";
 import type { githubTracker, IssueData } from "./tracker";
 import type { createQueue, Approval } from "./queue";
 import { createLead } from "./lead";
 import { createWorktrees } from "./worktree";
 import {
-  attachedReviewRules, buildRules, designRules, findingsMessage, leadRules, passedMessage, reviewComment,
-  reviewRules, type IssueRef,
+  attachedReviewRules, buildRules, designRules, findingsMessage, importedDesignRules, leadRules, passedMessage,
+  reviewComment, reviewRules, type IssueRef,
 } from "./roles";
 
 /** Blocking findings go back to the Build thread this many times in a row; the next ones need the user. */
@@ -226,6 +226,12 @@ export const MIGRATIONS = [
   `ALTER TABLE reviews ADD COLUMN opened INTEGER NOT NULL DEFAULT 0`,
   // Their cards have already moved.
   `UPDATE reviews SET opened = 1 WHERE verdict = 'pass' AND applied_at IS NOT NULL`,
+  // Issues the user does not want offered for import. GitHub is not told.
+  `CREATE TABLE dismissed (
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    PRIMARY KEY (repo, issue)
+  )`,
 ];
 
 interface FlowDeps {
@@ -499,6 +505,71 @@ export function createFlow({
       changed();
     });
   }
+
+  // Importing an issue written outside Thruline. Only the user does this.
+
+  /** The issue, if it can be added in this stage or already was. Runs inside the card's chain. */
+  async function importable(repo: string, id: string, target: "talking" | "ready"): Promise<IssueData> {
+    const issue = await tracker.view(repo, id);
+    if (!issue.open) throw new Error(`#${id} is closed.`);
+    if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
+    const { stage } = issue;
+    if (stage !== null && stage !== target) throw new Error(`#${id} is already in ${STAGE_TITLES[stage]}.`);
+    return issue;
+  }
+
+  /** Puts an imported issue at the bottom of the queue. */
+  async function add(repo: string, id: string, stage: "talking" | "ready"): Promise<void> {
+    // An approval from before the issue left the list does not carry over.
+    queue.unapprove(repo, id);
+    await tracker.setStage(repo, id, stage);
+    queue.rank(repo, [id]);
+    changed();
+  }
+
+  /**
+   * Adds the issue as Talking with a Design thread. The thread comes first, so
+   * an issue whose thread cannot start stays in the Inbox to be tried again.
+   */
+  async function design(projectId: string, repo: string, id: string): Promise<{ threadId: string }> {
+    return serial(repo, id, async () => {
+      const issue = await importable(repo, id, "talking");
+      const live = new Set((await allThreads()).map((thread) => thread.id));
+      let threadId = lead.designers(repo, id).find((designer) => live.has(designer));
+      if (!threadId) {
+        threadId = await spawn(
+          projectId,
+          `Design #${id}: ${issue.title}`,
+          importedDesignRules({ repo, id }),
+          { role: "design", repo, issue: id },
+          id,
+          execution(await leader()),
+        );
+        linkThread(threadId, projectId, repo, id, "design");
+        changed();
+      }
+      if (issue.stage === null) await add(repo, id, "talking");
+      return { threadId };
+    });
+  }
+
+  /** Adds the issue as Ready, for the user to approve. */
+  async function readyAsIs(repo: string, id: string): Promise<void> {
+    await serial(repo, id, async () => {
+      const issue = await importable(repo, id, "ready");
+      if (issue.stage === null) await add(repo, id, "ready");
+    });
+  }
+
+  const dismiss = (repo: string, id: string): void => {
+    db.prepare("INSERT OR IGNORE INTO dismissed (repo, issue) VALUES (?, ?)").run(repo, id);
+    changed();
+  };
+  const dismissed = (repo: string): Set<string> =>
+    new Set(
+      (db.prepare("SELECT issue FROM dismissed WHERE repo = ?").all(repo) as Array<{ issue: string }>)
+        .map((row) => row.issue),
+    );
 
   /** Starts the Lead of an approved card. Runs inside the card's chain. */
   async function start({ issue: id, project_id }: Approval, repo: string, issue: IssueData): Promise<void> {
@@ -867,8 +938,8 @@ export function createFlow({
   }
 
   return {
-    ready, approve, approveSubtask, move, submit, verdict, reviewPassed, check, cardBlocker, sendRole, adoptBuild,
-    liveBuild, serial,
+    ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, move, submit, verdict, reviewPassed, check,
+    cardBlocker, sendRole, adoptBuild, liveBuild, serial,
     lead,
   };
 }

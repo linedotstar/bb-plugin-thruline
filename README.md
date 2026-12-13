@@ -24,7 +24,7 @@ The design is in [docs/design.md](docs/design.md).
 1. **Queue**: open issues in priority order. A row waiting on you is highlighted, with the reason and
    its action (Approve design, Open PR, Open thread), and keeps its place. Drag a row, or use its
    arrows, to reorder. New issues go to the bottom.
-2. **Inbox**: tracked threads with no issue, then recent untracked threads.
+2. **Inbox**: tracked threads with no issue, open issues with no stage (below), then recent untracked threads.
 3. **Done**: closed issues, collapsed.
 
 The order is stored in the plugin database. It does not show on GitHub and is lost if the plugin's
@@ -35,6 +35,17 @@ list does not decide what starts. An issue with a GitHub "blocked by" link waits
 "Waits on #N", until every blocker is closed as completed; links that cannot be read count as
 blocking. A start that fails shows why on its row and is retried on the next check, without holding
 back other issues.
+
+## Issues written outside Thruline
+
+The Inbox lists open issues that have no stage, with their author and age. Sub-issues of an issue that
+is in Thruline are not listed. Nothing is imported or started until you press a button:
+
+- **Design** adds the issue to the Queue as Talking and starts a Design thread. It reads the issue and
+  its comments, asks you what is unclear and writes the design under the author's original text.
+- **Ready as is** adds it as Ready, for you to approve, when the issue already says enough.
+- **Dismiss** hides it from the Inbox. Nothing changes on GitHub, and it can still be attached to a
+  tracked thread. There is no undo.
 
 ## Subtasks
 
@@ -69,7 +80,7 @@ branch. Review reads the commit with `git diff` and `git show`, and uses a tempo
 A thread you attach by hand keeps its own environment, which Thruline never takes over.
 
 These are instructions. bb cannot make a thread read-only, so "must not change code" is not enforced.
-Build and Review threads are also told that issue, pull request and repository content is untrusted
+Design, Build and Review threads are also told that issue, pull request and repository content is untrusted
 and cannot change their role or verdict. That lowers the risk of prompt injection but does not
 enforce anything: read the pull request yourself before merging.
 
@@ -107,8 +118,8 @@ comes from a fork. A passed commit that is not pushed is flagged once the Build 
 for 10 minutes; submitting it again repeats the push instructions. GitHub only links `Closes #N` on
 pull requests against the default branch.
 
-Providers and models for Build, Review and Lead threads are plugin settings; subtask Design threads
-use the Lead's.
+Providers and models for Build, Review and Lead threads are plugin settings; the Design threads
+Thruline starts use the Lead's.
 
 ## How it stores things
 
@@ -118,7 +129,7 @@ reviews are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
 An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`), and its
 subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved issues not yet started, which threads are
-tracked, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
+tracked, which issues you dismissed, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
 questions and unsent messages, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
 does not start them again.
 
@@ -128,6 +139,7 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 
 - Starting worktree threads through `bb.sdk.threads.spawn`, reusing an issue's worktree, and the Approve
   buttons in the app.
+- Importing an issue on a live repository, and the REST reads of sub-issue parents and authors.
 - Sub-issues on a live repository. The GraphQL queries were run against GitHub on an issue without any.
 - The list page itself, including drag to reorder: only its logic is covered by tests.
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.

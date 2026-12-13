@@ -89,6 +89,10 @@ export const rpcContract = defineRpcContract({
       cards: z.array(card),
       // Tracked threads with no issue yet.
       inbox: z.array(threadRef),
+      // Open issues with no stage that the user can import, newest first.
+      issues: z.array(z.object({
+        id: z.string(), title: z.string(), url: z.string(), author: z.string(), createdAt: z.string(),
+      })),
       // Open issues that are not on the board, offered when attaching.
       offBoard: z.array(z.object({ id: z.string(), title: z.string() })),
       // Recent threads that are not tracked.
@@ -118,6 +122,13 @@ export const rpcContract = defineRpcContract({
     // Null while the issue is blocked.
     output: z.object({ threadId: z.string().nullable() }),
   },
+  // Importing an issue written outside Thruline.
+  design: {
+    input: z.object({ projectId: z.string(), id: issueId }),
+    output: z.object({ threadId: z.string() }),
+  },
+  readyAsIs: { input: z.object({ projectId: z.string(), id: issueId }), output: ok },
+  dismissIssue: { input: z.object({ repo: repoName, id: issueId }), output: ok },
   // A sub-issue added since the design was approved, or with a changed design.
   approveSubtask: {
     input: z.object({ repo: repoName, parent: issueId, id: issueId }),
@@ -190,7 +201,7 @@ export function createThruline(runGh: RunGh) {
       leadProvider: {
         type: "string",
         label: "Lead provider",
-        description: "Provider id for Lead and subtask Design threads (see `bb provider list`).",
+        description: "Provider id for Lead threads and the Design threads Thruline starts (see `bb provider list`).",
         default: "claude-code",
       },
       leadModel: {
@@ -399,12 +410,16 @@ export function createThruline(runGh: RunGh) {
         .slice(0, 50)
         .map(({ ref }) => ref);
       const offBoard = issues.filter((issue) => !issue.onBoard).map(({ id, title }) => ({ id, title }));
+      const hidden = flow.dismissed(project.repo);
+      const importable = issues
+        .filter((issue) => issue.stage === null && !hidden.has(issue.id))
+        .map(({ id, title, url, author, createdAt }) => ({ id, title, url, author, createdAt }));
       const elsewhere = all.flatMap((other) => {
         if (other.repo === project.repo) return [];
         const count = rows.filter((row) => row.repo === other.repo && live.has(row.thread_id)).length;
         return count > 0 ? [{ projectId: other.id, name: other.name, count }] : [];
       });
-      return { repo: project.repo, cards, inbox, offBoard, recent, elsewhere };
+      return { repo: project.repo, cards, inbox, issues: importable, offBoard, recent, elsewhere };
     }
 
     async function requireProject(repo: string): Promise<void> {
@@ -474,6 +489,22 @@ export function createThruline(runGh: RunGh) {
             return { ok: true as const };
           });
         });
+      },
+      async design({ projectId, id }) {
+        const repo = await repoFor(projectId);
+        if (!repo) throw new Error("That project has no GitHub repository.");
+        return flow.design(projectId, repo, id);
+      },
+      async readyAsIs({ projectId, id }) {
+        const repo = await repoFor(projectId);
+        if (!repo) throw new Error("That project has no GitHub repository.");
+        await flow.readyAsIs(repo, id);
+        return { ok: true as const };
+      },
+      async dismissIssue({ repo, id }) {
+        await requireProject(repo);
+        flow.dismiss(repo, id);
+        return { ok: true as const };
       },
       async approve({ projectId, id }) {
         const repo = await repoFor(projectId);

@@ -9,7 +9,7 @@ import {
 } from "./lib/board";
 import type { PullRequest } from "./lib/codehost";
 import {
-  needsYou, progress, rowOf, rowStatus, subtaskStatus,
+  age, needsYou, progress, rowOf, rowStatus, subtaskStatus,
   type IssueRow, type ListThread, type Need, type Subtask,
 } from "./lib/list";
 import { isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
@@ -27,6 +27,7 @@ type Board = {
   repo: string;
   cards: Card[];
   inbox: ThreadRef[];
+  issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string }>;
   offBoard: Array<{ id: string; title: string }>;
   recent: ThreadRef[];
   elsewhere: Array<{ projectId: string; name: string; count: number }>;
@@ -228,6 +229,46 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
           </Button>
         </div>
       )}
+    </li>
+  );
+}
+
+// An open issue written outside Thruline. Nothing happens to it until a button is pressed.
+function ImportCard({ issue, repo, projectId, act }: {
+  issue: Board["issues"][number];
+  repo: string;
+  projectId: string;
+  act: Act;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [pending, setPending] = useState(false);
+  const run = async (work: () => Promise<unknown>) => {
+    setPending(true);
+    await act(work);
+    setPending(false);
+  };
+  const { id } = issue;
+  return (
+    <li className={cardClass}>
+      <p className="line-clamp-2 font-medium">
+        <a href={issue.url} target="_blank" rel="noreferrer" className="hover:underline">
+          <span className="text-muted-foreground">#{id}</span> {issue.title}
+        </a>
+      </p>
+      <p className="text-xs text-muted-foreground">
+        {issue.author} · {age(issue.createdAt, Date.now())}
+      </p>
+      <div className="flex flex-wrap gap-1">
+        <Button size="sm" variant="outline" disabled={pending} onClick={() => void run(() => rpc.call("design", { projectId, id }))}>
+          Design
+        </Button>
+        <Button size="sm" variant="outline" disabled={pending} onClick={() => void run(() => rpc.call("readyAsIs", { projectId, id }))}>
+          Ready as is
+        </Button>
+        <Button size="sm" variant="ghost" disabled={pending} onClick={() => void run(() => rpc.call("dismissIssue", { repo, id }))}>
+          Dismiss
+        </Button>
+      </div>
     </li>
   );
 }
@@ -809,10 +850,13 @@ function ListPage({ subPath }: { subPath: string }) {
               ))}
             </ol>
           </Section>
-          <Section title="Inbox" count={board.inbox.length}>
+          <Section title="Inbox" count={board.inbox.length + board.issues.length}>
             <ul className="space-y-2">
               {board.inbox.map((thread) => (
                 <InboxCard key={thread.threadId} thread={thread} board={board} projectId={selected!} act={act} />
+              ))}
+              {board.issues.map((issue) => (
+                <ImportCard key={issue.id} issue={issue} repo={board.repo} projectId={selected!} act={act} />
               ))}
             </ul>
             <Recent threads={board.recent} act={act} />
