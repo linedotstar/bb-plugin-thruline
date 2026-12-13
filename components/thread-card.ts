@@ -9,14 +9,15 @@ export const DESIGN_TAB = { id: "design", context: { kind: "thread" }, availabil
 // As on the list page.
 const POLL_MS = 90_000;
 
-export function useThreadCard(threadId: string, projectId?: string) {
+/** `tab` also reads for a thread that has no banner. */
+export function useThreadCard(threadId: string, projectId?: string, tab?: boolean) {
   const rpc = useRpc<typeof rpcContract>();
   const [read, setRead] = useState<{ threadId: string; data: ThreadCard | null; error: string | null } | null>(null);
   // Answers can arrive out of order; only the last one asked for counts.
   const asked = useRef(0);
   const refetch = useCallback(() => {
     const mine = ++asked.current;
-    rpc.call("threadCard", { threadId, projectId }).then(
+    rpc.call("threadCard", { threadId, projectId, tab }).then(
       (data) => {
         if (mine === asked.current) setRead({ threadId, data, error: null });
       },
@@ -25,7 +26,7 @@ export function useThreadCard(threadId: string, projectId?: string) {
         setRead((last) => ({ threadId, data: last?.threadId === threadId ? last.data : null, error: message(cause) }));
       },
     );
-  }, [rpc, threadId, projectId]);
+  }, [rpc, threadId, projectId, tab]);
   useEffect(() => {
     refetch();
     const timer = setInterval(refetch, POLL_MS);

@@ -2232,6 +2232,25 @@ describe("from an issue's threads", () => {
     expect(await threadCard(w, "thr_design")).toEqual({ kind: "none" });
   });
 
+  it("has no banner on an archived thread or one whose environment is gone, but keeps the design tab", async () => {
+    const w = world();
+    await attach(w);
+    const [design] = w.threads;
+    const environmentId = w.addEnvironment("proj_1");
+    const gone = w.addEnvironment("proj_1", { status: "destroyed" });
+    const removing = w.addEnvironment("proj_1", { lifecycle: { phase: "teardown" } });
+    const kind = async (patch: object, tab?: boolean) => {
+      w.threads[0] = { ...design!, ...patch };
+      const input = { threadId: "thr_design", tab };
+      return ((await w.harness.behavior.callRpc("threadCard", input)) as any).kind;
+    };
+    expect(await kind({ environmentId })).toBe("issue");
+    for (const patch of [{ archivedAt: 1 }, { environmentId: gone }, { environmentId: removing }, { environmentId: "env_deleted" }]) {
+      expect(await kind(patch)).toBe("none");
+      expect(await kind(patch, true)).toBe("issue");
+    }
+  });
+
   it("offers a tracked thread with no issue what the Inbox does", async () => {
     const w = world();
     await w.harness.behavior.callRpc("track", { threadId: "thr_design" });

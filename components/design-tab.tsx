@@ -22,7 +22,7 @@ const Problem = ({ children }: { children: ReactNode }) => (
 );
 
 export function DesignTab({ threadId }: ExperimentalThreadTabProps) {
-  const { data, error, act } = useThreadCard(threadId);
+  const { data, error, act } = useThreadCard(threadId, undefined, true);
   if (data?.kind !== "issue") {
     return (
       <Page>

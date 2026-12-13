@@ -200,7 +200,8 @@ export const rpcContract = defineRpcContract({
   },
   threadCard: {
     // projectId picks the repository for a tracked thread whose own project has none.
-    input: z.object({ threadId: z.string(), projectId: z.string().optional() }),
+    // An archived thread, or one whose environment is gone, has nothing unless the design tab asks.
+    input: z.object({ threadId: z.string(), projectId: z.string().optional(), tab: z.boolean().optional() }),
     output: threadCard,
   },
   issueDesign: {
@@ -630,11 +631,26 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
       return null;
     }
 
-    async function cardOfThread(threadId: string, chosen?: string): Promise<ThreadCard> {
+    /** Archived, or left without the environment it had. */
+    async function ended({ archivedAt, environmentId }: { archivedAt: number | null; environmentId: string | null }) {
+      if (archivedAt !== null) return true;
+      // None yet while a new thread is being prepared.
+      if (environmentId === null) return false;
+      try {
+        const { status, lifecycle } = await bb.sdk.environments.get({ environmentId });
+        return status === "destroyed" || lifecycle.phase === "teardown" || lifecycle.phase === "destroyed";
+      } catch (error) {
+        // Any other failure does not say that it is gone.
+        return (error as { status?: number }).status === 404;
+      }
+    }
+
+    async function cardOfThread(threadId: string, chosen?: string, tab?: boolean): Promise<ThreadCard> {
       // Most threads are not Thruline's, so GitHub is not read for them.
       const found = await threadRow(threadId).catch(() => null);
       if (!found) return { kind: "none" };
       const { thread, row } = found;
+      if (!tab && (await ended(thread))) return { kind: "none" };
       const all = await projects();
       const own = row.repo ?? all.find((project) => project.id === row.project_id)?.repo ?? null;
       const usable = own ? all.filter((project) => project.repo === own) : all;
@@ -717,8 +733,8 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         };
 
     bb.rpc.register(rpcContract, {
-      threadCard({ threadId, projectId }) {
-        return cardOfThread(threadId, projectId);
+      threadCard({ threadId, projectId, tab }) {
+        return cardOfThread(threadId, projectId, tab);
       },
       async issueDesign({ repo, id }) {
         await requireProject(repo);
