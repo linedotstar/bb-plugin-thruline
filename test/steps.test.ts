@@ -121,8 +121,8 @@ describe("an issue without sub-issues", () => {
     expect(single({ pr: conflicting }, "pr")).toBe("blocked: merge conflict");
     expect(single({ pr: conflicting, handled: true }, "pr")).toBe("pending: merge conflict");
     expect(single({ stage: "review", pr: conflicting, handled: true }, "pr")).toBe("waiting: review");
-    expect(single({ pr: pr({ mergeable: "conflicting", changesRequested: true }), handled: true }, "pr"))
-      .toBe("blocked: changes requested");
+    expect(single({ pr: pr({ changesRequested: true }) }, "pr")).toBe("blocked: changes requested");
+    expect(single({ pr: pr({ changesRequested: true }), handled: true }, "pr")).toBe("pending: changes requested");
   });
 
   it("opens the issue, the pull request or the thread that set the state", () => {

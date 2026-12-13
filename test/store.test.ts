@@ -143,6 +143,35 @@ describe("checks and reviews", () => {
     for (const issue of ["23", "24", "25"]) expect(found.get(issue)!.checkRuns).toBeNull();
   });
 
+  it("reads every page of the reviews, comments and conversations", async () => {
+    const queries: string[] = [];
+    const codeHost = githubCodeHost(async (args) => {
+      if (args[1] !== "graphql") return JSON.stringify([rest(1)]);
+      const query = args[3]!;
+      if (!query.includes("pullRequest(number:")) {
+        return JSON.stringify({ data: { repository: { pullRequests: { nodes: [node(1, null)] } } } });
+      }
+      queries.push(query);
+      const first = !query.includes("after:");
+      const page = (nodes: object[], more: boolean) => ({ pageInfo: { hasNextPage: more, endCursor: "next" }, nodes });
+      const comment = (id: string) => ({ id, body: id, author: { __typename: "User", login: "alice" }, createdAt: "2026-01-01T00:00:00Z" });
+      return JSON.stringify({ data: { repository: { p1: {
+        headRefOid: "head1",
+        ...(first ? { commits: { nodes: [] }, reviews: page([], false) } : {}),
+        comments: page([comment(first ? "c1" : "c2")], first),
+        ...(first ? { reviewThreads: page([], false) } : {}),
+      } } } });
+    }, createReads(), true, () => new Set(["1"]));
+    const found = await codeHost.pullRequests("me/app");
+
+    expect(queries).toHaveLength(2);
+    // Only what has more to read is asked for again.
+    expect(queries[1]).toContain('comments(first: 100, after: "next")');
+    for (const part of ["commits", "reviews", "reviewThreads"]) expect(queries[1]).not.toContain(part);
+    expect(found.get("1")!.comments!.map((comment) => comment.id)).toEqual(["c1", "c2"]);
+    expect(found.get("1")!.checkRuns).toEqual([]);
+  });
+
   it("asks nothing when no pull request is open", async () => {
     const { queries } = await read([rest(1, { state: "closed", merged_at: "2026-01-01T00:00:00Z" })], []);
     expect(queries).toBe(0);

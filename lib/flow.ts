@@ -6,11 +6,13 @@
 // the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { STAGE_TITLES, type OpenStage, type ThreadState } from "./board";
-import type { githubCodeHost, PullRequest } from "./codehost";
+import type { githubCodeHost, PrComment, PullRequest } from "./codehost";
 import type { githubTracker, IssueData } from "./tracker";
 import type { createQueue, Approval } from "./queue";
 import { createLead } from "./lead";
-import { MAX_FAILING_HEADS, checksPassed, createEvents } from "./events";
+import {
+  MAX_BOT_ROUNDS, MAX_FAILING_HEADS, QUIET_MS, botName, checksPassed, createEvents,
+} from "./events";
 import { createWorktrees } from "./worktree";
 import {
   attachedReviewRules, buildRules, designRules, findingsMessage, importedDesignRules, leadRules, passedMessage,
@@ -249,6 +251,18 @@ export const MIGRATIONS = [
     counted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (repo, issue, key)
   )`,
+  // For comments: the commit they were sent at, and where a reply goes.
+  `ALTER TABLE events ADD COLUMN head TEXT`,
+  `ALTER TABLE events ADD COLUMN pr INTEGER`,
+  `ALTER TABLE events ADD COLUMN reply_to TEXT`,
+  // Messages of bot comments alone, and whether more are being held back.
+  `CREATE TABLE bot_rounds (
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    rounds INTEGER NOT NULL,
+    held INTEGER NOT NULL,
+    PRIMARY KEY (repo, issue)
+  )`,
 ];
 
 interface FlowDeps {
@@ -265,6 +279,8 @@ interface FlowDeps {
   builder(): Promise<{ providerId: string; model: string }>;
   reviewer(): Promise<{ providerId: string; model: string }>;
   leader(): Promise<{ providerId: string; model: string }>;
+  /** The bots whose reviews and comments are sent, as `botName` gives them. */
+  reviewBots(): Promise<ReadonlySet<string>>;
 }
 
 export interface LiveThread {
@@ -317,7 +333,7 @@ const stalled = (thread: LiveThread, since: number) =>
   thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
 
 export function createFlow({
-  bb, tracker, codeHost, current, db, projects, allThreads, changed, queue, builder, reviewer, leader,
+  bb, tracker, codeHost, current, db, projects, allThreads, changed, queue, builder, reviewer, leader, reviewBots,
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
@@ -501,7 +517,7 @@ export function createFlow({
       return false;
     }
     resetRounds(repo, id);
-    events.reset(repo, id);
+    events.approved(repo, id);
     errors.delete(keyOf(repo, id));
     changed();
     return true;
@@ -622,7 +638,7 @@ export function createFlow({
       current = lead.leadRow(repo, id)!;
     }
     resetRounds(repo, id);
-    events.reset(repo, id);
+    events.approved(repo, id);
     await tracker.setStage(repo, id, "building");
     lead.saveLead(repo, id, { ...current, state: "started" });
     queue.unapprove(repo, id);
@@ -827,6 +843,22 @@ export function createFlow({
     });
   }
 
+  /** Posts the Build thread's answer to a comment it was sent. */
+  async function reply(threadId: string, id: string, to: string, text: string): Promise<string> {
+    const found = db.prepare("SELECT * FROM builds WHERE thread_id = ? AND issue = ?").get(threadId, id) as
+      | BuildRow
+      | undefined;
+    if (!found) throw new Error(`This thread is not the Build thread of #${id}.`);
+    const { repo } = found;
+    return serial(repo, id, async () => {
+      const comment = events.sentComment(repo, id, to);
+      if (!comment) throw new Error(`No comment or review "${to}" of #${id} was sent to this thread.`);
+      events.answered(repo, id, to, await codeHost.reply(repo, comment.pr, comment.reply_to, text));
+      changed();
+      return "Reply posted.";
+    });
+  }
+
   /**
    * Keeps an issue without sub-issues in Your review only while its pull request
    * has the reviewed commit. It moves there once per commit, so a card moved back
@@ -860,8 +892,42 @@ export function createFlow({
   }
 
   /**
-   * Sends the Build thread what is wrong with its pull request. Until the head
-   * is one that passed review, with nothing newer on its way, it all waits.
+   * The comments to send now: those of people who can write to the repository
+   * and of listed bots, once no new one has arrived for a while.
+   */
+  async function readyComments(repo: string, id: string, pr: PullRequest): Promise<PrComment[]> {
+    const unsent = events.unsent(repo, id, pr.comments ?? []);
+    if (unsent.length === 0) return [];
+    const bots = await reviewBots();
+    const writers = new Map<string, boolean>();
+    const wanted: PrComment[] = [];
+    for (const comment of unsent) {
+      if (comment.bot) {
+        if (bots.has(botName(comment.author))) wanted.push(comment);
+        continue;
+      }
+      let writes = writers.get(comment.author);
+      if (writes === undefined) {
+        try {
+          writes = await codeHost.canWrite(repo, comment.author);
+        } catch (error) {
+          // It waits for a later check.
+          bb.log.warn(`permission of a commenter on ${keyOf(repo, id)} not read: ${String(error)}`);
+          writes = false;
+        }
+        writers.set(comment.author, writes);
+      }
+      if (writes) wanted.push(comment);
+    }
+    return wanted.every((comment) => Date.now() - comment.at >= QUIET_MS)
+      ? wanted.sort((a, b) => a.at - b.at)
+      : [];
+  }
+
+  /**
+   * Sends the Build thread what is wrong with its pull request and what was said
+   * on it. Until the head is one that passed review, with nothing newer on its
+   * way, it all waits.
    */
   async function follow(build: BuildRow, title: string, pr: PullRequest | undefined): Promise<void> {
     const { repo, issue: id, parent } = build;
@@ -869,9 +935,14 @@ export function createFlow({
     if (checksPassed(pr)) events.reset(repo, id);
     if (!reviewedPr(build, pr)) return;
     const found = events.unrecorded(repo, id, pr);
+    const comments = await readyComments(repo, id, pr);
     const heads = events.failingHeads(repo, id);
     // Nothing more is sent once the user has been asked.
-    if (found.length === 0 || heads > MAX_FAILING_HEADS) return;
+    if (found.length + comments.length === 0 || heads > MAX_FAILING_HEADS) return;
+    if (events.botsCapped(repo, id, comments)) {
+      if (events.holdBots(repo, id)) changed();
+      return;
+    }
     const checks = found.find((trouble) => trouble.kind === "checks");
     if (checks && heads === MAX_FAILING_HEADS) {
       events.record(repo, id, checks, false);
@@ -888,8 +959,9 @@ export function createFlow({
           threadId, Date.now(), repo, id,
         );
       }
-      lead.queueMessage(threadId, troubleMessage({ repo, id, parent }, pr, found));
+      lead.queueMessage(threadId, troubleMessage({ repo, id, parent }, pr, found, comments));
       for (const trouble of found) events.record(repo, id, trouble, true);
+      events.recordComments(repo, id, pr, comments);
     })();
     changed();
   }
@@ -985,6 +1057,7 @@ export function createFlow({
     if (open) {
       const heads = events.failingHeads(repo, id);
       if (heads > MAX_FAILING_HEADS) return `Checks failed on ${heads} commits`;
+      if (events.botsHeld(repo, id)) return `Bot comments after ${MAX_BOT_ROUNDS} rounds`;
       const trouble = reviewedPr(build, open)
         ? events.blocker(repo, id, open, builder, (since) => stalled(builder!, since))
         : null;
@@ -1001,7 +1074,7 @@ export function createFlow({
     return error;
   }
 
-  /** Failing checks and conflicts of this unit's pull request are Thruline's to send, and its blocker says when not. */
+  /** What happens on this unit's pull request is Thruline's to send, and its blocker says when the user is needed. */
   const handles = (repo: string, id: string, stage: string | null): boolean =>
     (stage === "building" || stage === "review") && buildRow(repo, id) !== undefined;
 
@@ -1021,7 +1094,7 @@ export function createFlow({
   }
 
   return {
-    ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, move, submit, verdict, reviewPassed, check,
+    ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, move, submit, verdict, reply, reviewPassed, check,
     cardBlocker, handles, sendRole, adoptBuild, liveBuild, serial,
     lead,
   };

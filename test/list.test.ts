@@ -43,6 +43,10 @@ describe("needs you", () => {
     expect(need({ pr: conflicting, handled: true })).toEqual([]);
     expect(need({ pr: pr({ checks: "failing" }), handled: true })).toEqual([]);
     expect(rowStatus(row({ pr: conflicting, handled: true })).label).toBe("Merge conflict");
+    expect(need({ pr: pr({ changesRequested: true }), handled: true })).toEqual([]);
+    expect(need({ pr: pr(), handled: true, blocker: "Bot comments after 2 rounds" })).toEqual([
+      { action: { kind: "pr", url: "pr-url" }, reason: "PR #9: Bot comments after 2 rounds" },
+    ]);
     expect(need({ pr: conflicting, handled: true, blocker: "Checks failed on 3 commits" })).toEqual([
       { action: { kind: "pr", url: "pr-url" }, reason: "PR #9: Checks failed on 3 commits" },
     ]);

@@ -15,6 +15,9 @@ export interface GraphqlIssue {
 export interface GraphqlPull {
   head: string;
   checks: Array<{ name: string; status: string; conclusion: string | null }>;
+  reviews?: object[];
+  comments?: object[];
+  threads?: object[];
 }
 
 export function graphql(
@@ -34,7 +37,14 @@ export function graphql(
         pageInfo: { hasNextPage: false, endCursor: "" },
         nodes: pull.checks.map((check) => ({ ...check, detailsUrl: `https://ci/${check.name}` })),
       };
-      return [alias, pull && { headRefOid: pull.head, commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] } }];
+      const page = (nodes: object[] = []) => ({ pageInfo: { hasNextPage: false, endCursor: "" }, nodes });
+      return [alias, pull && {
+        headRefOid: pull.head,
+        commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] },
+        reviews: page(pull.reviews),
+        comments: page(pull.comments),
+        reviewThreads: page(pull.threads),
+      }];
     }));
     return JSON.stringify({ data: { repository: found } });
   }

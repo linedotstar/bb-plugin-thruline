@@ -71,7 +71,7 @@ interface Repository {
 
 export function createStore(
   tracker: Pick<ReturnType<typeof githubTracker>, "list">,
-  codeHost: ReturnType<typeof githubCodeHost>,
+  codeHost: Pick<ReturnType<typeof githubCodeHost>, "pullRequests">,
 ) {
   const repositories = new Map<string, Repository>();
 
