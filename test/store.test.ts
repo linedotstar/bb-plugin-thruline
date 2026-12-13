@@ -6,6 +6,8 @@ import { MIGRATIONS } from "../lib/flow";
 import { createReads } from "../lib/gh";
 import { conditionalReads, createStore } from "../lib/store";
 
+const RESPONSES = MIGRATIONS.find((migration) => migration.includes("CREATE TABLE responses"))!;
+
 /** `gh api -i` for one path whose body and ETag the test sets. */
 function github() {
   const server = { etag: 'W/"1"', body: '["one"]', calls: [] as string[][] };
@@ -18,7 +20,7 @@ function github() {
   };
   const { bb } = createFakePluginHost({ pluginId: "thruline" });
   const db = bb.storage.database();
-  bb.storage.migrate(db, [MIGRATIONS.at(-1)!]);
+  bb.storage.migrate(db, [RESPONSES]);
   return { server, read: conditionalReads(run, db) };
 }
 
@@ -45,7 +47,7 @@ describe("stored responses", () => {
   it("passes on other errors", async () => {
     const { bb } = createFakePluginHost({ pluginId: "thruline" });
     const db = bb.storage.database();
-    bb.storage.migrate(db, [MIGRATIONS.at(-1)!]);
+    bb.storage.migrate(db, [RESPONSES]);
     const read = conditionalReads(async () => { throw new Error("GitHub: Not Found (HTTP 404)"); }, db);
     await expect(read(["api", "repos/me/app/issues/9"])).rejects.toThrow("404");
   });
@@ -95,6 +97,50 @@ describe("checks and reviews", () => {
       .toEqual(["failing", "failing", "pending", "pending", "ok", "ok", "ok", "pending"]);
     expect([...found.values()].map((pr) => pr.changesRequested))
       .toEqual([false, false, false, false, false, false, true, false]);
+  });
+
+  it("reads the checks by name of the open pull requests of units, in batches and every page", async () => {
+    const pulls = [
+      ...Array.from({ length: 22 }, (_, i) => rest(i + 1)),
+      rest(23, { head: { sha: "head23", repo: { full_name: "other/app" } } }),
+      rest(24, { state: "closed", merged_at: "2026-01-01T00:00:00Z" }),
+      rest(25),
+    ];
+    const queries: string[] = [];
+    const codeHost = githubCodeHost(async (args) => {
+      if (args[1] !== "graphql") return JSON.stringify(pulls);
+      const query = args[3]!;
+      if (!query.includes("pullRequest(number:")) {
+        const nodes = [{ ...node(1, "FAILURE"), mergeable: "CONFLICTING" }, { ...node(2, null), mergeable: "UNKNOWN" }];
+        return JSON.stringify({ data: { repository: { pullRequests: { nodes } } } });
+      }
+      queries.push(query);
+      const asked = [...query.matchAll(/pullRequest\(number: (\d+)\)/g)].map(([, n]) => Number(n));
+      return JSON.stringify({ data: { repository: Object.fromEntries(asked.map((number) => {
+        const more = number === 1 && !query.includes("after:");
+        const contexts = {
+          pageInfo: { hasNextPage: more, endCursor: "next" },
+          nodes: more
+            ? [{ name: "test", detailsUrl: "u1", status: "COMPLETED", conclusion: "FAILURE" }]
+            : [{ context: "deploy", targetUrl: null, state: "PENDING" }],
+        };
+        // Pushed to since it was listed.
+        const headRefOid = number === 2 ? "newer" : `head${number}`;
+        return [`p${number}`, { headRefOid, commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] } }];
+      })) } });
+    }, createReads(), true, () => new Set(Array.from({ length: 24 }, (_, i) => String(i + 1))));
+    const found = await codeHost.pullRequests("me/app");
+
+    expect(queries.map((query) => query.match(/pullRequest\(number:/g)!.length)).toEqual([20, 3]);
+    expect(found.get("1")).toMatchObject({
+      mergeable: "conflicting",
+      checkRuns: [
+        { name: "test", url: "u1", finished: true, failed: true },
+        { name: "deploy", url: "", finished: false, failed: false },
+      ],
+    });
+    expect(found.get("2")).toMatchObject({ mergeable: "unknown", checkRuns: null });
+    for (const issue of ["23", "24", "25"]) expect(found.get(issue)!.checkRuns).toBeNull();
   });
 
   it("asks nothing when no pull request is open", async () => {

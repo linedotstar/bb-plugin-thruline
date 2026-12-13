@@ -5,14 +5,15 @@ import { rowOf, type IssueRow, type ListThread, type Subtask } from "../lib/list
 import { isSplit, rowSteps, subtaskSteps, type Step, type StepKind } from "../lib/steps";
 
 const pr = (patch: Partial<PullRequest> = {}): PullRequest => ({
-  number: 9, url: "pr-url", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false, ...patch,
+  number: 9, url: "pr-url", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false,
+  mergeable: "clean", checkRuns: null, ...patch,
 });
 const thread = (role: Role, state: ThreadState = "idle", threadId = `thr_${role}`): ListThread => ({
   threadId, title: role, state, role,
 });
 const work = (patch: Partial<Subtask> = {}): Subtask => ({
   id: "1", name: "Part", stage: "building", approved: false, threads: [thread("lead")], pr: null, blocker: null,
-  waiting: null, reviewPassed: false, ...patch,
+  waiting: null, reviewPassed: false, handled: false, ...patch,
 });
 const row = (patch: Partial<Subtask> = {}) => rowOf({ title: "Dark mode", url: "issue-url", ...work(patch) });
 const split = (subtasks: Subtask[], patch: Partial<IssueRow> = {}): IssueRow => ({
@@ -113,6 +114,15 @@ describe("an issue without sub-issues", () => {
     expect(single({ stage: "review", pr: pr({ state: "draft" }) }, "pr")).toBe("pending: draft");
     expect(single({ pr: pr() }, "pr")).toBe("pending: agent review");
     expect(single({ pr: pr({ state: "merged" }) }, "pr")).toBe("done: merged");
+  });
+
+  it("shows a merge conflict, asking for you only where Thruline does not handle it", () => {
+    const conflicting = pr({ mergeable: "conflicting" });
+    expect(single({ pr: conflicting }, "pr")).toBe("blocked: merge conflict");
+    expect(single({ pr: conflicting, handled: true }, "pr")).toBe("pending: merge conflict");
+    expect(single({ stage: "review", pr: conflicting, handled: true }, "pr")).toBe("waiting: review");
+    expect(single({ pr: pr({ mergeable: "conflicting", changesRequested: true }), handled: true }, "pr"))
+      .toBe("blocked: changes requested");
   });
 
   it("opens the issue, the pull request or the thread that set the state", () => {
