@@ -1,4 +1,4 @@
-// Answers the two GraphQL queries the plugin sends, from a list of fake issues.
+// Answers the GraphQL queries the plugin sends, from lists of fake issues and pull requests.
 export interface GraphqlIssue {
   number: number;
   title?: string;
@@ -12,11 +12,32 @@ export interface GraphqlIssue {
   blockedBy?: number[];
 }
 
-export function graphql(args: string[], issues: GraphqlIssue[]): string {
+export interface GraphqlPull {
+  head: string;
+  checks: Array<{ name: string; status: string; conclusion: string | null }>;
+}
+
+export function graphql(
+  args: string[],
+  issues: GraphqlIssue[],
+  pulls: ReadonlyMap<number, GraphqlPull> = new Map(),
+): string {
   const value = (name: string) =>
     args.find((arg, i) => (args[i - 1] === "-f" || args[i - 1] === "-F") && arg.startsWith(`${name}=`))
       ?.slice(name.length + 1);
   const repo = `${value("owner")}/${value("name")}`;
+  if (value("query")!.includes("pullRequest(number:")) {
+    const asked = [...value("query")!.matchAll(/(p\d+): pullRequest\(number: (\d+)\)/g)];
+    const found = Object.fromEntries(asked.map(([, alias, number]) => {
+      const pull = pulls.get(Number(number));
+      const contexts = pull && {
+        pageInfo: { hasNextPage: false, endCursor: "" },
+        nodes: pull.checks.map((check) => ({ ...check, detailsUrl: `https://ci/${check.name}` })),
+      };
+      return [alias, pull && { headRefOid: pull.head, commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] } }];
+    }));
+    return JSON.stringify({ data: { repository: found } });
+  }
   const repository = { nameWithOwner: repo };
   const find = (number: number) => issues.find((issue) => issue.number === number)!;
   const labels = (issue: GraphqlIssue) => ({ nodes: issue.labels.map((name) => ({ name })) });

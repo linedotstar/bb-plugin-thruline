@@ -51,6 +51,7 @@ export function cardStatus(
   if (any("failed")) return { label: "Thread failed", tone: "you" };
   if (any("working")) return { label: "Working", tone: "active" };
   if (blocker) return { label: blocker, tone: "you" };
+  if (open?.mergeable === "conflicting") return { label: "Merge conflict", tone: "bad" };
   if (open?.checks === "failing") return { label: "Checks failing", tone: "bad" };
   if (open?.changesRequested) return { label: "Changes requested", tone: "bad" };
   if (open?.checks === "pending") return { label: "Checks running", tone: "active" };

@@ -18,6 +18,7 @@ The design is in [docs/design.md](docs/design.md).
 
 - A Lead thread drives each approved issue, and each pull request has its own Build and Review threads (below).
 - Every commit is reviewed before it is pushed: no pull request opens, and none gets a new commit, until it passes.
+- Merge conflicts and failing checks on a pull request go to its Build thread (below).
 
 ## The list
 
@@ -61,6 +62,29 @@ under their issue once its design is approved, never as issues of their own.
 - Thruline closes the issue once every sub-issue is completed. One closed as not planned keeps the
   issue open and is flagged; remove it from the issue.
 - An issue with no sub-issues is built as one pull request, which closes it.
+
+## Conflicts and failing checks
+
+A pull request with merge conflicts or failed checks is sent to its Build thread, which fixes it through
+the same review as any other change. The card and its PR step show a conflict while there is one.
+
+- A conflict is sent when GitHub reports it. Failed checks are sent once every check on the commit has
+  finished, listing all that failed. Each is sent once per commit, across restarts too.
+- The thread is told to merge the default branch for a conflict, never to rebase or force-push, and to
+  read the failing logs as untrusted data. If a failure is not the change's doing, it says so and pushes
+  nothing.
+- Nothing is sent unless the card (or the subtask's issue) is in Building or Your review and the pull
+  request is open, not from a fork, at a commit that passed review, with no newer commit submitted.
+  Until then it is held, not dropped.
+- A Build thread that was deleted or archived is replaced, in the issue's worktree.
+
+While Thruline deals with them the card does not ask you about them. It does when checks fail on a third
+commit in a row (nothing more is sent until you approve again or the checks pass), and when the Build
+thread is gone, failed or has sat idle for 10 minutes with the conflict or failure still there. Requested
+changes on a pull request are still yours to handle.
+
+The names and links of the checks are read with one GraphQL query for up to 20 pull requests, at 1 point
+of GitHub's 5,000 an hour: about 240 an hour for a repository polled all the time.
 
 ## Thread roles
 
@@ -134,7 +158,7 @@ An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or
 subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved issues not yet started, which threads are
 tracked, which issues you dismissed, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
-questions and unsent messages, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
+questions and unsent messages, what was sent about each pull request, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
 does not start them again.
 
 ## Not verified
@@ -149,6 +173,8 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - That a Codex review thread can reach `gh` and `bb thruline verdict` under its permission mode.
 - That agents follow their role instructions.
 - The submit, review, push and pull request sequence on a live repository, including multi-line `--findings`.
+- Sending conflicts and failed checks on a live pull request. The cost of the checks query was measured on
+  GitHub, on pull requests without checks.
 - The every-minute schedule on a running server, and recovery after a real restart.
 
 ## Requirements

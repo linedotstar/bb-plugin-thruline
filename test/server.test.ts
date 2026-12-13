@@ -202,7 +202,8 @@ describe("moving cards", () => {
 });
 
 describe("card status and chips", () => {
-  const pr: PullRequest = { number: 9, url: "u", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false };
+  const pr: PullRequest = { number: 9, url: "u", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false,
+    mergeable: "clean", checkRuns: null };
 
   it("puts the most pressing thing first", () => {
     const label = (...args: Parameters<typeof cardStatus>) => cardStatus(...args).label;

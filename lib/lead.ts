@@ -470,7 +470,7 @@ export function createLead(context: FlowContext) {
   }
 
   return {
-    leadRow, liveLead, saveLead, approveSubtasks, wanted, flush, request, designReady, designChecked,
+    leadRow, liveLead, saveLead, approveSubtasks, wanted, queueMessage, flush, request, designReady, designChecked,
     approveSubtask, tick, question, answer, escalate, blocker, subtaskState, designers,
   };
 }

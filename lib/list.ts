@@ -22,6 +22,8 @@ export interface Subtask {
   approved: boolean;
   threads: ListThread[];
   pr: PullRequest | null;
+  /** Thruline sends the PR's conflicts and failing checks to its Build thread; `blocker` says when that needs the user. */
+  handled: boolean;
   /** The commit last handed to review passed it. */
   reviewPassed: boolean;
   blocker: string | null;
@@ -127,7 +129,7 @@ export function subtaskNeed(subtask: Subtask, issue: string): Pick<Need, "action
   };
   if (blocker) {
     // These are settled on the pull request, not in a thread.
-    if (open && openPr && /^Fork PR|^Unreviewed|blocking reviews$/.test(blocker)) {
+    if (open && openPr && /^Fork PR|^Unreviewed|^Checks failed|blocking reviews$/.test(blocker)) {
       return { action: openPr, reason: `PR #${open.number}: ${blocker}` };
     }
     if (/^Design (change|check)/.test(blocker)) return { action: approve, reason: blocker };
@@ -137,7 +139,10 @@ export function subtaskNeed(subtask: Subtask, issue: string): Pick<Need, "action
   }
   // Outside Your review, a working thread is still dealing with the pull request.
   if (open && openPr && (stage === "review" || !threads.some((thread) => thread.state === "working"))) {
-    if (open.checks === "failing") return { action: openPr, reason: `PR #${open.number} has failing checks` };
+    if (!subtask.handled && open.mergeable === "conflicting") {
+      return { action: openPr, reason: `PR #${open.number} has merge conflicts` };
+    }
+    if (!subtask.handled && open.checks === "failing") return { action: openPr, reason: `PR #${open.number} has failing checks` };
     if (open.changesRequested) return { action: openPr, reason: `PR #${open.number} has requested changes` };
     if (stage === "review") return { action: openPr, reason: `PR #${open.number} needs your review` };
   }

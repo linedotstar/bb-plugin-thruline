@@ -119,9 +119,12 @@ function pullRequest(work: Subtask, issue: string): Standing {
   if (!pr) return { state: "pending", note: "pending", target: null };
   const target: Target = { kind: "url", url: pr.url };
   if (pr.state === "merged") return { state: "done", note: "merged", target };
-  const trouble = pr.checks === "failing" ? "checks failing" : pr.changesRequested ? "changes requested" : null;
+  const broken = pr.mergeable === "conflicting" ? "merge conflict" : pr.checks === "failing" ? "checks failing" : null;
+  const requested = pr.changesRequested ? "changes requested" : null;
+  const trouble = broken ?? requested;
   // Blocked only when the row points here, not while an agent is still on it.
-  if (trouble && subtaskNeed(work, issue)?.action.kind === "pr") return { state: "blocked", note: trouble, target };
+  const asked = (work.handled ? null : broken) ?? requested;
+  if (asked && subtaskNeed(work, issue)?.action.kind === "pr") return { state: "blocked", note: asked, target };
   if (stage === "review" && pr.state !== "draft") return { state: "waiting", note: "review", target };
   const note = pr.state === "draft" ? "draft"
     : trouble ?? (pr.checks === "pending" ? "checks running" : stage === "building" ? "agent review" : "open");

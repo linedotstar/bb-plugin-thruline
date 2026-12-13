@@ -13,6 +13,17 @@ export interface PullRequest {
   head: string;
   baseSha: string;
   fork: boolean;
+  /** "unknown" while GitHub is still working it out. */
+  mergeable: "clean" | "conflicting" | "unknown";
+  /** The head's checks by name, or null when they were not read. */
+  checkRuns: Check[] | null;
+}
+
+export interface Check {
+  name: string;
+  url: string;
+  finished: boolean;
+  failed: boolean;
 }
 
 /** "owner/repo" for a GitHub remote URL, otherwise null. */
@@ -40,7 +51,7 @@ export const EDIT_COMMAND = "gh pr edit";
 
 // Reading.
 
-const PR_FIELDS = "number,url,state,isDraft,reviewDecision,statusCheckRollup,closingIssuesReferences,headRefOid,baseRefOid,isCrossRepository";
+const PR_FIELDS = "number,url,state,isDraft,reviewDecision,statusCheckRollup,closingIssuesReferences,headRefOid,baseRefOid,isCrossRepository,mergeable";
 
 interface RawPullRequest {
   number: number;
@@ -50,6 +61,7 @@ interface RawPullRequest {
   headRefOid: string;
   baseRefOid: string;
   isCrossRepository: boolean;
+  mergeable?: string;
   reviewDecision: string | null;
   // Check runs carry status and conclusion; commit statuses carry state.
   statusCheckRollup: Array<{ status?: string; conclusion?: string; state?: string }> | null;
@@ -70,7 +82,7 @@ interface RestPullRequest {
 // REST has neither a rolled-up check state nor a review decision. This costs 2 points.
 const CHECKS_AND_REVIEWS = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
   pullRequests(first: 100, states: OPEN, orderBy: { field: CREATED_AT, direction: DESC }) { nodes {
-    number headRefOid
+    number headRefOid mergeable
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
     latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
   } } } }`;
@@ -78,6 +90,7 @@ const CHECKS_AND_REVIEWS = `query($owner: String!, $name: String!) { repository(
 interface OpenPullRequest {
   number: number;
   headRefOid: string;
+  mergeable?: string;
   commits: { nodes: Array<{ commit: { statusCheckRollup: { state: string } | null } }> };
   latestOpinionatedReviews: { nodes: Array<{ state: string }> } | null;
 }
@@ -85,6 +98,40 @@ interface OpenPullRequest {
 function rolledUp(state: string | undefined): PullRequest["checks"] {
   if (state === "FAILURE" || state === "ERROR") return "failing";
   return state === "PENDING" || state === "EXPECTED" ? "pending" : "ok";
+}
+
+const mergeability = (value: string | undefined): PullRequest["mergeable"] =>
+  value === "MERGEABLE" ? "clean" : value === "CONFLICTING" ? "conflicting" : "unknown";
+
+// The checks by name, since the rolled-up state can read as failing while others
+// still run. Pull requests share a query: 20 of them cost 1 point.
+const CHECK_BATCH = 20;
+
+const checkRunsOf = (number: number, after: string | null) =>
+  `p${number}: pullRequest(number: ${number}) { headRefOid commits(last: 1) { nodes { commit { statusCheckRollup {
+    contexts(first: 100${after ? `, after: ${JSON.stringify(after)}` : ""}) { pageInfo { hasNextPage endCursor } nodes {
+      ... on CheckRun { name detailsUrl status conclusion }
+      ... on StatusContext { context targetUrl state }
+    } } } } } } }`;
+
+/** A check run, or a commit status, which has a context and a state. */
+interface RawCheck {
+  name?: string;
+  detailsUrl?: string | null;
+  status?: string;
+  conclusion?: string | null;
+  context?: string;
+  targetUrl?: string | null;
+  state?: string;
+}
+
+interface CheckedPullRequest {
+  headRefOid: string;
+  commits: {
+    nodes: Array<{ commit: { statusCheckRollup: {
+      contexts: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawCheck[] };
+    } | null } }>;
+  };
 }
 
 const FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
@@ -96,8 +143,23 @@ function checksOf(raw: RawPullRequest): PullRequest["checks"] {
   return running ? "pending" : "ok";
 }
 
-/** `rest` chooses the REST reads, which the real `gh` uses. */
-export function githubCodeHost(run: RunGh, reads: Reads, rest: boolean) {
+const toCheck = (raw: RawCheck): Check => ({
+  name: raw.name ?? raw.context ?? "",
+  url: raw.detailsUrl ?? raw.targetUrl ?? "",
+  finished: raw.status ? raw.status === "COMPLETED" : raw.state !== "PENDING" && raw.state !== "EXPECTED",
+  failed: FAILED.includes(raw.conclusion || raw.state || ""),
+});
+
+/**
+ * `rest` chooses the REST reads, which the real `gh` uses. `units` names the
+ * issues with work under way, whose pull requests' checks are read by name.
+ */
+export function githubCodeHost(
+  run: RunGh,
+  reads: Reads,
+  rest: boolean,
+  units: (repo: string) => ReadonlySet<string> = () => new Set(),
+) {
   async function addChecksAndReviews(repo: string, found: Map<string, PullRequest>): Promise<void> {
     const [owner, name] = repo.split("/") as [string, string];
     const out = await run([
@@ -113,6 +175,41 @@ export function githubCodeHost(run: RunGh, reads: Reads, rest: boolean) {
         ? rolledUp(node.commits.nodes[0]?.commit.statusCheckRollup?.state)
         : "pending";
       pr.changesRequested = node.latestOpinionatedReviews?.nodes.some((r) => r.state === "CHANGES_REQUESTED") ?? false;
+      if (node.headRefOid === pr.head) pr.mergeable = mergeability(node.mergeable);
+    }
+  }
+
+  async function addCheckRuns(repo: string, found: Map<string, PullRequest>): Promise<void> {
+    const [owner, name] = repo.split("/") as [string, string];
+    const wanted = units(repo);
+    const queue = [...found]
+      .filter(([issue, pr]) => wanted.has(issue) && pr.state !== "merged" && !pr.fork)
+      .map(([, pr]) => ({ pr, after: null as string | null, runs: [] as Check[] }));
+    while (queue.length > 0) {
+      // A pull request that closes two issues is asked for once.
+      const batch = new Map<number, typeof queue>();
+      while (queue.length > 0 && (batch.size < CHECK_BATCH || batch.has(queue[0]!.pr.number))) {
+        const next = queue.shift()!;
+        batch.set(next.pr.number, [...(batch.get(next.pr.number) ?? []), next]);
+      }
+      const out = await run([
+        "api", "graphql", "-f",
+        `query=query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+          ${[...batch].map(([number, [first]]) => checkRunsOf(number, first!.after)).join("\n")} } }`,
+        "-f", `owner=${owner}`, "-f", `name=${name}`,
+      ]);
+      const { data } = JSON.parse(out) as { data: { repository: Record<string, CheckedPullRequest | null> } };
+      for (const [number, entries] of batch) {
+        const node = data.repository[`p${number}`];
+        for (const entry of entries) {
+          // Pushed to since it was listed: what was read is not about this head.
+          if (!node || node.headRefOid !== entry.pr.head) continue;
+          const contexts = node.commits.nodes[0]?.commit.statusCheckRollup?.contexts;
+          entry.runs.push(...(contexts?.nodes.map(toCheck) ?? []));
+          if (contexts?.pageInfo.hasNextPage) queue.push({ ...entry, after: contexts.pageInfo.endCursor });
+          else entry.pr.checkRuns = entry.runs;
+        }
+      }
     }
   }
 
@@ -140,6 +237,8 @@ export function githubCodeHost(run: RunGh, reads: Reads, rest: boolean) {
             head: pr.head.sha,
             baseSha: pr.base.sha,
             fork,
+            mergeable: "unknown",
+            checkRuns: null,
           });
         }
       }
@@ -152,32 +251,38 @@ export function githubCodeHost(run: RunGh, reads: Reads, rest: boolean) {
   /** The pull request to show for each issue of this repository that one closes. */
   async function pullRequests(repo: string): Promise<Map<string, PullRequest>> {
     return reads.cached(`${repo}:pullRequests`, async () => {
-      const fromRest = rest ? await restPullRequests(repo) : null;
-      if (fromRest) return fromRest;
-      const out = await run(["pr", "list", "--repo", repo, "--state", "all", "--limit", "100", "--json", PR_FIELDS]);
-      // An open PR beats a merged one, then the newest wins. Abandoned PRs are left out.
-      const ordered = (JSON.parse(out) as RawPullRequest[])
-        .filter((raw) => raw.state !== "CLOSED")
-        .sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number);
-      const found = new Map<string, PullRequest>();
-      for (const raw of ordered) {
-        for (const reference of raw.closingIssuesReferences) {
-          const issue = referencedIssue(repo, reference);
-          if (issue === null || found.has(issue)) continue;
-          found.set(issue, {
-            number: raw.number,
-            url: raw.url,
-            state: raw.state === "MERGED" ? "merged" : raw.isDraft ? "draft" : "open",
-            checks: checksOf(raw),
-            changesRequested: raw.reviewDecision === "CHANGES_REQUESTED",
-            head: raw.headRefOid,
-            baseSha: raw.baseRefOid,
-            fork: raw.isCrossRepository,
-          });
-        }
-      }
+      const found = (rest ? await restPullRequests(repo) : null) ?? await listPullRequests(repo);
+      await addCheckRuns(repo, found);
       return found;
     });
+  }
+
+  async function listPullRequests(repo: string): Promise<Map<string, PullRequest>> {
+    const out = await run(["pr", "list", "--repo", repo, "--state", "all", "--limit", "100", "--json", PR_FIELDS]);
+    // An open PR beats a merged one, then the newest wins. Abandoned PRs are left out.
+    const ordered = (JSON.parse(out) as RawPullRequest[])
+      .filter((raw) => raw.state !== "CLOSED")
+      .sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number);
+    const found = new Map<string, PullRequest>();
+    for (const raw of ordered) {
+      for (const reference of raw.closingIssuesReferences) {
+        const issue = referencedIssue(repo, reference);
+        if (issue === null || found.has(issue)) continue;
+        found.set(issue, {
+          number: raw.number,
+          url: raw.url,
+          state: raw.state === "MERGED" ? "merged" : raw.isDraft ? "draft" : "open",
+          checks: checksOf(raw),
+          changesRequested: raw.reviewDecision === "CHANGES_REQUESTED",
+          head: raw.headRefOid,
+          baseSha: raw.baseRefOid,
+          fork: raw.isCrossRepository,
+          mergeable: mergeability(raw.mergeable),
+          checkRuns: null,
+        });
+      }
+    }
+    return found;
   }
 
   return { pullRequests };

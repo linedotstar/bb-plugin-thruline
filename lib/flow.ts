@@ -10,10 +10,11 @@ import type { githubCodeHost, PullRequest } from "./codehost";
 import type { githubTracker, IssueData } from "./tracker";
 import type { createQueue, Approval } from "./queue";
 import { createLead } from "./lead";
+import { MAX_FAILING_HEADS, checksPassed, createEvents } from "./events";
 import { createWorktrees } from "./worktree";
 import {
   attachedReviewRules, buildRules, designRules, findingsMessage, importedDesignRules, leadRules, passedMessage,
-  reviewComment, reviewRules, type IssueRef,
+  replacementRules, reviewComment, reviewRules, troubleMessage, type IssueRef,
 } from "./roles";
 
 /** Blocking findings go back to the Build thread this many times in a row; the next ones need the user. */
@@ -238,6 +239,16 @@ export const MIGRATIONS = [
     etag TEXT NOT NULL,
     body TEXT NOT NULL
   )`,
+  // What happened on pull requests and when it was sent and answered (lib/events.ts).
+  `CREATE TABLE events (
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    key TEXT NOT NULL,
+    delivered_at INTEGER,
+    answered_at INTEGER,
+    counted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (repo, issue, key)
+  )`,
 ];
 
 interface FlowDeps {
@@ -312,6 +323,7 @@ export function createFlow({
   const errors = new Map<string, string>();
   const chains = new Map<string, Promise<unknown>>();
   const worktrees = createWorktrees(bb, db);
+  const events = createEvents(db);
   const keyOf = (repo: string, id: string) => `${repo}#${id}`;
   const leadKey = (repo: string, id: string) => `${keyOf(repo, id)}:lead`;
 
@@ -489,6 +501,7 @@ export function createFlow({
       return false;
     }
     resetRounds(repo, id);
+    events.reset(repo, id);
     errors.delete(keyOf(repo, id));
     changed();
     return true;
@@ -609,6 +622,7 @@ export function createFlow({
       current = lead.leadRow(repo, id)!;
     }
     resetRounds(repo, id);
+    events.reset(repo, id);
     await tracker.setStage(repo, id, "building");
     lead.saveLead(repo, id, { ...current, state: "started" });
     queue.unapprove(repo, id);
@@ -832,6 +846,54 @@ export function createFlow({
     }
   }
 
+  /** Starts a new Build thread for work whose pull request exists and whose thread is gone. */
+  async function replacementBuild(build: BuildRow, title: string, pr: PullRequest): Promise<string> {
+    const { repo, issue: id, parent, submitted } = build;
+    return spawn(
+      build.project_id,
+      `Build #${id}: ${title}`,
+      replacementRules({ repo, id, parent }, pr.url, submitted),
+      { role: "build", repo, issue: id },
+      parent ?? id,
+      execution(await builder()),
+    );
+  }
+
+  /**
+   * Sends the Build thread what is wrong with its pull request. Until the head
+   * is one that passed review, with nothing newer on its way, it all waits.
+   */
+  async function follow(build: BuildRow, title: string, pr: PullRequest | undefined): Promise<void> {
+    const { repo, issue: id, parent } = build;
+    if (!pr || pr.state === "merged" || pr.fork) return;
+    if (checksPassed(pr)) events.reset(repo, id);
+    if (!reviewedPr(build, pr)) return;
+    const found = events.unrecorded(repo, id, pr);
+    const heads = events.failingHeads(repo, id);
+    // Nothing more is sent once the user has been asked.
+    if (found.length === 0 || heads > MAX_FAILING_HEADS) return;
+    const checks = found.find((trouble) => trouble.kind === "checks");
+    if (checks && heads === MAX_FAILING_HEADS) {
+      events.record(repo, id, checks, false);
+      changed();
+      return;
+    }
+    const live = await liveBuild(repo, id);
+    const threadId = live?.thread_id ?? await replacementBuild(build, title, pr);
+    db.transaction(() => {
+      if (!live) {
+        linkThread(threadId, build.project_id, repo, id, "build");
+        // The record stays, with the commit that was submitted.
+        db.prepare("UPDATE builds SET thread_id = ?, since = ? WHERE repo = ? AND issue = ?").run(
+          threadId, Date.now(), repo, id,
+        );
+      }
+      lead.queueMessage(threadId, troubleMessage({ repo, id, parent }, pr, found));
+      for (const trouble of found) events.record(repo, id, trouble, true);
+    })();
+    changed();
+  }
+
   /** One card: apply any waiting verdict, otherwise review its submitted commit and follow its pull request. */
   async function advance(repo: string, id: string, open: IssueData[], pr: PullRequest | undefined): Promise<void> {
     const waiting = db
@@ -847,6 +909,7 @@ export function createFlow({
     if (stage !== "building" && stage !== "review") return;
     if (build.submitted && !reviewRow(repo, id, build.submitted)) await startReview(build, build.submitted);
     await place(build, pr, stage);
+    await follow(build, issue.title, pr);
   }
 
   /** The background check: GitHub has no events for plugins. */
@@ -919,6 +982,14 @@ export function createFlow({
     }
     // Nothing may be pushed before it passes, so this was pushed around the review.
     if (open && !passed(repo, id, open.head)) return "Unreviewed commit on PR";
+    if (open) {
+      const heads = events.failingHeads(repo, id);
+      if (heads > MAX_FAILING_HEADS) return `Checks failed on ${heads} commits`;
+      const trouble = reviewedPr(build, open)
+        ? events.blocker(repo, id, open, builder, (since) => stalled(builder!, since))
+        : null;
+      if (trouble) return trouble;
+    }
     // Waiting on the Build thread: for a commit, a fix or the push of a passed one.
     const unpushed = review?.verdict === "pass" && pr?.head !== submitted;
     const owed = !submitted ? (pr ? null : build.since)
@@ -929,6 +1000,10 @@ export function createFlow({
     }
     return error;
   }
+
+  /** Failing checks and conflicts of this unit's pull request are Thruline's to send, and its blocker says when not. */
+  const handles = (repo: string, id: string, stage: string | null): boolean =>
+    (stage === "building" || stage === "review") && buildRow(repo, id) !== undefined;
 
   /** Why the card needs the user: its own work, its Lead or a failed check. */
   function cardBlocker(
@@ -947,7 +1022,7 @@ export function createFlow({
 
   return {
     ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, move, submit, verdict, reviewPassed, check,
-    cardBlocker, sendRole, adoptBuild, liveBuild, serial,
+    cardBlocker, handles, sendRole, adoptBuild, liveBuild, serial,
     lead,
   };
 }

@@ -34,6 +34,8 @@ const pullRequest = z.object({
   head: z.string(),
   baseSha: z.string(),
   fork: z.boolean(),
+  mergeable: z.enum(["clean", "conflicting", "unknown"]),
+  checkRuns: z.array(z.object({ name: z.string(), url: z.string(), finished: z.boolean(), failed: z.boolean() })).nullable(),
 });
 const subtask = z.object({
   id: z.string(),
@@ -42,6 +44,8 @@ const subtask = z.object({
   approved: z.boolean(),
   threads: z.array(cardThread),
   pr: pullRequest.nullable(),
+  // Conflicts and failing checks go to the Build thread, not to the user.
+  handled: z.boolean(),
   // The commit last handed to review passed it.
   reviewPassed: z.boolean(),
   blocker: z.string().nullable(),
@@ -55,6 +59,7 @@ const card = z.object({
   stage: z.enum([...OPEN_STAGES, "done"]),
   threads: z.array(cardThread),
   pr: pullRequest.nullable(),
+  handled: z.boolean(),
   reviewPassed: z.boolean(),
   // Why the card needs the user, when the automation is stuck.
   blocker: z.string().nullable(),
@@ -167,7 +172,10 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
     const rest = runGh === execGh;
     const run = rest ? conditionalReads(runGh, db) : runGh;
     const tracker = githubTracker(run, reads, rest);
-    const codeHost = githubCodeHost(run, reads, rest);
+    const codeHost = githubCodeHost(run, reads, rest, (repo) => new Set(
+      (db.prepare("SELECT issue FROM builds WHERE repo = ?").all(repo) as Array<{ issue: string }>)
+        .map((row) => row.issue),
+    ));
     const store = createStore(tracker, codeHost);
     bb.storage.migrate(db, [
       `CREATE TABLE threads (
@@ -445,6 +453,7 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
             approved: false,
             threads: linked(sub.id),
             pr: pr ?? null,
+            handled: flow.handles(project.repo, sub.id, issue.stage),
             reviewPassed: flow.reviewPassed(project.repo, sub.id),
           };
         });
@@ -460,8 +469,9 @@ export function createThruline(runGh: RunGh, expose?: (poll: () => Promise<void>
         const subtasks = subtasksOf(issue);
         const reviewPassed = flow.reviewPassed(project.repo, id);
         const threads = linked(id);
+        const handled = flow.handles(project.repo, id, stage);
         return [{
-          id, title, url, stage, threads, pr: pr ?? null, reviewPassed, blocker, approved, waiting, subtasks,
+          id, title, url, stage, threads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting, subtasks,
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.

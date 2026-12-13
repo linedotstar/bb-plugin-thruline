@@ -3,14 +3,16 @@ import type { PullRequest } from "../lib/codehost";
 import { age, needsYou, progress, rowOf, rowStatus, subtaskStatus, type IssueRow, type Subtask } from "../lib/list";
 
 const pr = (patch: Partial<PullRequest> = {}): PullRequest => ({
-  number: 9, url: "pr-url", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false, ...patch,
+  number: 9, url: "pr-url", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false,
+  mergeable: "clean", checkRuns: null, ...patch,
 });
 const thread = (state: "waiting" | "failed" | "working" | "idle", role: "design" | "build" | "review" = "build") => ({
   threadId: `thr_${role}`, title: role, state, role,
 });
 const work = (patch: Partial<Subtask> = {}): Subtask => ({
   id: "1", name: "Part", stage: "building", approved: false, threads: [], pr: null, blocker: null, waiting: null,
-  reviewPassed: false, ...patch,
+  reviewPassed: false,
+  handled: false, ...patch,
 });
 const row = (patch: Partial<Subtask> = {}) => rowOf({ title: "Dark mode", url: "u", ...work(patch) });
 const need = (patch: Partial<Subtask>) => needsYou([row(patch)]).map(({ action, reason }) => ({ action, reason }));
@@ -31,6 +33,19 @@ describe("needs you", () => {
     ]);
     expect(need({ pr: pr(), blocker: "3 blocking reviews" })).toEqual([{ action: open, reason: "PR #9: 3 blocking reviews" }]);
     expect(need({ pr: pr({ checks: "failing" }), threads: [thread("working")] })).toEqual([]);
+  });
+
+  it("leaves conflicts and failing checks to Thruline where it handles them", () => {
+    const conflicting = pr({ mergeable: "conflicting" });
+    expect(need({ pr: conflicting })).toEqual([
+      { action: { kind: "pr", url: "pr-url" }, reason: "PR #9 has merge conflicts" },
+    ]);
+    expect(need({ pr: conflicting, handled: true })).toEqual([]);
+    expect(need({ pr: pr({ checks: "failing" }), handled: true })).toEqual([]);
+    expect(rowStatus(row({ pr: conflicting, handled: true })).label).toBe("Merge conflict");
+    expect(need({ pr: conflicting, handled: true, blocker: "Checks failed on 3 commits" })).toEqual([
+      { action: { kind: "pr", url: "pr-url" }, reason: "PR #9: Checks failed on 3 commits" },
+    ]);
   });
 
   it("opens the thread that is waiting, failed or stuck", () => {

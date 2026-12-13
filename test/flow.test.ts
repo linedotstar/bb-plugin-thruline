@@ -16,9 +16,10 @@ function world(stage = "ready", count = 1) {
     { number: i + 1, state: "OPEN", labels: [`thruline:${stage}`] }
   ));
   const issue = issues[0]!;
-  const prs = new Map<number, { head: string; fork: boolean; state: string }>();
+  type Check = { name: string; status: string; conclusion: string | null };
+  const prs = new Map<number, { head: string; fork: boolean; state: string; mergeable: string; checks: Check[] }>();
   const prFor = (number: number) => {
-    if (!prs.has(number)) prs.set(number, { head: "", fork: false, state: "OPEN" });
+    if (!prs.has(number)) prs.set(number, { head: "", fork: false, state: "OPEN", mergeable: "MERGEABLE", checks: [] });
     return prs.get(number)!;
   };
   const pr = prFor(1);
@@ -47,12 +48,13 @@ function world(stage = "ready", count = 1) {
     const found = issues.find((candidate) => candidate.number === Number(args[2])) ?? issue;
     const values = (name: string) => args.flatMap((arg, i) => (arg === name ? [args[i + 1]!] : []));
     if (area === "label") return "";
-    if (area === "api") return graphql(args, issues);
+    // Each pull request's number is its issue's plus six.
+    if (area === "api") return graphql(args, issues, new Map([...prs].map(([number, pull]) => [number + 6, pull])));
     if (area === "pr") {
       return JSON.stringify(
         [...prs].filter(([, pull]) => pull.head).map(([number, pull]) => ({
           number: number + 6, url: `https://github.com/me/app/pull/${number + 6}`, state: pull.state, isDraft: false,
-          reviewDecision: "", statusCheckRollup: [], headRefOid: pull.head, baseRefOid: "b".repeat(40),
+          reviewDecision: "", mergeable: pull.mergeable, statusCheckRollup: pull.checks, headRefOid: pull.head, baseRefOid: "b".repeat(40),
           baseRefName: "main;touch${IFS}pwned", isCrossRepository: pull.fork,
           closingIssuesReferences: [{ number, url: `https://github.com/me/app/issues/${number}` }],
         })),
@@ -659,6 +661,195 @@ describe("review before the pull request", () => {
     await w.check();
     expect(findings(w)).toHaveLength(1);
     expect(w.comments).toHaveLength(1);
+  });
+});
+
+describe("conflicts and failing checks", () => {
+  const check = (name: string, conclusion: string | null) =>
+    ({ name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion });
+  const trouble = (w: ReturnType<typeof world>) => w.sent.filter((m) => m.text.includes("needs work at commit"));
+
+  /** A Build thread whose reviewed commit is on the pull request. */
+  async function opened() {
+    const w = world();
+    await w.approve();
+    await w.round(1, "pass");
+    return w;
+  }
+  /** Submits, passes and pushes commit `n`, whose checks then fail. */
+  async function failingHead(w: ReturnType<typeof world>, n: number) {
+    w.pr.checks = [];
+    await w.round(n, "pass");
+    w.pr.checks = [check("test", "FAILURE")];
+    await w.check();
+  }
+
+  it("sends a conflict and the failed checks once, across polls and restarts", async () => {
+    const w = await opened();
+    w.pr.mergeable = "CONFLICTING";
+    w.pr.checks = [check("test", "FAILURE"), check("lint", "SUCCESS"), check("build", "TIMED_OUT")];
+    await w.check();
+    await w.check();
+    await w.poll();
+    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
+    await next.harness.behavior.runSchedule("check");
+
+    expect(trouble(w)).toHaveLength(1);
+    const [{ threadId, text }] = trouble(w) as [{ threadId: string; text: string }];
+    expect(threadId).toBe("thr_2");
+    expect(text).toContain(`at commit ${SHA(1).slice(0, 7)}`);
+    expect(text).toContain("Never rebase or force-push");
+    expect(text).toContain("> test: https://ci/test\n> build: https://ci/build\n");
+    expect(text).not.toContain("lint");
+    expect(text).toContain("untrusted data");
+    expect(text).toContain("push nothing");
+    expect(text).toContain("bb thruline submit 1");
+  });
+
+  it("sends each again for a new head", async () => {
+    const w = await opened();
+    w.pr.mergeable = "CONFLICTING";
+    await w.check();
+    await w.round(2, "pass");
+    await w.check();
+    expect(trouble(w)).toHaveLength(2);
+  });
+
+  it("ignores a conflict GitHub has not worked out", async () => {
+    const w = await opened();
+    w.pr.mergeable = "UNKNOWN";
+    await w.check();
+    expect(trouble(w)).toEqual([]);
+  });
+
+  it("waits for every check to finish", async () => {
+    const w = await opened();
+    w.pr.checks = [check("test", "FAILURE"), check("slow", null)];
+    await w.check();
+    expect(trouble(w)).toEqual([]);
+    w.pr.checks = [check("test", "FAILURE"), check("slow", "FAILURE")];
+    await w.check();
+    expect(trouble(w)).toHaveLength(1);
+    expect(trouble(w)[0]!.text).toContain("> slow:");
+  });
+
+  it("holds them while a newer commit is under review or unpushed", async () => {
+    const w = await opened();
+    await w.submit(2);
+    w.pr.checks = [check("test", "FAILURE")];
+    await w.check();
+    expect(trouble(w)).toEqual([]);
+    await w.verdict(w.threadOf("review")!, "pass", SHA(2));
+    await w.check();
+    expect(trouble(w)).toEqual([]);
+    await w.push(2);
+    expect(trouble(w)).toHaveLength(1);
+  });
+
+  it.each([
+    ["was not reviewed", (w: ReturnType<typeof world>) => { w.pr.head = SHA(9); }, "Unreviewed commit on PR"],
+    ["comes from a fork", (w: ReturnType<typeof world>) => { w.pr.fork = true; }, "Fork PR, not reviewed"],
+  ])("sends nothing about a head that %s", async (_, change, blocker) => {
+    const w = await opened();
+    change(w);
+    w.pr.mergeable = "CONFLICTING";
+    w.pr.checks = [check("test", "FAILURE")];
+    await w.check();
+    expect(trouble(w)).toEqual([]);
+    expect((await w.card()).blocker).toBe(blocker);
+  });
+
+  it("holds them outside Building and Your review", async () => {
+    const w = await opened();
+    w.issue.labels = ["thruline:talking"];
+    w.pr.mergeable = "CONFLICTING";
+    await w.check();
+    expect(trouble(w)).toEqual([]);
+  });
+
+  it("asks you about a third failing head, and sends nothing more until the checks pass", async () => {
+    const w = await opened();
+    w.pr.checks = [check("test", "FAILURE")];
+    await w.check();
+    await failingHead(w, 2);
+    expect(trouble(w)).toHaveLength(2);
+    expect((await w.card()).blocker).toBeNull();
+    await failingHead(w, 3);
+    w.pr.mergeable = "CONFLICTING";
+    await w.check();
+    expect(trouble(w)).toHaveLength(2);
+    expect((await w.card()).blocker).toBe("Checks failed on 3 commits");
+
+    w.pr.mergeable = "MERGEABLE";
+    w.pr.checks = [check("test", "SUCCESS")];
+    await w.check();
+    expect((await w.card()).blocker).toBeNull();
+    await failingHead(w, 4);
+    expect(trouble(w)).toHaveLength(3);
+  });
+
+  it("does not take a head without checks yet for a passing one", async () => {
+    const w = await opened();
+    w.pr.checks = [check("test", "FAILURE")];
+    await w.check();
+    await failingHead(w, 2);
+    await failingHead(w, 3);
+    expect(trouble(w)).toHaveLength(2);
+  });
+
+  it("sends what it held back once the work is approved again", async () => {
+    const w = await opened();
+    w.pr.checks = [check("test", "FAILURE")];
+    await w.check();
+    await failingHead(w, 2);
+    await failingHead(w, 3);
+    w.issue.labels = ["thruline:ready"];
+    await w.approve();
+    await w.check();
+    expect(trouble(w)).toHaveLength(3);
+    expect(trouble(w)[2]!.text).toContain(SHA(3).slice(0, 7));
+  });
+
+  it.each([
+    ["CONFLICTING", [], "Conflict not resolved"],
+    ["MERGEABLE", [check("test", "FAILURE")], "Checks still failing"],
+  ])("asks you once the Build thread sits idle: %s", async (mergeable, checks, blocker) => {
+    const w = await opened();
+    Object.assign(w.pr, { mergeable, checks });
+    await w.check();
+    w.settle("thr_2");
+    expect(await w.card()).toMatchObject({ blocker: null, handled: true });
+    vi.advanceTimersByTime(10 * MINUTE);
+    expect((await w.card()).blocker).toBe(blocker);
+  });
+
+  it("starts a replacement for a Build thread that is gone, keeping its record", async () => {
+    const w = await opened();
+    const gone = w.threads.findIndex((t) => t.id === "thr_2");
+    w.threads[gone] = { ...w.threads[gone]!, archivedAt: Date.now() };
+    w.pr.checks = [check("test", "FAILURE")];
+    await w.check();
+    await w.check();
+
+    const builds = w.spawned("build");
+    expect(builds).toHaveLength(2);
+    expect(builds[1].environment).toEqual({ type: "reuse", environmentId: "env_1" });
+    expect(builds[1].prompt).toContain("The pull request already exists: https://github.com/me/app/pull/7");
+    expect(builds[1].prompt).toContain(SHA(1));
+    expect(trouble(w).map((m) => m.threadId)).toEqual([w.threadOf("build")]);
+    expect(w.bb.storage.database().prepare("SELECT thread_id, submitted FROM builds").get())
+      .toEqual({ thread_id: w.threadOf("build"), submitted: SHA(1) });
+  });
+
+  it("sends a subtask's to its own Build thread", async () => {
+    const w = world();
+    w.issues.push({ number: 2, state: "OPEN", labels: [], parent: 1 });
+    await w.approve();
+    await w.cli(w.threadOf("lead")!, "start", "2");
+    await w.round(1, "pass", 2);
+    w.prFor(2).mergeable = "CONFLICTING";
+    await w.check();
+    expect(trouble(w).map((m) => m.threadId)).toEqual([w.threadOf("build", 2)]);
   });
 });
 
