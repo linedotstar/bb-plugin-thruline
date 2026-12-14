@@ -24,7 +24,7 @@ import { FILING_NOTE, designRules } from "./lib/roles";
 import {
   CLOSED_LIMIT, PHASES, WINDOWS, closedSince, isCompleted, periodOf, pullsOf, statsOf, type StatsWindow,
 } from "./lib/stats";
-import { OPEN_LIMIT, POLL_MS, conditionalReads, createStore } from "./lib/store";
+import { POLL_MS, conditionalReads, createStore } from "./lib/store";
 import { blockedOf, githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
@@ -1002,7 +1002,8 @@ export function createThruline(
       if (!repo) throw new Error("That project has no GitHub repository.");
       const now = Date.now();
       const [open, closed, pulls] = await Promise.all([
-        tracker.list(repo, "open", OPEN_LIMIT),
+        // All of them, however many the list shows: any may have a pull request that merged.
+        tracker.list(repo, "open", Infinity),
         // One more than is used, to tell whether there are more.
         tracker.list(repo, "closed", CLOSED_LIMIT + 1),
         codeHost.mergedPulls(repo),

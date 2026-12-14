@@ -602,4 +602,23 @@ describe("stats", () => {
     expect(found.issues).toMatchObject([{ id: "1", size: "M", added: 12, removed: 3 }]);
     expect(found.issues[0].cycle).toBeGreaterThan(3_500_000);
   });
+
+  it("counts the pull request of an open issue older than the list shows", async () => {
+    const merged = new Date().toISOString();
+    const issues = Array.from({ length: 201 }, (_, i) => ({ number: i + 1, state: "OPEN", labels: ["thruline:building"] }));
+    const run = async (args: string[]) => {
+      if (args[1]?.startsWith("repos/me/app/pulls?state=closed")) {
+        return JSON.stringify([{ number: 900, created_at: merged, merged_at: merged, body: "Closes #201" }]);
+      }
+      const closedList = args.some((arg) => arg.startsWith("query=") && arg.includes("states: [CLOSED]"));
+      return graphql(args, closedList ? [] : issues);
+    };
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "thruline",
+      sdk: { projects: { list: async () => [project] as never } },
+    });
+    createThruline(run, () => {})(bb);
+    const found = await harness.behavior.callRpc("stats", { projectId: "proj_1", window: "7" }) as any;
+    expect(found.totals.pulls).toBe(1);
+  });
 });
