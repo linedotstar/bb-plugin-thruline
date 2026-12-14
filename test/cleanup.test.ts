@@ -25,12 +25,41 @@ function world(issues: GraphqlIssue[] = [{ number: 1, state: "OPEN", labels: ["t
   /** What GitHub answers about a commit's pull requests, by tip. An error is thrown. */
   const pulls = new Map<string, Array<{ merged_at: string | null }> | Error>();
   const checkout = { origin: "git@github.com:me/app.git" };
+  type Pull = { number: number; ref: string; owner?: string };
+  /** Open pull requests, the numbers of those closed and the issues closed, in order. */
+  const github = { open: [] as Pull[], closed: [] as number[], closedIssues: [] as string[], failing: "" };
+  const stops: string[] = [];
 
   const runGh = async (args: string[]): Promise<string> => {
     if (gh.down) throw new Error("GitHub: rate limited");
     const [area, path] = args;
+    if (github.failing && args.join(" ").includes(github.failing)) throw new Error("GitHub: unavailable");
+    const head = /\/pulls\?state=open&head=me:([^&]+)/.exec(path ?? "")?.[1];
+    if (head) {
+      // Every open one, as when GitHub ignores the filter.
+      return JSON.stringify(github.open.map(({ number, ref, owner = "me" }) =>
+        ({ number, head: { ref, sha: "a".repeat(40), repo: { full_name: `${owner}/app` } } })));
+    }
+    if (area === "pr" && path === "close") {
+      github.closed.push(Number(args[2]));
+      github.open = github.open.filter((pull) => pull.number !== Number(args[2]));
+      return "";
+    }
     if (area === "pr") return "[]";
-    if (area === "label" || args[1] === "edit" || args[1] === "comment") return "";
+    const found = issues.find((issue) => issue.number === Number(args[2]));
+    if (area === "issue" && path === "edit") {
+      const values = (name: string) => args.flatMap((arg, i) => (arg === name ? [args[i + 1]!] : []));
+      const removed = values("--remove-label");
+      found!.labels = [...found!.labels.filter((label) => !removed.includes(label)), ...values("--add-label")];
+      return "";
+    }
+    if (area === "issue" && path === "close") {
+      const reason = args.at(-1)!;
+      Object.assign(found!, { state: "CLOSED", stateReason: reason.replace(" ", "_").toUpperCase() });
+      github.closedIssues.push(`${args[2]} ${reason}`);
+      return "";
+    }
+    if (area === "label" || path === "comment") return "";
     const sha = /\/commits\/(\w+)\/pulls$/.exec(path ?? "")?.[1];
     if (sha) {
       const found = pulls.get(sha) ?? [];
@@ -84,6 +113,12 @@ function world(issues: GraphqlIssue[] = [{ number: 1, state: "OPEN", labels: ["t
       },
       threads: {
         get: async ({ threadId }: { threadId: string }) => threads.find((t) => t.id === threadId)!,
+        stop: async ({ threadId }: { threadId: string }) => {
+          stops.push(threadId);
+          Object.assign(threads.find((t) => t.id === threadId)!, { status: "idle" });
+          return {} as never;
+        },
+        queuedMessages: { list: async () => [] as never },
         list: async ({ archived }: { archived?: boolean }) =>
           threads.filter((t) => archived !== false || t.archivedAt === null) as never,
         archive: async ({ threadId }: { threadId: string }) => {
@@ -140,7 +175,7 @@ function world(issues: GraphqlIssue[] = [{ number: 1, state: "OPEN", labels: ["t
     }) as Promise<{ left: number; unconfirmed: string[] }>;
   return {
     bb, harness, db, issues, threads, add, environment, close, reopen, check, later, clean, archivedIds, archiveCalls,
-    unarchive, patch, card, cards, button, changes, branches, pulls, gitCalls, gh, bbState, checkout,
+    unarchive, patch, card, cards, button, changes, branches, pulls, gitCalls, gh, bbState, checkout, github, stops,
   };
 }
 
@@ -508,5 +543,92 @@ describe("Done rows", () => {
     await w.harness.behavior.emitThreadEvent("thread.deleted", { thread: { id: "design" } } as never);
     w.threads.splice(w.threads.findIndex((t) => t.id === "design"), 1);
     expect((await w.card()).threads.map((t: any) => t.threadId)).not.toContain("design");
+  });
+});
+
+describe("abandoning an issue", () => {
+  type World = ReturnType<typeof world>;
+  const abandon = (w: World, number = "1") =>
+    w.harness.behavior.callRpc("abandon", { repo: "me/app", id: number }) as Promise<{ failed: string[] }>;
+  const split = () =>
+    world([
+      { number: 1, state: "OPEN", labels: ["thruline:building"] },
+      { number: 2, state: "OPEN", labels: [], parent: 1 },
+      { number: 3, state: "CLOSED", stateReason: "COMPLETED", labels: [], parent: 1 },
+    ]);
+
+  it("closes its pull requests, then it and its sub-issues as not planned, and archives its threads", async () => {
+    const w = split();
+    w.add("lead", "1", { status: "active" }, "lead");
+    w.add("part", "2", { status: "active" });
+    w.github.open = [
+      { number: 7, ref: "thruline/1" },
+      { number: 8, ref: "thruline/2" },
+      { number: 9, ref: "thruline/10" },
+      { number: 10, ref: "thruline/2", owner: "fork" },
+      { number: 11, ref: "my-fix" },
+    ];
+
+    expect(await abandon(w)).toEqual({ failed: [] });
+    expect(w.stops.sort()).toEqual(["lead", "part"]);
+    expect(w.github.closed.sort()).toEqual([7, 8]);
+    expect(w.github.closedIssues).toEqual(["2 not planned", "1 not planned"]);
+    expect(w.issues[2]!.stateReason).toBe("COMPLETED");
+    expect(w.issues[0]!.labels).toEqual(["thruline:aside"]);
+    expect(w.archivedIds()).toEqual(["lead", "part"]);
+    expect(await w.cards()).toEqual([]);
+  });
+
+  it("can be tried again after a step fails, and stays set aside meanwhile", async () => {
+    const w = split();
+    w.add("lead", "1", {}, "lead");
+    w.github.open = [{ number: 7, ref: "thruline/1" }];
+    w.github.failing = "issue close 1 ";
+
+    await expect(abandon(w)).rejects.toThrow("is set aside, but was not abandoned");
+    expect(w.issues[0]!).toMatchObject({ state: "OPEN", labels: ["thruline:aside"] });
+    expect(w.archivedIds()).toEqual([]);
+
+    w.github.failing = "";
+    await abandon(w);
+    expect(w.github.closed).toEqual([7]);
+    expect(w.github.closedIssues).toEqual(["2 not planned", "1 not planned"]);
+    expect(w.archivedIds()).toEqual(["lead"]);
+    await expect(abandon(w)).rejects.toThrow("is closed");
+  });
+
+  it("keeps the threads of a worktree with uncommitted changes, for Done to archive anyway", async () => {
+    const w = world();
+    w.add("build", "1", { environmentId: w.environment("env_1") });
+    w.changes.set("/worktrees/env_1", " M file\n");
+
+    await abandon(w);
+    expect(w.issues[0]!.stateReason).toBe("NOT_PLANNED");
+    expect(w.archivedIds()).toEqual([]);
+    expect(await w.card()).toMatchObject({ stage: "done", archivable: true, note: DIRTY_NOTE });
+    expect(await w.button()).toEqual({ left: 0, unconfirmed: ["env_1"] });
+    await w.button(["env_1"]);
+    expect(w.archivedIds()).toEqual(["build"]);
+  });
+
+  it("archives a thread that was still working on a later check", async () => {
+    const w = world();
+    w.add("build", "1");
+    await w.harness.behavior.callRpc("setAside", { repo: "me/app", id: "1" });
+    w.patch("build", { status: "active" });
+
+    await abandon(w);
+    expect(w.archivedIds()).toEqual([]);
+    w.patch("build", { status: "idle" });
+    await w.check();
+    expect(w.archivedIds()).toEqual(["build"]);
+  });
+
+  it("refuses a sub-issue and an issue that is not in the list", async () => {
+    const w = split();
+    await expect(abandon(w, "2")).rejects.toThrow("sub-issue");
+    w.issues[0]!.labels = [];
+    await expect(abandon(w)).rejects.toThrow("not in the list");
+    expect(w.github.closedIssues).toEqual([]);
   });
 });

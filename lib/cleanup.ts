@@ -418,24 +418,37 @@ export function createCleanup({ bb, db, tracker, current, serial, changed, runGh
     }
   }
 
+  /** Records that the user asked, so that a check finishes what fails now. */
+  function ask(repo: string, id: string): void {
+    // A later time than before, so what was unarchived since is archived again.
+    const seen = Math.max(Date.now(), (recordOf(repo, id)?.seen_at ?? 0) + 1);
+    db.prepare(
+      `INSERT INTO cleanups (repo, issue, seen_at, asked) VALUES (?, ?, ?, 1)
+       ON CONFLICT(repo, issue) DO UPDATE SET seen_at = excluded.seen_at, asked = 1,
+         threads_done_at = NULL, branches_done_at = NULL`,
+    ).run(repo, id, seen);
+  }
+
+  /** The same cleanup for an issue just abandoned. Runs inside the issue's chain. */
+  async function abandoned(repo: string, id: string): Promise<void> {
+    ask(repo, id);
+    const [{ open }, issue] = await Promise.all([current(repo), tracker.view(repo, id)]);
+    await run(recordOf(repo, id)!, unit(repo, issue, open));
+    changed();
+  }
+
   /** The Archive button: the same cleanup at once, for any reason the issue was closed. */
   function archive(repo: string, id: string, confirmed: string[] = []): Promise<ArchiveResult> {
     return serial(repo, id, async () => {
       const [{ open }, issue] = await Promise.all([current(repo), tracker.view(repo, id)]);
       if (issue.open) throw new Error(`#${id} is not closed.`);
       if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
-      // A later time than before, so what was unarchived since is archived again.
-      const seen = Math.max(Date.now(), (recordOf(repo, id)?.seen_at ?? 0) + 1);
-      db.prepare(
-        `INSERT INTO cleanups (repo, issue, seen_at, asked) VALUES (?, ?, ?, 1)
-         ON CONFLICT(repo, issue) DO UPDATE SET seen_at = excluded.seen_at, asked = 1,
-           threads_done_at = NULL, branches_done_at = NULL`,
-      ).run(repo, id, seen);
+      ask(repo, id);
       const result = await run(recordOf(repo, id)!, unit(repo, issue, open), new Set(confirmed));
       changed();
       return result;
     });
   }
 
-  return { check, archive, unit, unitThreads, archivable, archived, note };
+  return { check, archive, abandoned, unit, unitThreads, archivable, archived, note };
 }

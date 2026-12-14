@@ -95,7 +95,7 @@ interface RestPullRequest {
   merged_at: string | null;
   draft: boolean;
   body: string | null;
-  head: { sha: string; repo?: { full_name?: string } | null };
+  head: { ref: string; sha: string; repo?: { full_name?: string } | null };
   base: { sha: string };
 }
 
@@ -520,5 +520,19 @@ export function githubCodeHost(
     return (JSON.parse(out) as { node_id: string }).node_id;
   }
 
-  return { pullRequests, refresh, canWrite, reply };
+  /** Closes the open pull requests whose head is one of these branches of this repository. */
+  async function closeBranches(repo: string, branches: string[], comment: string): Promise<void> {
+    const owner = repo.split("/")[0]!;
+    for (const branch of branches) {
+      const out = await run(["api", `repos/${repo}/pulls?state=open&head=${owner}:${branch}&per_page=100`]);
+      for (const { number, head } of JSON.parse(out) as RestPullRequest[]) {
+        // Closing cannot be taken back quietly, so the filter is not taken on trust.
+        if (head.ref !== branch || head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) continue;
+        await run(["pr", "close", String(number), "--repo", repo, `--comment=${comment}`]);
+        reads.invalidate(repo);
+      }
+    }
+  }
+
+  return { pullRequests, refresh, canWrite, reply, closeBranches };
 }

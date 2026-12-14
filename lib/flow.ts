@@ -330,6 +330,8 @@ interface FlowDeps {
   allThreads(): Promise<Array<{ id: string }>>;
   /** The issue and its sub-issues, and the threads of them that are not archived. */
   unitThreads(repo: string, issue: IssueData): Promise<{ ids: string[]; threads: UnitThread[] }>;
+  /** Archives the threads of an issue just abandoned. Runs inside the card's chain. */
+  cleanUp(repo: string, id: string): Promise<void>;
   changed(): void;
   queue: ReturnType<typeof createQueue>;
   builder(): Promise<{ providerId: string; model: string }>;
@@ -399,7 +401,7 @@ const stalled = (thread: LiveThread, since: number) =>
   thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
 
 export function createFlow({
-  bb, tracker, codeHost, current, db, projects, allThreads, unitThreads, changed, queue, builder, reviewer, leader, reviewBots,
+  bb, tracker, codeHost, current, db, projects, allThreads, unitThreads, cleanUp, changed, queue, builder, reviewer, leader, reviewBots,
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
@@ -591,7 +593,7 @@ export function createFlow({
   }
 
   const aside = createAside({
-    bb, db, tracker, queue, changed, serial, unitThreads,
+    bb, db, tracker, codeHost, cleanUp, queue, changed, serial, unitThreads,
     queueMessage: (threadId, text) => lead.queueMessage(threadId, text),
     flush: () => lead.flush(),
     forgetError: (repo, id) => {
@@ -1233,6 +1235,6 @@ export function createFlow({
   return {
     ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, submit, verdict, reply, reviewPassed, check,
     cardBlocker, handles, sendRole, adoptBuild, liveBuild, serial,
-    lead, setAside: aside.setAside, resume: aside.resume,
+    lead, setAside: aside.setAside, resume: aside.resume, abandon: aside.abandon,
   };
 }

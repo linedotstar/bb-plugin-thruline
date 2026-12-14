@@ -21,7 +21,7 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { DesignTab } from "@/components/design-tab";
 import {
-  ArchiveButton, InboxActions, LinkChip, NeedAction, ResumeButton, SetAsideButton, chipClass, fieldClass, message, type Act,
+  AbandonButton, ArchiveButton, InboxActions, LinkChip, NeedAction, ResumeButton, SetAsideButton, chipClass, fieldClass, message, type Act,
 } from "@/components/shared";
 import { ThreadBanner } from "@/components/thread-banner";
 import { DESIGN_TAB } from "@/components/thread-card";
@@ -146,6 +146,7 @@ function AsideCard({ issue, repo, act }: { issue: AsideIssue; repo: string; act:
       <p className="text-xs text-muted-foreground">Set aside</p>
       <div className="flex flex-wrap gap-1">
         <ResumeButton id={issue.id} repo={repo} act={act} />
+        <AbandonButton id={issue.id} repo={repo} act={act} />
       </div>
     </li>
   );
@@ -518,6 +519,7 @@ function IssueItem({
         ) : null}
         {!done && cost ? <CostChip cost={cost} /> : null}
         {!done ? <SetAsideButton id={row.id} repo={repo} act={act} /> : null}
+        {!done ? <AbandonButton id={row.id} repo={repo} act={act} /> : null}
         {ordering ? (
           <div className="flex gap-1">
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (

@@ -95,6 +95,19 @@ threads, and Thruline does not stop them again.
 
 It keeps its place in the Queue, and nothing shows as stalled because of the pause.
 
+## Abandoning an issue
+
+**Abandon** on a Queue row, on a set-aside issue in the Inbox or on a thread's banner ends an open issue with all
+its sub-issues. A dialog says what will happen first. Then the issue is set aside, which stops its work; the
+open pull requests from this repository's `thruline/<number>` branches, of the issue and its sub-issues, are
+closed with a comment, and other pull requests are left alone; its open sub-issues in this repository, then the
+issue, are closed as **not planned**; and its threads are archived as below. Completed sub-issues and merged
+pull requests are untouched. No branch is deleted beyond the merged ones cleanup deletes, and the threads of a
+worktree with uncommitted changes stay until you confirm on the Done row. Issues "blocked by" it stay blocked.
+
+If a step fails, the issue stays set aside in the Inbox and you can press **Abandon** again. The closed issue
+keeps `thruline:aside`, so reopening it brings it back set aside and nothing starts by itself.
+
 ## Cleaning up closed issues
 
 Ten minutes after the every-minute check first sees an issue closed as **completed**, Thruline archives
@@ -371,6 +384,8 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - Costs against a live Burn, and the cost chip in the app.
 - Setting aside on a live bb: stopping threads, taking back queued messages and resuming. How bb holds
   queued messages after a stop was read in its code, not observed.
+- Abandoning on a live repository and bb: closing pull requests and issues, and the confirmation dialog in
+  the app.
 
 ## Requirements
 

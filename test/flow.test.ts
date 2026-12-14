@@ -71,6 +71,7 @@ function world(stage = "ready", count = 1) {
       if (!found) throw new Error("GitHub: Not Found (HTTP 404)");
       return JSON.stringify({ permission: found });
     }
+    if (/\/pulls\?state=open&head=/.test(verb ?? "")) return "[]";
     if (args[2] === "POST") {
       const reply = { path: args[3]!, id: `reply_${posted.length + 1}`, body: args.at(-1)!.replace("body=", "") };
       posted.push(reply);
@@ -102,7 +103,7 @@ function world(stage = "ready", count = 1) {
     }
     if (verb === "close") {
       found.state = "CLOSED";
-      found.stateReason = "COMPLETED";
+      found.stateReason = args.at(-1)!.replace(" ", "_").toUpperCase();
       return "";
     }
     if (verb === "comment") {
@@ -2610,6 +2611,27 @@ describe("setting aside and resuming", () => {
     const listed = await board(w);
     expect(listed.aside).toEqual([]);
     expect(listed.cards).toMatchObject([{ id: "1", stage: "done" }]);
+  });
+
+  it("sends an abandoned issue nothing, and brings it back set aside when reopened", async () => {
+    const w = await reviewing();
+    const mine = { id: "q1", originPluginId: "thruline", content: [{ type: "text", text: "Held", mentions: [] }] };
+    w.queued.set("thr_2", [mine]);
+    await setAside(w);
+    await w.verdict("thr_3", "blocking");
+
+    await w.harness.behavior.callRpc("abandon", { repo: "me/app", id: "1" });
+    expect(w.issue).toMatchObject({ state: "CLOSED", stateReason: "NOT_PLANNED", labels: ["thruline:aside"] });
+    await w.check();
+    expect(w.sent).toEqual([]);
+    expect(w.comments.filter((c) => c.body.includes("Notes on"))).toEqual([]);
+
+    w.issue.state = "OPEN";
+    w.issue.stateReason = null;
+    await w.check();
+    expect((await board(w)).aside).toMatchObject([{ id: "1" }]);
+    expect(w.spawns).toHaveLength(3);
+    expect(w.sent).toEqual([]);
   });
 
   it("takes its sub-issues' threads along, and refuses their commands", async () => {
