@@ -207,6 +207,14 @@ export const attachedReviewRules = (issue: IssueRef): string =>
 const quoted = (text: string): string[] => text.split(/\r\n?|[\n\u2028\u2029]/).map((line) => `> ${line}`);
 
 /** The record of one review on the issue. */
+const RESUMED = "was set aside, which stopped its threads, and has been resumed.";
+
+export const resumedMessage = (issue: IssueRef): string =>
+  `#${issue.id} ${RESUMED} Read the issue again with \`${viewCommand(issue)}\` and continue where you left off.`;
+
+export const resumedReviewMessage = (issue: IssueRef, sha: string): string =>
+  [`#${issue.id} ${RESUMED} Finish your review of ${sha}.`, reviewRules(issue, sha)].join("\n");
+
 export const reviewComment = (sha: string, verdict: "pass" | "blocking", findings: string): string =>
   `Thruline review of ${sha}: ${verdict === "pass" ? "passed" : "blocking findings"}\n\n${findings}`;
 

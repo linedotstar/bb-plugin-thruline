@@ -47,7 +47,8 @@ an issue filed with `gh issue create` lands in the Inbox, where `attach` or **At
    sub-issue it concerns. Text under the button says what the graph cannot, such as why a thread failed.
    A Ready design that is not approved always offers **Approve design**. Drag a row, or use its arrows,
    to reorder. New issues go to the bottom.
-2. **Inbox**: tracked threads with no issue, open issues with no stage (below), then recent untracked threads.
+2. **Inbox**: tracked threads with no issue, issues you set aside (below), open issues with no stage (below),
+   then recent untracked threads.
 3. **Done**: closed issues, collapsed. A row with threads left to archive has an **Archive** button (below).
 
 The order is stored in the plugin database. It does not show on GitHub and is lost if the plugin's
@@ -68,6 +69,31 @@ issue has cost, as `$4.82`, or `~$4.82` when any of it is a list-price estimate;
 between Lead, Design, Build and Review. It counts the threads linked to the issue and its current
 sub-issues, with all their descendants. A deleted thread's cost leaves the total, and Burn reports on a
 best-effort basis, so this is not a bill. Without Burn, or with nothing spent, no cost is shown.
+
+## Setting an issue aside
+
+**Set aside** on a Queue row or thread banner pauses an open issue at any stage, with all its sub-issues. It
+moves to the Inbox, and every working or waiting thread of it is stopped, helpers and pinned ones included. A
+thread that could not be stopped is named; the issue is set aside anyway. Nothing else changes: threads,
+worktree (uncommitted changes included), branches and pull requests stay. On GitHub the issue has the label
+`thruline:aside` instead of a stage label. A stage label added by hand wins.
+
+While it is set aside no thread is started and Thruline sends its threads nothing. Messages it had queued on
+them are taken back and held. A review verdict is recorded but neither posted nor acted on, and pull request
+events wait. Agent commands that would start or message threads answer "#N is set aside"; a Design thread may
+still write a clarification into the design. **Design**, **Ready as is**, **Attach** and `bb thruline attach`
+refuse it. Merging its pull request or closing it on GitHub works as usual. You can still talk to its
+threads, and Thruline does not stop them again.
+
+**Resume**, in the Inbox or on a thread's banner, puts it back:
+
+- From Talking or Ready, to the same stage, and its stopped Design threads are told to continue. A waiting
+  approval is dropped, so approve again. An issue labelled by hand goes to Talking.
+- From Building or Your review, to Ready. Nothing is sent until you press **Approve design**, which tells the
+  Lead again, has the Design threads continue and unfinished reviews finish. Build threads carry on when the
+  Lead starts them.
+
+It keeps its place in the Queue, and nothing shows as stalled because of the pause.
 
 ## Cleaning up closed issues
 
@@ -310,10 +336,11 @@ Thruline starts use the Lead's.
 Code that knows how issues are stored in GitHub is all in `lib/tracker.ts`; pull requests, checks,
 reviews and comments are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
 
-An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`), and its
-subtasks are its GitHub sub-issues.
+An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`; `thruline:aside`
+while set aside), and its subtasks are its GitHub sub-issues. Sub-issue rows show only in Building, Your
+review and Done.
 The plugin database records the priority order, the approved issues not yet started, which threads are
-tracked, which issues you dismissed, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
+tracked, which issues you dismissed, the stage a set-aside issue was in and the threads stopped then, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
 questions, what is with a Design thread and unsent messages, what was sent about each pull request and answered, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
 does not start them again. For closed issues it records when each closing was seen and cleaned up, why
 something is left, which branches stay, and the threads that were archived.
@@ -349,6 +376,8 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
   that the primary host is the machine the plugin's `git` runs on, deleting a real merged branch, and
   the **Archive** buttons in the app.
 - Costs against a live Burn, and the cost chip in the app.
+- Setting aside on a live bb: stopping threads, taking back queued messages and resuming. How bb holds
+  queued messages after a stop was read in its code, not observed.
 
 ## Requirements
 

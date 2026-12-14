@@ -11,6 +11,8 @@ import type { githubTracker, IssueData } from "./tracker";
 import type { createQueue, Approval } from "./queue";
 import { WAITING, createInterruptions, type Needs } from "./interruptions";
 import { createLead } from "./lead";
+import { asideError, createAside } from "./aside";
+import type { UnitThread } from "./cleanup";
 import {
   MAX_BOT_ROUNDS, MAX_FAILING_HEADS, QUIET_MS, botName, checksPassed, createEvents,
 } from "./events";
@@ -309,6 +311,15 @@ export const MIGRATIONS = [
     title TEXT NOT NULL,
     closing INTEGER NOT NULL
   )`,
+  // The stage a set-aside issue was in and the threads stopped then (lib/aside.ts).
+  `CREATE TABLE aside (
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    stopped TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (repo, issue)
+  )`,
   // History for the stats (lib/interruptions.ts).
   `CREATE TABLE interruptions (
     repo TEXT NOT NULL,
@@ -336,6 +347,8 @@ interface FlowDeps {
   db: ReturnType<BbPluginApi["storage"]["database"]>;
   projects(): Promise<Array<{ id: string; repo: string; hostId?: string }>>;
   allThreads(): Promise<Array<{ id: string; status: string; hasPendingInteraction?: boolean; updatedAt: number }>>;
+  /** The issue and its sub-issues, and the threads of them that are not archived. */
+  unitThreads(repo: string, issue: IssueData): Promise<{ ids: string[]; threads: UnitThread[] }>;
   changed(): void;
   queue: ReturnType<typeof createQueue>;
   builder(): Promise<{ providerId: string; model: string }>;
@@ -362,6 +375,8 @@ type Spawned = {
 /** What the Lead's side (lib/lead.ts) needs from here. */
 export interface FlowContext extends Pick<FlowDeps, "bb" | "tracker" | "db" | "changed" | "allThreads"> {
   serial<T>(repo: string, id: string | "queue", work: () => Promise<T>): Promise<T>;
+  /** What is held and refused while an issue is set aside. */
+  aside: Pick<ReturnType<typeof createAside>, "paused" | "holds">;
   buildRow(repo: string, id: string): BuildRow | undefined;
   resetRounds(repo: string, id: string): void;
   reviewedPr(build: BuildRow, pr: PullRequest | undefined): boolean;
@@ -403,7 +418,7 @@ const stalled = (thread: LiveThread, since: number) =>
   thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
 
 export function createFlow({
-  bb, tracker, codeHost, current, db, projects, allThreads, changed, queue, builder, reviewer, leader, reviewBots,
+  bb, tracker, codeHost, current, db, projects, allThreads, unitThreads, changed, queue, builder, reviewer, leader, reviewBots,
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
@@ -595,7 +610,18 @@ export function createFlow({
     return true;
   }
 
+  const aside = createAside({
+    bb, db, tracker, queue, changed, serial, unitThreads,
+    queueMessage: (threadId, text) => lead.queueMessage(threadId, text),
+    flush: () => lead.flush(),
+    forgetError: (repo, id) => {
+      errors.delete(keyOf(repo, id));
+      errors.delete(leadKey(repo, id));
+    },
+  });
+
   const lead = createLead({
+    aside,
     bb, tracker, db, changed, allThreads, serial, buildRow, resetRounds, reviewedPr, spawn, send, linkThread,
     startBuild, stalled,
     blocker: (...args) => blocker(...args),
@@ -606,6 +632,7 @@ export function createFlow({
     await serial(repo, id, async () => {
       const issue = await tracker.view(repo, id);
       if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
+      if (issue.aside) throw asideError(id);
       const stage = issue.stage;
       if (stage === "ready") return;
       if (stage !== "talking") throw new Error(`#${id} is not in Talking.`);
@@ -623,6 +650,8 @@ export function createFlow({
     const issue = await tracker.view(repo, id);
     if (!issue.open) throw new Error(`#${id} is closed.`);
     if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
+    // Resume is the only way back.
+    if (issue.aside) throw asideError(id);
     const { stage } = issue;
     if (stage !== null && stage !== target) throw new Error(`#${id} is already in ${STAGE_TITLES[stage]}.`);
     return issue;
@@ -715,6 +744,7 @@ export function createFlow({
     events.approved(repo, id);
     await tracker.setStage(repo, id, "building");
     lead.saveLead(repo, id, { ...current, state: "started" });
+    aside.approved(repo, issue);
     queue.unapprove(repo, id);
     errors.delete(keyOf(repo, id));
     changed();
@@ -778,6 +808,8 @@ export function createFlow({
       return tryStart(repo, id);
     });
     if (failure) throw failure.error;
+    // What a resume left for this approval to send. A check retries it.
+    await lead.flush().catch((error) => bb.log.warn(`messages not sent yet: ${String(error)}`));
     return { threadId: approval(repo, id) ? null : lead.leadRow(repo, id)?.thread_id ?? null };
   }
 
@@ -804,7 +836,10 @@ export function createFlow({
     const parent = build?.parent ?? null;
     const issue = await tracker.view(repo, id);
     // A subtask has no stage label: its issue's says whether it is still being worked.
-    const stage = (parent === null ? issue : await tracker.view(repo, parent)).stage;
+    const owner = parent === null ? issue : await tracker.view(repo, parent);
+    // Held until the issue resumes, posting it included.
+    if (aside.paused(repo, owner)) return;
+    const { stage } = owner;
     const where = "repo = ? AND issue = ? AND sha = ?";
     if (review.findings && !review.commented) {
       await tracker.comment(repo, id, reviewComment(sha, review.verdict!, review.findings));
@@ -910,7 +945,9 @@ export function createFlow({
     const { repo, parent } = found;
     return serial(repo, id, async () => {
       const issue = await tracker.view(repo, id);
-      const stage = (parent === null ? issue : await tracker.view(repo, parent)).stage;
+      const top = parent === null ? issue : await tracker.view(repo, parent);
+      if (top.aside) throw asideError(top.id);
+      const { stage } = top;
       if (!issue.open || (stage !== "building" && stage !== "review")) throw new Error(`#${id} is not in Building.`);
       db.prepare("UPDATE builds SET submitted = ? WHERE repo = ? AND issue = ?").run(commit, repo, id);
       changed();
@@ -1089,6 +1126,8 @@ export function createFlow({
     if (waiting.length > 0 || !build || !issue || !owner) return;
     const { stage } = owner;
     if (stage !== "building" && stage !== "review") return;
+    // `open` may be from before the issue was set aside.
+    if (await aside.setAsideSince(repo, owner)) return;
     if (build.submitted && !reviewRow(repo, id, build.submitted)) await startReview(build, build.submitted);
     await place(build, pr, stage);
     await follow(build, issue.title, pr);
@@ -1115,16 +1154,17 @@ export function createFlow({
           .map((row) => `${ROLE_TITLES[row.role]} thread ${WAITING}`),
       ],
     });
-    const units = open.flatMap((issue) => {
+    const units: Needs[] = [];
+    for (const issue of open) {
       const { id, parent, stage } = issue;
-      if (parent !== null || (stage !== "building" && stage !== "review")) return [];
-      return [
-        needs(id, null, cardBlocker(repo, issue, stage, prs.get(id), live)),
-        ...issue.subIssues
-          .filter((sub) => sub.local && sub.state === "open")
-          .map((sub) => needs(sub.id, id, lead.subtaskState(repo, id, sub, prs.get(sub.id), live).blocker)),
-      ];
-    });
+      if (parent !== null || (stage !== "building" && stage !== "review")) continue;
+      // `open` may be from before the issue was set aside.
+      if (await aside.setAsideSince(repo, issue)) continue;
+      units.push(needs(id, null, cardBlocker(repo, issue, stage, prs.get(id), live)));
+      for (const sub of issue.subIssues.filter((sub) => sub.local && sub.state === "open")) {
+        units.push(needs(sub.id, id, lead.subtaskState(repo, id, sub, prs.get(sub.id), live).blocker));
+      }
+    }
     interruptions.record(repo, units);
   }
 
@@ -1160,7 +1200,10 @@ export function createFlow({
         }
         for (const { issue: id } of leads.filter((row) => row.repo === repo)) {
           const issue = open.find((candidate) => candidate.id === id);
-          if (issue) await attempt(leadKey(repo, id), id, () => lead.tick(repo, issue));
+          if (!issue) continue;
+          await attempt(leadKey(repo, id), id, async () => {
+            if (!(await aside.setAsideSince(repo, issue))) await lead.tick(repo, issue);
+          });
         }
         await lead.flush();
         // All at once, so one slow or failing start holds back no other. After the
@@ -1254,6 +1297,6 @@ export function createFlow({
   return {
     ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, submit, verdict, reply, reviewPassed, check,
     cardBlocker, handles, sendRole, adoptBuild, liveBuild, serial,
-    lead,
+    lead, setAside: aside.setAside, resume: aside.resume,
   };
 }

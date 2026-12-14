@@ -19,6 +19,8 @@ export interface IssueData {
   stage: Stage | null;
   /** Thruline manages it, whether or not it has a stage to show. */
   onBoard: boolean;
+  /** Open and set aside by the user: it has no stage. */
+  aside: boolean;
   /** The issue of this repository it is a sub-issue of, when that one is on the board. */
   parent: string | null;
   /** What "blocked by" still waits on, such as "#12". */
@@ -172,6 +174,8 @@ export function referencedIssue(repo: string, reference: { number: number; url: 
 const LABEL_PREFIX = "thruline:";
 const stageLabel = (stage: OpenStage): string => `${LABEL_PREFIX}${stage}`;
 
+const ASIDE_LABEL = `${LABEL_PREFIX}aside`;
+
 const isOnBoard = (labels: string[]): boolean => labels.some((label) => label.startsWith(LABEL_PREFIX));
 
 /** The stage an issue is in, or null when it is not shown. */
@@ -181,6 +185,10 @@ export function stageOf(labels: string[], open: boolean, stateReason: string): S
   // With more than one stage label, the furthest along wins.
   return [...OPEN_STAGES].reverse().find((stage) => labels.includes(stageLabel(stage))) ?? null;
 }
+
+/** A stage label added by hand wins. */
+const isAside = (labels: string[], open: boolean): boolean =>
+  open && labels.includes(ASIDE_LABEL) && stageOf(labels, open, "") === null;
 
 /** A close with no reason recorded counts as completed, as GitHub shows it. */
 const closeReasonOf = (open: boolean, stateReason: string): CloseReason | null =>
@@ -352,6 +360,7 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     closeReason: closeReasonOf(open, raw.stateReason ?? ""),
     stage: stageOf(labels, open, raw.stateReason ?? ""),
     onBoard: isOnBoard(labels),
+    aside: isAside(labels, open),
     parent: parent && isOnBoard(names(parent.labels)) ? String(parent.number) : null,
     waitsOn: waitsOnOf(repo, raw.blockedBy),
     subIssues: raw.subIssues.nodes.map((node) => toSubIssue(repo, node)),
@@ -399,7 +408,8 @@ function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Om
     closeReason: closeReasonOf(open, restState(raw).stateReason),
     stage: stageOf(labels, open, restState(raw).stateReason),
     onBoard: isOnBoard(labels),
-      waitsOn,
+    aside: isAside(labels, open),
+    waitsOn,
     subIssues,
   };
 }
@@ -410,8 +420,8 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
 
   async function ensureLabels(repo: string): Promise<void> {
     if (labelled.has(repo)) return;
-    for (const stage of OPEN_STAGES) {
-      await run(["label", "create", stageLabel(stage), "--repo", repo, "--color", "5319e7", "--force"]);
+    for (const label of [...OPEN_STAGES.map(stageLabel), ASIDE_LABEL]) {
+      await run(["label", "create", label, "--repo", repo, "--color", "5319e7", "--force"]);
     }
     labelled.add(repo);
   }
@@ -645,16 +655,20 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     return match[1]!;
   }
 
-  async function setStage(repo: string, id: string, stage: OpenStage): Promise<void> {
+  /** Gives the issue this label of Thruline's in place of any other. */
+  async function relabel(repo: string, id: string, wanted: string): Promise<void> {
     await ensureLabels(repo);
     const current = (await load(repo, id)).labels;
-    const stale = current.filter((label) => label.startsWith(LABEL_PREFIX) && label !== stageLabel(stage));
+    const stale = current.filter((label) => label.startsWith(LABEL_PREFIX) && label !== wanted);
     await run([
-      "issue", "edit", id, "--repo", repo, "--add-label", stageLabel(stage),
+      "issue", "edit", id, "--repo", repo, "--add-label", wanted,
       ...stale.flatMap((label) => ["--remove-label", label]),
     ]);
     reads.invalidate(repo);
   }
+
+  const setStage = (repo: string, id: string, stage: OpenStage) => relabel(repo, id, stageLabel(stage));
+  const setAside = (repo: string, id: string) => relabel(repo, id, ASIDE_LABEL);
 
   async function comment(repo: string, id: string, body: string): Promise<void> {
     await run(["issue", "comment", id, "--repo", repo, `--body=${body}`]);
@@ -674,5 +688,5 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     reads.invalidate(repo);
   }
 
-  return { list, view, body, projects, refresh, create, setStage, comment, clarify, close };
+  return { list, view, body, projects, refresh, create, setStage, setAside, comment, clarify, close };
 }
