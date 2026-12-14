@@ -7,6 +7,9 @@ import { LINK_ROLES, ROLE_TITLES, type LinkRole } from "../lib/board";
 import type { Need } from "../lib/list";
 import { set } from "../lib/rpc-input";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 
 export type Act = (work: () => Promise<unknown>) => Promise<boolean>;
@@ -221,6 +224,53 @@ export function ResumeButton({ id, repo, act }: { id: string; repo: string; act:
     <Button size="sm" variant="outline" disabled={pending} onClick={() => void resume()}>
       {pending ? "Resuming…" : "Resume"}
     </Button>
+  );
+}
+
+/** Ends the issue, after saying what that does. */
+export function AbandonButton({ id, repo, act }: { id: string; repo: string; act: Act }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [confirming, setConfirming] = useState(false);
+  const [pending, setPending] = useState(false);
+  const abandon = async () => {
+    setConfirming(false);
+    setPending(true);
+    await act(async () => {
+      // The row and banner that asked may be gone by now, so both outcomes are alerts.
+      const { failed } = await rpc.call("abandon", { repo, id }).catch((cause) => {
+        window.alert(message(cause));
+        throw cause;
+      });
+      if (failed.length > 0) window.alert(`#${id} is abandoned, but these threads could not be stopped: ${failed.join(", ")}`);
+    });
+    setPending(false);
+  };
+  return (
+    <>
+      <Button size="sm" variant="ghost" disabled={pending} onClick={() => setConfirming(true)}>
+        {pending ? "Abandoning…" : "Abandon"}
+      </Button>
+      <Dialog open={confirming} onOpenChange={setConfirming}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Abandon #{id}?</DialogTitle>
+            <DialogDescription>
+              This stops its work, closes its open Thruline pull requests, closes #{id} and its open sub-issues as
+              not planned, and archives its threads. Unmerged branches stay, as do threads whose worktree has
+              uncommitted changes. Issues “blocked by” #{id} or its sub-issues stay blocked.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
+              Cancel
+            </Button>
+            <Button size="sm" variant="destructive" onClick={() => void abandon()}>
+              Abandon #{id}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 

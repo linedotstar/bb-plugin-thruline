@@ -21,6 +21,8 @@ export interface IssueData {
   onBoard: boolean;
   /** Open and set aside by the user: it has no stage. */
   aside: boolean;
+  /** Closed as not planned while set aside, which is how Abandon leaves it. */
+  abandoned: boolean;
   /** The issue of this repository it is a sub-issue of, when that one is on the board. */
   parent: string | null;
   /** What "blocked by" still waits on, such as "#12". */
@@ -189,6 +191,9 @@ export function stageOf(labels: string[], open: boolean, stateReason: string): S
 /** A stage label added by hand wins. */
 const isAside = (labels: string[], open: boolean): boolean =>
   open && labels.includes(ASIDE_LABEL) && stageOf(labels, open, "") === null;
+
+const isAbandoned = (labels: string[], open: boolean, stateReason: string): boolean =>
+  !open && stateReason === "NOT_PLANNED" && labels.includes(ASIDE_LABEL);
 
 /** A close with no reason recorded counts as completed, as GitHub shows it. */
 const closeReasonOf = (open: boolean, stateReason: string): CloseReason | null =>
@@ -361,6 +366,7 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     stage: stageOf(labels, open, raw.stateReason ?? ""),
     onBoard: isOnBoard(labels),
     aside: isAside(labels, open),
+    abandoned: isAbandoned(labels, open, raw.stateReason ?? ""),
     parent: parent && isOnBoard(names(parent.labels)) ? String(parent.number) : null,
     waitsOn: waitsOnOf(repo, raw.blockedBy),
     subIssues: raw.subIssues.nodes.map((node) => toSubIssue(repo, node)),
@@ -409,6 +415,7 @@ function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Om
     stage: stageOf(labels, open, restState(raw).stateReason),
     onBoard: isOnBoard(labels),
     aside: isAside(labels, open),
+    abandoned: isAbandoned(labels, open, restState(raw).stateReason),
     waitsOn,
     subIssues,
   };
@@ -637,8 +644,8 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     projectReads.delete(repo);
   };
 
-  async function close(repo: string, id: string): Promise<void> {
-    await run(["issue", "close", id, "--repo", repo, "--reason", "completed"]);
+  async function close(repo: string, id: string, reason: "completed" | "not planned" = "completed"): Promise<void> {
+    await run(["issue", "close", id, "--repo", repo, "--reason", reason]);
     reads.invalidate(repo);
   }
 

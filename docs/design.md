@@ -65,6 +65,14 @@ A **Track** button on a thread puts it in Talking. From there you can promote it
 - **Resume** is the only way back. A design not yet approved goes back to Talking or Ready and its stopped Design threads continue. Approved work goes to Ready, and nothing more is sent until you approve it again.
 - Its priority stays, and no stall counts the pause.
 
+### Abandoning an issue
+
+**Abandon** ends an open issue with its sub-issues, after a confirmation. It sets the issue aside, closes its open `thruline/<number>` pull requests, closes its open sub-issues and then itself as not planned, and archives its threads as below.
+
+- A step that fails leaves the issue set aside, and Abandon can be tried again.
+- Other pull requests, completed sub-issues, unmerged branches and threads of a worktree with uncommitted changes are kept. Issues it blocks stay blocked.
+- The closed issue keeps `thruline:aside`. Nothing is sent to threads that are left, and reopening it brings it back set aside.
+
 ### After an issue closes
 
 - Ten minutes after an issue is seen closed as completed, its threads and its sub-issues' are archived, with their child threads, so bb removes the worktree. Other close reasons, and doing it at once, take the **Archive** button on the Done row.

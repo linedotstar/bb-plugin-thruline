@@ -275,6 +275,11 @@ export const rpcContract = defineRpcContract({
     output: z.object({ failed: z.array(z.string()) }),
   },
   resume: { input: z.object({ repo: repoName, id: issueId }), output: ok },
+  // Ends an issue: closes it as not planned, with its pull requests, and archives its threads.
+  abandon: {
+    input: z.object({ repo: repoName, id: issueId }),
+    output: z.object({ failed: z.array(z.string()) }),
+  },
   // Gives an issue the priority of the target.
   reorder: {
     input: z.object({ repo: repoName, id: issueId, target: issueId }),
@@ -537,6 +542,7 @@ export function createThruline(
       projects,
       allThreads: () => allThreads(),
       unitThreads: (repo, issue) => cleanup.unitThreads(repo, issue),
+      cleanUp: (repo, id) => cleanup.abandoned(repo, id),
       changed,
       async builder() {
         const { buildProvider, buildModel } = await settings.get();
@@ -1027,6 +1033,10 @@ export function createThruline(
         await requireProject(repo);
         await flow.resume(repo, id);
         return { ok: true as const };
+      },
+      async abandon({ repo, id }) {
+        await requireProject(repo);
+        return flow.abandon(repo, id);
       },
       async reorder({ repo, id, target }) {
         await requireProject(repo);

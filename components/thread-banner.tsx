@@ -7,7 +7,9 @@ import { ROLE_TITLES } from "../lib/board";
 import { needText, summary } from "../lib/banner";
 import { onFocusRequest } from "../lib/focus";
 import { needsYou, rowOf } from "../lib/list";
-import { InboxActions, NeedAction, ResumeButton, SetAsideButton, fieldClass, type Act } from "@/components/shared";
+import {
+  AbandonButton, InboxActions, NeedAction, ResumeButton, SetAsideButton, fieldClass, type Act,
+} from "@/components/shared";
 import { DESIGN_TAB, useThreadCard } from "@/components/thread-card";
 import { Button } from "@/components/ui/button";
 
@@ -51,6 +53,7 @@ function Banner({ threadId }: { threadId: string }) {
             <span className="text-muted-foreground">#{issue.id}</span> Set aside
           </p>
           <ResumeButton id={issue.id} repo={repo} act={act} />
+          <AbandonButton id={issue.id} repo={repo} act={act} />
         </div>
         {problem}
       </div>
@@ -113,7 +116,12 @@ function Issue({ threadId, data, act, problem }: {
       View design
     </Button>
   );
-  const setAside = row.stage === "done" ? null : <SetAsideButton id={row.id} repo={repo} act={act} />;
+  const ending = row.stage === "done" ? null : (
+    <>
+      <SetAsideButton id={row.id} repo={repo} act={act} />
+      <AbandonButton id={row.id} repo={repo} act={act} />
+    </>
+  );
   const about = needs.length === 0 ? summary(row, threadId) : null;
   const { thread } = about ?? { thread: null };
   return (
@@ -138,7 +146,7 @@ function Issue({ threadId, data, act, problem }: {
               {ROLE_TITLES[thread.role]} thread
             </Button>
           ) : null}
-          {setAside}
+          {ending}
         </div>
       ) : (
         needs.map((need, index) => (
@@ -150,7 +158,7 @@ function Issue({ threadId, data, act, problem }: {
             </p>
             {index === 0 ? viewDesign : null}
             <NeedAction need={need} issueUrl={row.url} projectId={projectId} repo={repo} act={act} here={threadId} />
-            {index === 0 ? setAside : null}
+            {index === 0 ? ending : null}
           </div>
         ))
       )}
