@@ -56,6 +56,15 @@ A **Track** button on a thread puts it in Talking. From there you can promote it
 - You set a usage threshold as a share of your subscription limit, so helpers and reviews count too. Past it, no new builds start. Running work finishes and can go over.
 - A paused card says why and when it can resume.
 
+### Setting an issue aside
+
+**Set aside** pauses an open issue at any stage, with its sub-issues. It leaves the Queue for the Inbox and its working and waiting threads are stopped. Nothing else changes: threads, worktree, branches and pull requests stay.
+
+- On GitHub it has the label `thruline:aside` and no stage label. A stage label added by hand wins. The plugin database records the stage it was in and the threads it stopped.
+- While it is set aside, no thread is started and nothing is sent to its threads. Messages, review verdicts and pull request events wait.
+- **Resume** is the only way back. A design not yet approved goes back to Talking or Ready and its stopped Design threads continue. Approved work goes to Ready, and nothing more is sent until you approve it again.
+- Its priority stays, and no stall counts the pause.
+
 ### After an issue closes
 
 - Ten minutes after an issue is seen closed as completed, its threads and its sub-issues' are archived, with their child threads, so bb removes the worktree. Other close reasons, and doing it at once, take the **Archive** button on the Done row.

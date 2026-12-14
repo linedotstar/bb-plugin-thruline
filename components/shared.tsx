@@ -189,6 +189,41 @@ export function ArchiveButton({ id, repo, act }: { id: string; repo: string; act
   );
 }
 
+/** Pauses the issue: it leaves the Queue for the Inbox and its threads are stopped. */
+export function SetAsideButton({ id, repo, act }: { id: string; repo: string; act: Act }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [pending, setPending] = useState(false);
+  const setAside = async () => {
+    setPending(true);
+    await act(async () => {
+      const { failed } = await rpc.call("setAside", { repo, id });
+      // The row and banner that asked are gone by now.
+      if (failed.length > 0) window.alert(`#${id} is set aside, but these threads could not be stopped: ${failed.join(", ")}`);
+    });
+    setPending(false);
+  };
+  return (
+    <Button size="sm" variant="ghost" disabled={pending} onClick={() => void setAside()}>
+      {pending ? "Setting aside…" : "Set aside"}
+    </Button>
+  );
+}
+
+export function ResumeButton({ id, repo, act }: { id: string; repo: string; act: Act }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [pending, setPending] = useState(false);
+  const resume = async () => {
+    setPending(true);
+    await act(() => rpc.call("resume", { repo, id }));
+    setPending(false);
+  };
+  return (
+    <Button size="sm" variant="outline" disabled={pending} onClick={() => void resume()}>
+      {pending ? "Resuming…" : "Resume"}
+    </Button>
+  );
+}
+
 /** The button that deals with what is waiting on the user. `here` is the thread it is shown on. */
 export function NeedAction({ need, issueUrl, projectId, repo, act, here }: {
   need: Need;

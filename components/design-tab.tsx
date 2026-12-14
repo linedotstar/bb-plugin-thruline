@@ -27,7 +27,9 @@ export function DesignTab({ threadId }: ExperimentalThreadTabProps) {
     return (
       <Page>
         {error ? <Problem>{error}</Problem> : (
-          <p className="text-muted-foreground">{data ? "This thread is not linked to an issue." : "Loading…"}</p>
+          <p className="text-muted-foreground">
+            {!data ? "Loading…" : data.kind === "aside" ? `#${data.issue.id} is set aside.` : "This thread is not linked to an issue."}
+          </p>
         )}
       </Page>
     );

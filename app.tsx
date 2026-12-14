@@ -3,7 +3,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
-import type { Card, ThreadRef, rpcContract } from "./server";
+import type { AsideIssue, Card, ThreadRef, rpcContract } from "./server";
 import {
   STAGE_TITLES, cardStatus,
   type Status, type ThreadState, type Tone,
@@ -21,7 +21,7 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { DesignTab } from "@/components/design-tab";
 import {
-  ArchiveButton, InboxActions, LinkChip, NeedAction, chipClass, fieldClass, message, type Act,
+  ArchiveButton, InboxActions, LinkChip, NeedAction, ResumeButton, SetAsideButton, chipClass, fieldClass, message, type Act,
 } from "@/components/shared";
 import { ThreadBanner } from "@/components/thread-banner";
 import { DESIGN_TAB } from "@/components/thread-card";
@@ -38,6 +38,7 @@ type Board = {
   projectsError: string | null;
   cards: Card[];
   inbox: ThreadRef[];
+  aside: AsideIssue[];
   issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string }>;
   offBoard: Array<{ id: string; title: string }>;
   recent: ThreadRef[];
@@ -130,6 +131,22 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
         <ThreadChip thread={thread} label="Thread" />
       </div>
       <InboxActions thread={thread} projectId={projectId} attachable={attachable} act={act} />
+    </li>
+  );
+}
+
+function AsideCard({ issue, repo, act }: { issue: AsideIssue; repo: string; act: Act }) {
+  return (
+    <li className={cardClass}>
+      <p className="line-clamp-2 font-medium">
+        <a href={issue.url} target="_blank" rel="noreferrer" className="hover:underline">
+          <span className="text-muted-foreground">#{issue.id}</span> {issue.title}
+        </a>
+      </p>
+      <p className="text-xs text-muted-foreground">Set aside</p>
+      <div className="flex flex-wrap gap-1">
+        <ResumeButton id={issue.id} repo={repo} act={act} />
+      </div>
     </li>
   );
 }
@@ -500,6 +517,7 @@ function IssueItem({
           </>
         ) : null}
         {!done && cost ? <CostChip cost={cost} /> : null}
+        {!done ? <SetAsideButton id={row.id} repo={repo} act={act} /> : null}
         {ordering ? (
           <div className="flex gap-1">
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
@@ -869,10 +887,13 @@ function ListPage({ subPath }: { subPath: string }) {
                 ))
               : queueList(shown, "")}
           </Section>
-          <Section title="Inbox" count={board.inbox.length + board.issues.length}>
+          <Section title="Inbox" count={board.inbox.length + board.aside.length + board.issues.length}>
             <ul className="space-y-2">
               {board.inbox.map((thread) => (
                 <InboxCard key={thread.threadId} thread={thread} board={board} projectId={selected!} act={act} />
+              ))}
+              {board.aside.map((issue) => (
+                <AsideCard key={issue.id} issue={issue} repo={board.repo} act={act} />
               ))}
               {board.issues.map((issue) => (
                 <ImportCard key={issue.id} issue={issue} repo={board.repo} projectId={selected!} act={act} />

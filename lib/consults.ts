@@ -2,6 +2,7 @@
 // answer and reviews that keep blocking go to it, and its clarifications are
 // written into the design. A unit of work has at most one open consultation,
 // recorded so that restarts and repeated commands send nothing twice.
+import { asideError } from "./aside";
 import type { FlowContext, LiveThread } from "./flow";
 import { QUESTION, WAITING_ON_DESIGN } from "./labels";
 import {
@@ -233,6 +234,7 @@ export function createConsults(context: FlowContext, outbox: Outbox) {
   async function stands(threadId: string, id: string): Promise<string> {
     const { repo, parent } = consulted(threadId, id);
     const reply = await serial(repo, parent, async () => {
+      if ((await tracker.view(repo, parent)).aside) throw asideError(parent);
       const row = consulted(threadId, id);
       if (!row.findings) throw new Error(`No reviews of #${id} are waiting to be checked. Use \`answer\`.`);
       const build = context.buildRow(repo, id);
