@@ -21,7 +21,8 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { DesignTab } from "@/components/design-tab";
 import {
-  AbandonButton, ArchiveButton, InboxActions, LinkChip, NeedAction, ResumeButton, SetAsideButton, chipClass, fieldClass, message, type Act,
+  AbandonButton, ArchiveButton, InboxActions, LinkChip, NeedAction, ResumeButton, SetAsideButton, SizeControl,
+  chipClass, fieldClass, message, type Act,
 } from "@/components/shared";
 import { ThreadBanner } from "@/components/thread-banner";
 import { DESIGN_TAB } from "@/components/thread-card";
@@ -369,12 +370,13 @@ function CostChip({ cost }: { cost: IssueCost }) {
 }
 
 // `flow` is the graph, which a Done row shows only once expanded.
-function SubtaskItem({ subtask, done, flow }: { subtask: Subtask; done: boolean; flow: ReactNode }) {
+function SubtaskItem({ subtask, done, flow, size }: { subtask: Subtask; done: boolean; flow: ReactNode; size: ReactNode }) {
   return (
     <li data-issue={subtask.url} className={`space-y-2 border-l border-border pl-3 ${hotClass}`}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="min-w-0 flex-1 basis-48 font-medium">{subtask.name}</span>
         {subtask.blocked ? <BlockedBadge blocked={subtask.blocked} /> : null}
+        {size}
         {done ? (
           <>
             <StatusBadge status={subtaskStatus(subtask)} />
@@ -463,6 +465,10 @@ function IssueItem({
       </div>
     );
   };
+  const sizeOf = (id: string) => {
+    const unit = row.units?.find((candidate) => candidate.id === id);
+    return unit ? <SizeControl unit={unit} issue={row.id} repo={repo} act={act} /> : null;
+  };
   const droppable = ordering && ordering.dragging !== null && ordering.dragging !== row.id;
   return (
     <li
@@ -504,6 +510,8 @@ function IssueItem({
           </p>
         )}
         {row.blocked ? <BlockedBadge blocked={row.blocked} /> : null}
+        {/* A split issue has no size of its own, so there is none to find. */}
+        {row.stage === "ready" ? sizeOf(row.id) : null}
         {also?.length ? <span className="text-xs text-muted-foreground">also in {also.join(", ")}</span> : null}
         {done ? (
           <>
@@ -547,6 +555,7 @@ function IssueItem({
               key={subtask.id}
               subtask={subtask}
               done={done}
+              size={sizeOf(subtask.id)}
               flow={flowing ? flow(subtask.id, subtaskSteps(row, subtask)) : null}
             />
           ))}

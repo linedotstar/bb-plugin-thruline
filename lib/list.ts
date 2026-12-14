@@ -5,6 +5,7 @@ import {
 } from "./board";
 import type { PullRequest } from "./codehost";
 import { QUESTION, WAITING_ON_DESIGN } from "./labels";
+import type { Unit } from "./sizes";
 import type { Blocked, GithubProject } from "./tracker";
 
 export interface ListThread {
@@ -39,6 +40,8 @@ export interface Subtask {
   blocked?: Blocked | null;
 }
 
+export type RowUnit = Pick<Unit, "id" | "size" | "sizable">;
+
 export interface IssueRow {
   id: string;
   title: string;
@@ -56,6 +59,8 @@ export interface IssueRow {
   /** The GitHub projects the issue is in. Its subtasks follow it. */
   projects: GithubProject[];
   subtasks: Subtask[];
+  /** The size of each unit: each sub-issue, or the issue itself when it has none. */
+  units?: RowUnit[];
   /** A Done row of an issue closed as not planned. */
   notPlanned?: boolean;
   /** A Done row with threads the Archive button would archive. */
@@ -69,6 +74,7 @@ interface CardData extends Omit<Subtask, "name"> {
   url: string;
   projects?: GithubProject[];
   subtasks?: Subtask[];
+  units?: RowUnit[];
   notPlanned?: boolean;
   archivable?: boolean;
   note?: string | null;
@@ -76,9 +82,9 @@ interface CardData extends Omit<Subtask, "name"> {
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
 export function rowOf(card: CardData): IssueRow {
-  const { title, url, projects = [], subtasks = [], notPlanned, archivable, note, ...work } = card;
+  const { title, url, projects = [], subtasks = [], units, notPlanned, archivable, note, ...work } = card;
   const { id, stage, approved, waiting, threads, blocker, asking, blocked } = work;
-  const row = { id, title, url, stage, approved, waiting, asking, blocked, projects, notPlanned, archivable, note };
+  const row = { id, title, url, stage, approved, waiting, asking, blocked, projects, units, notPlanned, archivable, note };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };

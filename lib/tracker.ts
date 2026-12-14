@@ -2,7 +2,7 @@
 // there, including stages (labels), sub-issues, "blocked by" links, and the
 // commands and closing keywords that threads are told to use. The rest of the
 // plugin treats an issue ID as opaque text.
-import { OPEN_STAGES, type OpenStage, type Stage } from "./board";
+import { OPEN_STAGES, SIZES, type OpenStage, type Size, type Stage } from "./board";
 import type { Reads, RunGh } from "./gh";
 
 export interface IssueData {
@@ -29,6 +29,8 @@ export interface IssueData {
   waitsOn: string[];
   /** In the order the tracker keeps them. */
   subIssues: SubIssue[];
+  /** From its size label. Means nothing on an issue with sub-issues. */
+  size: Size | null;
 }
 
 export type CloseReason = "completed" | "not_planned" | "duplicate";
@@ -44,6 +46,7 @@ export interface SubIssue {
   local: boolean;
   /** What "blocked by" still waits on, such as "#12". */
   waitsOn: string[];
+  size: Size | null;
 }
 
 /** The open "blocked by" links of an issue, to show on its row. */
@@ -202,6 +205,19 @@ const closeReasonOf = (open: boolean, stateReason: string): CloseReason | null =
 const subState = (state: string, stateReason: string | null): SubIssue["state"] =>
   state === "OPEN" ? "open" : stateReason === "COMPLETED" ? "completed" : "dropped";
 
+// Sizes are labels too, without the prefix, which would put an issue on the board.
+
+const SIZE_PREFIX = "size:";
+const sizeLabel = (size: Size): string => `${SIZE_PREFIX}${size}`;
+// GitHub does not tell labels apart by case.
+const isSizeLabel = (label: string): boolean => label.toLowerCase().startsWith(SIZE_PREFIX);
+
+/** With more than one size label, the largest wins. */
+const sizeOf = (labels: string[]): Size | null => {
+  const found = new Set(labels.map((label) => label.toLowerCase()));
+  return [...SIZES].reverse().find((size) => found.has(sizeLabel(size).toLowerCase())) ?? null;
+};
+
 // Projects. Only GraphQL has them, which costs points even when nothing has
 // changed, so they are read less often than issues.
 
@@ -236,6 +252,7 @@ const ISSUE_FIELDS = `number title url state stateReason createdAt author { logi
   parent { number repository { nameWithOwner } labels(first: 50) { nodes { name } } }
   subIssues(first: 100) { nodes {
     number title url state stateReason repository { nameWithOwner }
+    labels(first: 20) { nodes { name } }
     ${BLOCKED_BY}
   } }`;
 
@@ -271,6 +288,7 @@ interface RawIssue {
     nodes: Array<RawRef & {
       title: string;
       url: string;
+      labels: Labels;
       blockedBy: RawBlockers;
     }>;
   };
@@ -348,6 +366,7 @@ function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): 
     state: subState(raw.state, raw.stateReason),
     local: sameRepo(repo, raw.repository.nameWithOwner),
     waitsOn: waitsOnOf(repo, raw.blockedBy),
+    size: sizeOf(names(raw.labels)),
   };
 }
 
@@ -370,6 +389,7 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     parent: parent && isOnBoard(names(parent.labels)) ? String(parent.number) : null,
     waitsOn: waitsOnOf(repo, raw.blockedBy),
     subIssues: raw.subIssues.nodes.map((node) => toSubIssue(repo, node)),
+    size: sizeOf(labels),
   };
 }
 
@@ -398,6 +418,7 @@ function restSubIssue(repo: string, raw: RestIssue, waitsOn: string[]): SubIssue
     state: subState(state, stateReason),
     local: sameRepo(repo, raw.repository?.full_name ?? repo),
     waitsOn,
+    size: sizeOf((raw.labels ?? []).map((label) => label.name)),
   };
 }
 
@@ -418,12 +439,21 @@ function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Om
     abandoned: isAbandoned(labels, open, restState(raw).stateReason),
     waitsOn,
     subIssues,
+    size: sizeOf(labels),
   };
 }
 
 /** `rest` chooses the REST reads, which the real `gh` uses. */
 export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
   const labelled = new Set<string>();
+
+  async function ensureSizeLabels(repo: string): Promise<void> {
+    if (labelled.has(`${repo}:size`)) return;
+    for (const size of SIZES) {
+      await run(["label", "create", sizeLabel(size), "--repo", repo, "--color", "c5def5", "--force"]);
+    }
+    labelled.add(`${repo}:size`);
+  }
 
   async function ensureLabels(repo: string): Promise<void> {
     if (labelled.has(repo)) return;
@@ -674,6 +704,19 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     reads.invalidate(repo);
   }
 
+  /** Gives the issue this size label in place of any other. */
+  async function setSize(repo: string, id: string, size: Size): Promise<void> {
+    await ensureSizeLabels(repo);
+    const wanted = sizeLabel(size);
+    const stale = (await load(repo, id)).labels
+      .filter((label) => isSizeLabel(label) && label.toLowerCase() !== wanted.toLowerCase());
+    await run([
+      "issue", "edit", id, "--repo", repo, "--add-label", wanted,
+      ...stale.flatMap((label) => ["--remove-label", label]),
+    ]);
+    reads.invalidate(repo);
+  }
+
   const setStage = (repo: string, id: string, stage: OpenStage) => relabel(repo, id, stageLabel(stage));
   const setAside = (repo: string, id: string) => relabel(repo, id, ASIDE_LABEL);
 
@@ -695,5 +738,5 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     reads.invalidate(repo);
   }
 
-  return { list, view, body, projects, refresh, create, setStage, setAside, comment, clarify, close };
+  return { list, view, body, projects, refresh, create, setStage, setAside, setSize, comment, clarify, close };
 }

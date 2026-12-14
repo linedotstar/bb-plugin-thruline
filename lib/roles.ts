@@ -7,6 +7,7 @@ import {
   CLARIFICATIONS, SUB_ISSUES, UNLINKED_CREATE_COMMAND, closingKeyword, editCommand, keepThreadNotes, readCommand, splitInstructions, viewCommand,
   type IssueRef as TrackedIssue,
 } from "./tracker";
+import { sizeCommand } from "./sizes";
 
 export interface IssueRef extends TrackedIssue {
   /** Set when the issue is a subtask: the issue it is a sub-issue of. */
@@ -42,6 +43,9 @@ export const designRules = (issue: IssueRef): string =>
     keepThreadNotes,
     splitInstructions(issue),
     `You must not change code or files, or switch branches. Separate threads build the design once the user approves it, sub-issues included.`,
+    `Before that, size each pull request's worth of work, judged from the design: each sub-issue if you split the issue, otherwise the issue itself. Run \`${sizeCommand("<number>")}\`, or for an issue without sub-issues add \`--size <S|M|L>\` to \`ready\`.`,
+    `S: one small, local change with an obvious approach. M: a feature or fix across a few files, with some decisions already made in the design. L: cuts across modules, adds storage or has real unknowns. Split anything larger.`,
+    `Never change a size to fit what the work turned out to cost.`,
     `When the design is written in the issue, run \`bb thruline ready ${issue.id}\`.`,
     `Later you may be asked to clarify the design, or to check a subtask's detailed design against it.`,
   ].join("\n");

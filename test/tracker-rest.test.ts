@@ -134,3 +134,16 @@ describe("the issue list read over REST", () => {
     }
   });
 });
+
+describe("size labels read over REST", () => {
+  it("reads them on an issue and its sub-issues, whatever their case", async () => {
+    const tracker = githubTracker(async (args) => {
+      const path = args[1]!.split("?")[0]!;
+      const parent = issue(1, { labels: [{ name: "Size:l" }], sub_issues_summary: { total: 1 } });
+      if (path.endsWith("/sub_issues")) return JSON.stringify([issue(2, { labels: [{ name: "size:S" }] })]);
+      return path.endsWith("blocked_by") ? "[]" : JSON.stringify(parent);
+    }, createReads(), true);
+    const found = await tracker.view("me/app", "1");
+    expect(found).toMatchObject({ size: "L", stage: null, onBoard: false, subIssues: [{ size: "S" }] });
+  });
+});

@@ -3,8 +3,8 @@ import { useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { ThreadRef, rpcContract } from "../server";
-import { LINK_ROLES, ROLE_TITLES, type LinkRole } from "../lib/board";
-import type { Need } from "../lib/list";
+import { LINK_ROLES, ROLE_TITLES, SIZES, type LinkRole, type Size } from "../lib/board";
+import type { Need, RowUnit } from "../lib/list";
 import { set } from "../lib/rpc-input";
 import { Button } from "@/components/ui/button";
 import {
@@ -124,6 +124,42 @@ export function InboxActions({ thread, projectId, attachable, act }: {
         Dismiss
       </Button>
     </div>
+  );
+}
+
+/** A unit's size: a choice until it is approved, then text. */
+export function SizeControl({ unit: { id, size, sizable }, issue, repo, act }: {
+  unit: RowUnit;
+  /** The issue the unit belongs to, which is itself when it has no sub-issues. */
+  issue: string;
+  repo: string;
+  act: Act;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [pending, setPending] = useState(false);
+  if (!sizable) return <span className="text-xs text-muted-foreground">{size ? `Size ${size}` : "Unsized"}</span>;
+  const choose = async (value: Size) => {
+    setPending(true);
+    await act(() => rpc.call("setSize", { repo, issue, id, size: value }));
+    setPending(false);
+  };
+  return (
+    <select
+      className="rounded-md border border-border bg-background px-1 py-0.5 text-xs text-foreground"
+      aria-label={`Size of #${id}`}
+      value={size ?? ""}
+      disabled={pending}
+      onChange={(e) => void choose(e.target.value as Size)}
+    >
+      <option value="" disabled>
+        Unsized
+      </option>
+      {SIZES.map((option) => (
+        <option key={option} value={option}>
+          Size {option}
+        </option>
+      ))}
+    </select>
   );
 }
 

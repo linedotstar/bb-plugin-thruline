@@ -13,6 +13,10 @@ export const STAGE_TITLES: Record<Stage, string> = {
   done: "Done",
 };
 
+/** How big a unit of work is, judged from its design. */
+export const SIZES = ["S", "M", "L"] as const;
+export type Size = (typeof SIZES)[number];
+
 export const LINK_ROLES = ["design", "build", "review"] as const;
 export type LinkRole = (typeof LINK_ROLES)[number];
 /** The plugin starts the Lead. Helpers are the child threads of a linked thread. Neither is linked by hand. */

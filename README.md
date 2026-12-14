@@ -202,6 +202,28 @@ under their issue once its design is approved, never as issues of their own.
   issue open and is flagged; remove it from the issue.
 - An issue with no sub-issues is built as one pull request, which closes it.
 
+## Sizes
+
+Each pull request's worth of work, a sub-issue or an issue without any, has a size, set before the work
+starts so that time, cost and rounds can be compared like with like. A split issue has none of its own.
+
+| Size | Label | Meaning |
+| --- | --- | --- |
+| S | `size:S` | One small, local change with an obvious approach |
+| M | `size:M` | A feature or fix across a few files, with some decisions already made in the design |
+| L | `size:L` | Cuts across modules, adds storage or has real unknowns. Anything larger should be split |
+
+- The issue's Design thread sets it with `bb thruline size <number> <S|M|L>`, for the issue or a sub-issue,
+  which replaces any size label. For an issue without sub-issues, `bb thruline ready <number> --size <S|M|L>`
+  does too. Subtask Design threads do not resize.
+- `ready` from the Design thread is refused while a unit has no size. A Design thread started before sizes
+  existed is told how to set them then.
+- A Ready row, a subtask row and the design tab show the size, or "Unsized", and you can set or change it
+  there until the unit is approved. Approval never needs one, so **Ready as is** and sub-issues added later
+  still work. Changing a size does not make the design you read out of date.
+- A size is judged from the design, and never changed to fit what the work turned out to cost. Closed
+  issues are not sized afterwards.
+
 ## Questions and clarifications
 
 Build threads and subtask Design threads ask the Lead with `bb thruline question` before anything is
@@ -350,7 +372,8 @@ Code that knows how issues are stored in GitHub is all in `lib/tracker.ts`; pull
 reviews and comments are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
 
 An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`; `thruline:aside`
-while set aside), and its subtasks are its GitHub sub-issues. Sub-issue rows show only in Building, Your
+while set aside), a unit's size is its `size:S`, `size:M` or `size:L` label, and its subtasks are its GitHub
+sub-issues. Sub-issue rows show only in Building, Your
 review and Done.
 The plugin database records the priority order, the approved issues not yet started, which threads are
 tracked, which issues you dismissed, the stage a set-aside issue was in and the threads stopped then, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open

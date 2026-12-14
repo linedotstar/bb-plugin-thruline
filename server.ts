@@ -6,8 +6,8 @@ import { createHash } from "node:crypto";
 import { PluginCliError, cliCommand, defineCli, defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  LINK_ROLES, OPEN_STAGES, STAGE_TITLES, threadState,
-  type LinkRole, type Role,
+  LINK_ROLES, OPEN_STAGES, SIZES, STAGE_TITLES, threadState,
+  type LinkRole, type Role, type Size,
 } from "./lib/board";
 import { createCleanup, type Archived } from "./lib/cleanup";
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
@@ -46,6 +46,14 @@ const pullRequest = z.object({
   fork: z.boolean(),
   mergeable: z.enum(["clean", "conflicting", "unknown"]),
   checkRuns: z.array(z.object({ name: z.string(), url: z.string(), finished: z.boolean(), failed: z.boolean() })).nullable(),
+});
+const size = z.enum(SIZES);
+// What gets one pull request: each sub-issue, or an issue without any.
+const unit = z.object({
+  id: z.string(),
+  size: size.nullable(),
+  // The user may set it until the unit is approved.
+  sizable: z.boolean(),
 });
 // The open "blocked by" links, approved or not; null when nothing blocks.
 const blocked = z.object({
@@ -95,6 +103,8 @@ const card = z.object({
   subIssueCount: z.number(),
   // Sub-issues, once the design is approved. Empty when there are none to show.
   subtasks: z.array(subtask),
+  // Every unit, approved or not.
+  units: z.array(unit),
   // A Done row of an issue closed as not planned, listed while it can be archived.
   notPlanned: z.boolean(),
   // A Done row with threads the Archive button would archive.
@@ -279,6 +289,11 @@ export const rpcContract = defineRpcContract({
   abandon: {
     input: z.object({ repo: repoName, id: issueId }),
     output: z.object({ failed: z.array(z.string()) }),
+  },
+  // Sizes a unit of `issue`, which is `id` itself when it has no sub-issues.
+  setSize: {
+    input: z.object({ repo: repoName, issue: issueId, id: issueId, size }),
+    output: ok,
   },
   // Gives an issue the priority of the target.
   reorder: {
@@ -632,6 +647,9 @@ export function createThruline(
       },
     });
 
+    const unitsOfIssue = (repo: string, issue: IssueData) =>
+      flow.units(repo, issue).map(({ id, size, sizable }) => ({ id, size, sizable }));
+
     async function board(projectId: string, refresh = false) {
       const all = await projects();
       const project = all.find((candidate) => candidate.id === projectId);
@@ -742,6 +760,7 @@ export function createThruline(
         return [{
           id, title, url, stage, threads: cardThreads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting,
           asking, blocked, projects: githubProjects.byIssue[id] ?? [], subIssueCount: issue.subIssues.length, subtasks,
+          units: unitsOfIssue(project.repo, issue),
           notPlanned, archivable, note,
         }];
       });
@@ -874,7 +893,8 @@ export function createThruline(
           shown = {
             id, title, url, stage: "done", threads: [], pr: null, handled: false, reviewPassed: false, blocker: null,
             approved: false, waiting: null, asking: null, blocked: null, projects: [],
-            subIssueCount: issue.subIssues.length, subtasks: [], notPlanned: false, archivable: false, note: null,
+            subIssueCount: issue.subIssues.length, subtasks: [], units: unitsOfIssue(repo, issue),
+            notPlanned: false, archivable: false, note: null,
           };
         }
       }
@@ -1038,6 +1058,11 @@ export function createThruline(
         await requireProject(repo);
         return flow.abandon(repo, id);
       },
+      async setSize({ repo, issue, id, size }) {
+        await requireProject(repo);
+        await flow.size(repo, issue, id, size);
+        return { ok: true as const };
+      },
       async reorder({ repo, id, target }) {
         await requireProject(repo);
         queue.move(repo, id, target);
@@ -1084,6 +1109,27 @@ export function createThruline(
       if (!ctx.threadId) throw new PluginCliError("Run this from a thread.");
       return ctx.threadId;
     };
+    const sizeArgument = (value: string): Size => {
+      const found = SIZES.find((size) => size === value.toUpperCase());
+      if (!found) throw new PluginCliError(`"${value}" is not a size. Give ${SIZES.join(", ")}.`);
+      return found;
+    };
+    /** The issue Design thread's row, when the thread is one of `repo`'s. */
+    const designerRow = (threadId: string | undefined, repo: string) => {
+      const row = threadId ? rowFor(threadId) : undefined;
+      return row?.tracked && row.role === "design" && row.repo === repo && row.issue !== null ? row.issue : null;
+    };
+
+    /** `bb thruline size`: only the issue's Design thread sizes it and its sub-issues. */
+    async function sizeFromThread(threadId: string, repo: string, id: string, value: Size): Promise<string> {
+      const top = designerRow(threadId, repo);
+      if (top === null) throw new Error("Only the issue's Design thread sets a size.");
+      // A thread linked to a sub-issue designs that subtask only.
+      if ((await tracker.view(repo, top)).parent !== null) throw new Error("A subtask's Design thread does not resize.");
+      await flow.size(repo, top, id, value);
+      return `#${id} is size ${value}.`;
+    }
+
     const reply = async (work: Promise<string>) => ({ exitCode: 0, stdout: await work.catch(failed) });
     /** A command that passes an issue number and a text from the calling thread. */
     const textCommand = (summary: string, send: (threadId: string, id: string, text: string) => Promise<string>) =>
@@ -1126,17 +1172,30 @@ export function createThruline(
               return reply(attachFromThread(threadId, await callerRepo(ctx), id));
             },
           }),
+          size: cliCommand({
+            summary: "Set the size of an issue or sub-issue, from the issue's Design thread",
+            positionals: [...positionals, { name: "size", description: "S, M or L", required: true }] as const,
+            async run(input, ctx) {
+              const id = issueArgument(input.positionals.issue);
+              const value = sizeArgument(input.positionals.size);
+              return reply(sizeFromThread(thread(ctx), await callerRepo(ctx), id, value));
+            },
+          }),
           ready: cliCommand({
             summary: "Report that a design is written in the issue or sub-issue",
             positionals,
+            options: { size: { type: "string", description: "S, M or L, for an issue without sub-issues" } },
             async run(input, ctx) {
               const id = issueArgument(input.positionals.issue);
+              const value = input.options.size === undefined ? undefined : sizeArgument(input.options.size);
               const repo = await callerRepo(ctx);
-              const subtask = ctx.threadId
+              const subtask = ctx.threadId && !value
                 ? await flow.lead.designReady(ctx.threadId, repo, id).catch(failed)
                 : null;
               if (subtask) return { exitCode: 0, stdout: subtask };
-              await flow.ready(repo, id).catch(failed);
+              const designer = designerRow(ctx.threadId, repo) === id;
+              if (value && !designer) throw new PluginCliError("Only the issue's Design thread sets a size.");
+              await flow.ready(repo, id, { designer, value }).catch(failed);
               return { exitCode: 0, stdout: `#${id} is in Ready, waiting for approval.` };
             },
           }),

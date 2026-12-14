@@ -7,7 +7,7 @@ import type { Design, ThreadCard, rpcContract } from "../server";
 import { since } from "../lib/banner";
 import { requestFocus } from "../lib/focus";
 import { needsYou, rowOf } from "../lib/list";
-import { ApproveButton, message, type Act } from "@/components/shared";
+import { ApproveButton, SizeControl, message, type Act } from "@/components/shared";
 import { useThreadCard } from "@/components/thread-card";
 import { Button } from "@/components/ui/button";
 
@@ -78,6 +78,12 @@ function IssueDesign({ threadId, data, act, error }: {
     return () => clearInterval(timer);
   }, []);
 
+  // Sizes come from the card, which follows changes, not from the design as read.
+  const sizeOf = (unitId: string) => {
+    const unit = card.units.find((candidate) => candidate.id === unitId);
+    return unit ? <SizeControl unit={unit} issue={id} repo={repo} act={act} /> : null;
+  };
+
   const approvals = needsYou([rowOf(card)]).flatMap(({ action }) => (action.kind === "approve" ? [action] : []));
 
   const requestChanges = () => {
@@ -93,6 +99,7 @@ function IssueDesign({ threadId, data, act, error }: {
         <h2 className="mr-auto font-semibold">
           <span className="text-muted-foreground">#{id}</span> Design
         </h2>
+        {sizeOf(id)}
         {design ? <span className="text-xs text-muted-foreground">read {since(design.readAt, now)} ago ·</span> : null}
         <Button size="sm" variant="ghost" onClick={load}>
           Reread
@@ -127,6 +134,7 @@ function IssueDesign({ threadId, data, act, error }: {
                           : "blocked: links unreadable"
                         : ""}
                     </span>
+                    {sizeOf(subtask.id)}
                   </li>
                 ))}
               </ul>
