@@ -156,6 +156,39 @@ export function ApproveButton({ id, projectId, act, repo, subtask, seen, disable
   );
 }
 
+/**
+ * Archives a closed issue's threads. Uncommitted changes would be lost with the
+ * worktree, so those threads need a second click.
+ */
+export function ArchiveButton({ id, repo, act }: { id: string; repo: string; act: Act }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [pending, setPending] = useState(false);
+  const [result, setResult] = useState<{ left: number; unconfirmed: string[] } | null>(null);
+  const archive = async (confirmed?: string[]) => {
+    setPending(true);
+    await act(async () => setResult(await rpc.call("archive", set({ repo, id, confirmed }))));
+    setPending(false);
+  };
+  const unconfirmed = result?.unconfirmed ?? [];
+  return (
+    <>
+      <Button size="sm" variant="outline" disabled={pending} onClick={() => void archive()}>
+        {pending ? "Archiving…" : "Archive"}
+      </Button>
+      {unconfirmed.length > 0 ? (
+        <Button size="sm" variant="outline" disabled={pending} onClick={() => void archive(unconfirmed)}>
+          Archive anyway
+        </Button>
+      ) : null}
+      {result && result.left > 0 ? (
+        <span role="status" className="text-xs text-muted-foreground">
+          Left {result.left} working or waiting {result.left === 1 ? "thread" : "threads"}, to archive once idle.
+        </span>
+      ) : null}
+    </>
+  );
+}
+
 /** The button that deals with what is waiting on the user. `here` is the thread it is shown on. */
 export function NeedAction({ need, issueUrl, projectId, repo, act, here }: {
   need: Need;

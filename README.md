@@ -16,6 +16,7 @@ The design is in [docs/design.md](docs/design.md).
   and the merged count are left. Done rows say it in words until expanded. You pick a thread's role when
   attaching it; child threads are helpers.
 - Code moves an issue through its stages. Closing an issue moves it to Done.
+- A closed issue's threads are archived and its merged local branches deleted (below).
 
 - A Lead thread drives each approved issue, and each pull request has its own Build and Review threads (below).
 - Every commit is reviewed before it is pushed: no pull request opens, and none gets a new commit, until it passes.
@@ -47,7 +48,7 @@ an issue filed with `gh issue create` lands in the Inbox, where `attach` or **At
    A Ready design that is not approved always offers **Approve design**. Drag a row, or use its arrows,
    to reorder. New issues go to the bottom.
 2. **Inbox**: tracked threads with no issue, open issues with no stage (below), then recent untracked threads.
-3. **Done**: closed issues, collapsed.
+3. **Done**: closed issues, collapsed. A row with threads left to archive has an **Archive** button (below).
 
 The order is stored in the plugin database. It does not show on GitHub and is lost if the plugin's
 data is deleted.
@@ -61,6 +62,37 @@ A blocked row, or subtask row, says "Blocked by #N" beside its title, approved o
 focusing a number highlights that issue's row and clicking it scrolls there; a blocker with no row
 here, or in another repository, opens on GitHub. A start that fails shows why on its row and is retried on the next check, without holding
 back other issues.
+
+## Cleaning up closed issues
+
+Ten minutes after the every-minute check first sees an issue closed as **completed**, Thruline archives
+its threads, so that bb removes their worktree (5 minutes after its last thread is archived). That is
+every thread linked to the issue or one of its sub-issues, whatever its role, and their child threads,
+children first. A sub-issue closed while its issue is open is left alone: they share the worktree.
+Issues that were closed before this existed are cleaned too.
+
+Left unarchived:
+
+- pinned threads, and child threads linked to another issue, with their own children;
+- threads that are working or waiting on you, which are tried again on a later check;
+- every thread of a worktree with uncommitted changes, or one that cannot be checked, such as a
+  worktree on another machine. Removing a worktree cannot be undone. The project checkout, which bb
+  never removes, is not checked.
+
+Each closing is cleaned once: a thread you unarchive stays. Reopening the issue forgets that, and
+nothing is unarchived.
+
+**Archive** on a Done row does the same at once, also for an issue closed as not planned or as a
+duplicate, and also after an earlier cleanup. It says how many working or waiting threads it left, and
+asks with **Archive anyway** before archiving the threads of a worktree with uncommitted changes. A row
+says why something is left. An issue closed as not planned is listed in Done, labelled "Not planned",
+while there is something to archive. A Done row's flow still opens its archived threads.
+
+Once the threads are done, `thruline/<issue>` and each `thruline/<sub-issue>` are deleted
+(`git branch -D`) from the project's checkout on this machine, when its origin is the repository and
+the branch's tip is in a merged pull request. Any other branch stays. One still checked out, or a
+passing failure of GitHub, is tried again. Nothing on GitHub changes: remote branches follow the
+repository's settings.
 
 ## From an issue's threads
 
@@ -277,7 +309,8 @@ subtasks are its GitHub sub-issues.
 The plugin database records the priority order, the approved issues not yet started, which threads are
 tracked, which issues you dismissed, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
 questions, what is with a Design thread and unsent messages, what was sent about each pull request and answered, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
-does not start them again.
+does not start them again. For closed issues it records when each closing was seen and cleaned up, why
+something is left, which branches stay, and the threads that were archived.
 
 ## Not verified
 
@@ -299,10 +332,13 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - Sending conflicts, failed checks, reviews and comments on a live pull request, and posting replies. The
   cost of the query was measured on GitHub, on a pull request without checks.
 - The every-minute schedule on a running server, and recovery after a real restart.
+- Cleaning up on a live bb: archiving through `bb.sdk.threads.archive`, bb removing the worktree,
+  that the primary host is the machine the plugin's `git` runs on, deleting a real merged branch, and
+  the **Archive** buttons in the app.
 
 ## Requirements
 
-`gh` signed in on the machine running the bb server, and a bb project with a github.com remote. Grouping
+`gh` signed in on the machine running the bb server, `git` there, and a bb project with a github.com remote. Grouping
 by GitHub project also needs the `read:project` scope (above).
 
 ## Develop

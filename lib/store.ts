@@ -10,7 +10,7 @@ export const POLL_MS = 15_000;
 export const MAX_POLL_MS = 5 * 60_000;
 /** How long a repository stays polled after its board was read. */
 export const VIEWED_MS = 2 * 60_000;
-const OPEN_LIMIT = 200;
+export const OPEN_LIMIT = 200;
 
 const STATUS = /^HTTP\/[\d.]+ (\d+)/;
 const HEADERS_END = /\r?\n\r?\n/;

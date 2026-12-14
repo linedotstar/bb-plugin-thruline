@@ -56,6 +56,12 @@ export interface IssueRow {
   /** The GitHub projects the issue is in. Its subtasks follow it. */
   projects: GithubProject[];
   subtasks: Subtask[];
+  /** A Done row of an issue closed as not planned. */
+  notPlanned?: boolean;
+  /** A Done row with threads the Archive button would archive. */
+  archivable?: boolean;
+  /** Why something of a closed issue is left. */
+  note?: string | null;
 }
 
 interface CardData extends Omit<Subtask, "name"> {
@@ -63,12 +69,16 @@ interface CardData extends Omit<Subtask, "name"> {
   url: string;
   projects?: GithubProject[];
   subtasks?: Subtask[];
+  notPlanned?: boolean;
+  archivable?: boolean;
+  note?: string | null;
 }
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
-export function rowOf({ title, url, projects = [], subtasks = [], ...work }: CardData): IssueRow {
+export function rowOf(card: CardData): IssueRow {
+  const { title, url, projects = [], subtasks = [], notPlanned, archivable, note, ...work } = card;
   const { id, stage, approved, waiting, threads, blocker, asking, blocked } = work;
-  const row = { id, title, url, stage, approved, waiting, asking, blocked, projects };
+  const row = { id, title, url, stage, approved, waiting, asking, blocked, projects, notPlanned, archivable, note };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };
@@ -85,6 +95,7 @@ const URGENCY: Tone[] = ["you", "bad", "active", "quiet"];
 
 /** The most urgent state among an issue's subtasks and its own threads. */
 export function rowStatus(row: IssueRow): Status {
+  if (row.notPlanned) return { label: "Not planned", tone: "quiet" };
   const statuses = row.subtasks.map(subtaskStatus);
   if (row.blocker || row.threads.some((thread) => thread.state !== "idle")) {
     statuses.push(cardStatus(row.stage, row.threads, null, row.blocker, row.approved));
