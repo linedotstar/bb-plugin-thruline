@@ -38,6 +38,14 @@ export interface PrComment {
   replyTo: string | null;
 }
 
+export interface MergedPull {
+  number: number;
+  /** The issues of this repository it closes. */
+  issues: string[];
+  createdAt: number;
+  mergedAt: number;
+}
+
 export interface Check {
   name: string;
   url: string;
@@ -90,6 +98,7 @@ interface RawPullRequest {
 interface RestPullRequest {
   number: number;
   html_url: string;
+  created_at: string;
   updated_at: string;
   state: "open" | "closed";
   merged_at: string | null;
@@ -503,6 +512,28 @@ export function githubCodeHost(
     return found;
   }
 
+  /** Every merged pull request that closes an issue of the repository. */
+  async function mergedPulls(repo: string): Promise<MergedPull[]> {
+    const found: MergedPull[] = [];
+    for (let page = 1; ; page++) {
+      const out = await run(["api", `repos/${repo}/pulls?state=closed&per_page=100&page=${page}`]);
+      const raw = JSON.parse(out) as RestPullRequest[];
+      for (const pr of raw) {
+        const issues = pr.merged_at ? issuesClosedBy(repo, pr.body) : [];
+        if (issues.length === 0) continue;
+        found.push({ number: pr.number, issues, createdAt: Date.parse(pr.created_at), mergedAt: Date.parse(pr.merged_at!) });
+      }
+      if (raw.length < 100) return found;
+    }
+  }
+
+  /** The lines a pull request adds and removes, which only reading it alone says. */
+  async function pullLines(repo: string, number: number): Promise<{ added: number; removed: number }> {
+    const out = await run(["api", `repos/${repo}/pulls/${number}`]);
+    const { additions, deletions } = JSON.parse(out) as { additions: number; deletions: number };
+    return { added: additions, removed: deletions };
+  }
+
   /** Whether the user can write to the repository. Throws when that cannot be read. */
   async function canWrite(repo: string, login: string): Promise<boolean> {
     const out = await run(["api", `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`]);
@@ -541,5 +572,5 @@ export function githubCodeHost(
     }
   }
 
-  return { pullRequests, refresh, canWrite, reply, closeBranches };
+  return { pullRequests, mergedPulls, pullLines, refresh, canWrite, reply, closeBranches };
 }

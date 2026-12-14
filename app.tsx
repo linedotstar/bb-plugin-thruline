@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { DesignTab } from "@/components/design-tab";
+import { PANEL, STATS_PATH, StatsPage, ViewSwitch } from "@/components/stats-page";
 import {
   AbandonButton, ArchiveButton, InboxActions, LinkChip, NeedAction, ResumeButton, SetAsideButton, SizeControl,
   chipClass, fieldClass, message, type Act,
@@ -27,7 +28,6 @@ import {
 import { ThreadBanner } from "@/components/thread-banner";
 import { DESIGN_TAB } from "@/components/thread-card";
 
-const PANEL = "board";
 // The server says when GitHub changed. Reading this often also keeps the open
 // board's repository polled.
 const POLL_MS = 90_000;
@@ -825,6 +825,7 @@ function ListPage({ subPath }: { subPath: string }) {
             </option>
           ))}
         </select>
+        <ViewSwitch view="list" projectId={selected} />
         <Button size="sm" variant="ghost" onClick={() => refetch(true)}>
           Refresh
         </Button>
@@ -928,6 +929,13 @@ function ListPage({ subPath }: { subPath: string }) {
   );
 }
 
+/** The list, or the stats of the project its path names. */
+function Panel({ subPath }: { subPath: string }) {
+  return subPath.startsWith(STATS_PATH)
+    ? <StatsPage projectId={subPath.slice(STATS_PATH.length)} />
+    : <ListPage subPath={subPath} />;
+}
+
 export default definePluginApp((app) => {
   app.composer.customize({
     id: "thread",
@@ -936,7 +944,7 @@ export default definePluginApp((app) => {
   });
   app.slots.experimental_tab({ ...DESIGN_TAB, title: "Design", icon: "Edit", layout: "flush", component: DesignTab });
 
-  app.slots.navPanel({ id: PANEL, title: "Thruline", icon: "Columns", path: PANEL, component: ListPage });
+  app.slots.navPanel({ id: PANEL, title: "Thruline", icon: "Columns", path: PANEL, component: Panel });
 
   app.slots.experimental_threadAction({
     id: "track",

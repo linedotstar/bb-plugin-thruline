@@ -80,5 +80,15 @@ export function createInterruptions(db: ReturnType<BbPluginApi["storage"]["datab
     db.prepare("INSERT INTO approval_times (repo, issue, at) VALUES (?, ?, ?)").run(repo, id, Date.now());
   }
 
-  return { repos, record, approved };
+  /** When the user approved each issue or subtask. */
+  function approvals(repo: string): Map<string, number[]> {
+    const found = new Map<string, number[]>();
+    const rows = db.prepare("SELECT issue, at FROM approval_times WHERE repo = ?").all(repo);
+    for (const { issue, at } of rows as Array<{ issue: string; at: number }>) {
+      found.set(issue, [...(found.get(issue) ?? []), at]);
+    }
+    return found;
+  }
+
+  return { repos, record, approved, approvals };
 }
