@@ -78,6 +78,7 @@ export function graphql(
           ...ref(sub),
           title: sub.title ?? "Part",
           url: `https://github.com/${repo}/issues/${sub.number}`,
+          labels: labels(sub),
           blockedBy: blockedBy(sub),
         })),
     },

@@ -568,6 +568,6 @@ export function createLead(context: FlowContext) {
 
   return {
     leadRow, liveLead, saveLead, approveSubtasks, wanted, queueMessage, flush, request, designReady, designChecked,
-    approveSubtask, tick, question, answer, escalate, consult, blocker, subtaskState, designers, consults,
+    approveSubtask, isApproved, tick, question, answer, escalate, consult, blocker, subtaskState, designers, consults,
   };
 }

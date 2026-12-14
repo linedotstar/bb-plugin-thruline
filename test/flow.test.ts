@@ -207,7 +207,8 @@ function world(stage = "ready", count = 1) {
   const cards = async () =>
     ((await harness.behavior.callRpc("board", { projectId: "proj_1", refresh: true })) as any).cards;
   const card = async () => (await cards())[0];
-  const stageNow = (number = 1) => issues[number - 1]!.labels[0]!.replace("thruline:", "");
+  const stageNow = (number = 1) =>
+    issues[number - 1]!.labels.find((label) => label.startsWith("thruline:"))!.replace("thruline:", "");
   const reorder = (number: number, target: number) =>
     harness.behavior.callRpc("reorder", { repo: "me/app", id: String(number), target: String(target) });
   /** The issues whose Leads were started, in order. */
@@ -1343,7 +1344,8 @@ describe("starting approved work", () => {
 async function split(count = 3) {
   const w = world("talking", count);
   const subs = w.issues.slice(1);
-  for (const sub of subs) Object.assign(sub, { parent: 1, labels: [] });
+  for (const sub of subs) Object.assign(sub, { parent: 1, labels: ["size:M"] });
+  if (subs.length === 0) w.issues[0]!.labels.push("size:M");
   await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
   await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "design" });
   await w.cli("thr_design", "ready", "1");
@@ -2146,7 +2148,8 @@ describe("importing an issue written outside Thruline", () => {
     await call(w, "design");
     expect(await w.card()).toMatchObject({ stage: "talking", threads: [{ threadId: "thr_1", role: "design" }] });
     expect(await listed(w)).toEqual([]);
-    expect((await w.cli("thr_1", "ready", "1")).exitCode).toBe(0);
+    expect((await w.cli("thr_1", "ready", "1", "--size", "S")).exitCode).toBe(0);
+    expect(w.issues[0]!.labels).toContain("size:S");
     expect(w.stageNow()).toBe("ready");
     await w.approve();
     expect(w.stageNow()).toBe("building");
@@ -2814,5 +2817,108 @@ describe("recording approvals", () => {
     const w = world("talking");
     await expect(w.approve()).rejects.toThrow("not in Ready");
     expect(approvals(w)).toEqual([]);
+  });
+});
+
+describe("sizing", () => {
+  /** #1 in Talking with thr_design as its Design thread, split into `count - 1` sub-issues. */
+  async function sizing(count = 1) {
+    const w = world("talking", count);
+    for (const sub of w.issues.slice(1)) Object.assign(sub, { parent: 1, labels: [] });
+    await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "design" });
+    const size = (id: string, value: string, threadId = "thr_design") => w.cli(threadId, "size", id, value);
+    const ready = (...more: string[]) => w.cli("thr_design", "ready", "1", ...more);
+    const setSize = (id: string, value: string) =>
+      w.harness.behavior.callRpc("setSize", { repo: "me/app", issue: "1", id, size: value });
+    const units = async () => (await w.card()).units;
+    return { ...w, size, ready, setSize, units };
+  }
+
+  it("refuses ready from the Design thread until the issue has a size, which replaces any other", async () => {
+    const w = await sizing();
+    const refused = await w.ready();
+    expect(refused.exitCode).not.toBe(0);
+    expect(refused.stderr).toContain("#1 has no size. Run `bb thruline size 1 <S|M|L>`");
+    expect(w.stageNow()).toBe("talking");
+    expect((await w.size("1", "l")).stdout).toBe("#1 is size L.");
+    expect((await w.size("#1", "M")).exitCode).toBe(0);
+    expect(w.issue.labels).toEqual(["thruline:talking", "size:M"]);
+    expect((await w.ready()).exitCode).toBe(0);
+    expect(await w.card()).toMatchObject({ stage: "ready", units: [{ id: "1", size: "M", sizable: true }] });
+  });
+
+  it("asks for a size per sub-issue of a split issue, which has none of its own", async () => {
+    const w = await sizing(3);
+    expect((await w.ready()).stderr).toContain("#2, #3 have no size");
+    expect((await w.ready("--size", "S")).stderr).toContain("#1 is split: size its sub-issues.");
+    expect((await w.size("1", "S")).stderr).toContain("#1 is split");
+    await w.size("2", "S");
+    expect((await w.ready()).stderr).toContain("#3 has no size");
+    await w.size("3", "L");
+    expect((await w.ready()).exitCode).toBe(0);
+    expect(await w.units()).toEqual([{ id: "2", size: "S", sizable: true }, { id: "3", size: "L", sizable: true }]);
+    expect(w.issue.labels).toEqual(["thruline:ready"]);
+  });
+
+  it("lets only the issue's Design thread set a size", async () => {
+    const w = await sizing(2);
+    await w.size("2", "S");
+    await w.ready();
+    await w.approve();
+    await w.cli(w.threadOf("lead")!, "start", "2", "--design");
+    const designer = w.threadOf("design", 2)!;
+    expect((await w.size("2", "M", designer)).stderr).toContain("subtask's Design thread does not resize");
+    expect((await w.size("2", "M", w.threadOf("lead")!)).stderr).toContain("Only the issue's Design thread");
+    expect((await w.cli(w.threadOf("lead")!, "ready", "1", "--size", "M")).stderr).toContain("Only the issue's Design thread");
+    expect((await w.size("2", "XL")).stderr).toContain("not a size");
+    expect((await w.size("7", "S")).stderr).toContain("not a subtask");
+  });
+
+  it("keeps the size of an approved unit, and sizes one added since", async () => {
+    const w = await sizing(2);
+    await w.size("2", "S");
+    await w.ready();
+    await w.approve();
+    expect((await w.size("2", "M")).stderr).toContain("#2 is already approved");
+    await expect(w.setSize("2", "M")).rejects.toThrow("already approved");
+    w.issues.push({ number: 3, state: "OPEN", labels: [], parent: 1 });
+    expect(await w.units()).toEqual([{ id: "2", size: "S", sizable: false }, { id: "3", size: null, sizable: true }]);
+    await w.setSize("3", "L");
+    expect(w.issues[2]!.labels).toEqual(["size:L"]);
+    await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: "1", id: "3" });
+    await expect(w.setSize("3", "S")).rejects.toThrow("already approved");
+  });
+
+  it("keeps the size while an approval waits, and frees it when the design changes", async () => {
+    const w = await sizing(2);
+    w.issues.push({ number: 3, state: "OPEN", labels: [] });
+    w.issue.blockedBy = [3];
+    await w.size("2", "S");
+    await w.ready();
+    await w.approve();
+    expect(w.stageNow()).toBe("ready");
+    await expect(w.setSize("2", "M")).rejects.toThrow("already approved");
+    w.issue.labels = ["thruline:talking"];
+    await w.setSize("2", "M");
+    expect(w.issues[1]!.labels).toEqual(["size:M"]);
+  });
+
+  it("never asks the user for a size, and keeps a design read before a size change approvable", async () => {
+    const w = await sizing();
+    w.issue.labels = ["thruline:ready"];
+    const design = (await w.harness.behavior.callRpc("issueDesign", { repo: "me/app", id: "1" })) as any;
+    expect(await w.units()).toEqual([{ id: "1", size: null, sizable: true }]);
+    await w.setSize("1", "L");
+    const approved = await w.harness.behavior.callRpc("approve", { projectId: "proj_1", id: "1", seen: design.version });
+    expect(approved).not.toHaveProperty("stale", true);
+    expect(w.stageNow()).toBe("building");
+  });
+
+  it("tells the Design thread what the sizes mean", async () => {
+    const w = await sizing();
+    const { stdout } = await w.cli("thr_design", "attach", "1");
+    expect(stdout).toContain("bb thruline size <number> <S|M|L>");
+    expect(stdout).toContain("S: one small, local change");
   });
 });

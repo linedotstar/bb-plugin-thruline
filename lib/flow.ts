@@ -5,9 +5,10 @@
 // has none, and each has its own Build thread, reviews and pull request. All
 // the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { ROLE_TITLES, STAGE_TITLES, threadState, type Role, type ThreadState } from "./board";
+import { ROLE_TITLES, STAGE_TITLES, threadState, type Role, type Size, type ThreadState } from "./board";
 import type { githubCodeHost, PrComment, PullRequest } from "./codehost";
 import type { githubTracker, IssueData } from "./tracker";
+import { sizeCommand, unitsOf } from "./sizes";
 import type { createQueue, Approval } from "./queue";
 import { WAITING, createInterruptions, type Needs } from "./interruptions";
 import { createLead } from "./lead";
@@ -630,14 +631,59 @@ export function createFlow({
     leadExecution: async () => execution(await leader()),
   });
 
-  async function ready(repo: string, id: string): Promise<void> {
+  /** The units of an issue, each with whether its size may still be set. */
+  const units = (repo: string, issue: IssueData) =>
+    unitsOf(issue, {
+      queued: approval(repo, issue.id) !== undefined,
+      approvedSubtask: (id) => lead.isApproved(repo, id, issue.id),
+    });
+
+  /** Labels one unit of an issue with its size. Runs inside the card's chain. */
+  async function resize(repo: string, issue: IssueData, id: string, size: Size): Promise<void> {
+    if (issue.parent !== null) throw new Error(`#${issue.id} is a sub-issue of #${issue.parent}.`);
+    if (issue.aside) throw asideError(issue.id);
+    const unit = units(repo, issue).find((found) => found.id === id);
+    if (!unit) {
+      throw new Error(
+        id === issue.id ? `#${id} is split: size its sub-issues.` : `#${id} is not a subtask of #${issue.id}.`,
+      );
+    }
+    if (!unit.local) throw new Error(`#${id} is in another repository.`);
+    if (!unit.open) throw new Error(`#${id} is closed.`);
+    if (!unit.sizable) throw new Error(`#${id} is already approved, so its size stays.`);
+    await tracker.setSize(repo, id, size);
+    changed();
+  }
+
+  /** Sets the size of a unit of issue `top`, which is `id` itself when it is not split. */
+  const size = (repo: string, top: string, id: string, value: Size): Promise<void> =>
+    serial(repo, top, async () => resize(repo, await tracker.view(repo, top), id, value));
+
+  /**
+   * Moves a designed issue to Ready. From its Design thread (`designer`) every
+   * unit needs a size; `value` sizes an issue without sub-issues first.
+   */
+  async function ready(repo: string, id: string, { designer = false, value }: { designer?: boolean; value?: Size } = {}) {
     await serial(repo, id, async () => {
-      const issue = await tracker.view(repo, id);
+      let issue = await tracker.view(repo, id);
       if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
       if (issue.aside) throw asideError(id);
       const stage = issue.stage;
+      if (stage !== "ready" && stage !== "talking") throw new Error(`#${id} is not in Talking.`);
+      if (value) {
+        await resize(repo, issue, id, value);
+        issue = await tracker.view(repo, id);
+      }
+      if (designer) {
+        const unsized = units(repo, issue).filter((unit) => unit.sizable && unit.size === null);
+        if (unsized.length > 0) {
+          const commands = unsized.map((unit) => `\`${sizeCommand(unit.id)}\``).join(", ");
+          throw new Error(
+            `${unsized.map((unit) => `#${unit.id}`).join(", ")} ${unsized.length > 1 ? "have" : "has"} no size. Run ${commands}, then \`bb thruline ready ${id}\` again.`,
+          );
+        }
+      }
       if (stage === "ready") return;
-      if (stage !== "talking") throw new Error(`#${id} is not in Talking.`);
       // An approval from an earlier design does not carry over to this one.
       queue.unapprove(repo, id);
       await tracker.setStage(repo, id, "ready");
@@ -1299,6 +1345,6 @@ export function createFlow({
   return {
     ready, design, readyAsIs, dismiss, dismissed, approve, approveSubtask, submit, verdict, reply, reviewPassed, check,
     cardBlocker, handles, sendRole, adoptBuild, liveBuild, serial,
-    lead, setAside: aside.setAside, resume: aside.resume, abandon: aside.abandon,
+    units, size, lead, setAside: aside.setAside, resume: aside.resume, abandon: aside.abandon,
   };
 }
