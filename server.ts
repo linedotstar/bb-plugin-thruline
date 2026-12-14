@@ -329,7 +329,7 @@ export const rpcContract = defineRpcContract({
     input: z.object({ projectId: z.string(), window: z.enum(WINDOWS) }),
     output: statsResult,
   },
-  // Apart from `stats`, so that a slow Burn never delays the page. Null without Burn, or with nothing spent.
+  // Apart from `stats`, so that a slow Burn never delays the page. Null without Burn, or with no thread to ask about.
   statsCosts: {
     input: z.object({ projectId: z.string(), window: z.enum(WINDOWS) }),
     output: z.object({ costs: statsCostResult.nullable() }),
@@ -1112,9 +1112,11 @@ export function createThruline(
         // The sub-issues on their own too, for what each unit cost.
         return [{ id: issue.id, subIssueIds }, ...subIssueIds.map((id) => ({ id, subIssueIds: [] }))];
       });
+      // With no thread to ask Burn about, there is no telling that it is there.
+      const asked = new Set(entries.map((entry) => entry.id));
+      if (!linked.some((thread) => asked.has(thread.issue))) return { costs: null };
       try {
-        const costs = await issueCosts(entries, linked, bb.sdk);
-        if (costs.length === 0) return { costs: null };
+        const costs = await issueCosts(entries, linked, bb.sdk, { free: true });
         const tokens = await issueTokens(
           completed.filter((issue) => closedSince(issue, start))
             .map((issue) => ({ id: issue.id, subIssueIds: localSubIssueIds(issue), done: issue.closedAt! })),

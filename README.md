@@ -104,8 +104,9 @@ says when there are more.
   and cache write) and the model with the most cost. Velocity then also shows the cost of what was completed,
   on the day it was completed, not the day it was spent. It loads after the rest of the page. Threads are
   counted with all their descendants, and the page says how many had no token figures. A deleted thread's
-  cost and tokens are gone, and Burn reports on a best-effort basis. Without Burn, or with nothing spent,
-  none of this is shown.
+  cost and tokens are gone, and Burn reports on a best-effort basis. Work Burn reports as free shows as
+  `$0.00`, unlike work it has no figure for. Without Burn, or with no thread of a completed issue to ask it
+  about, none of this is shown.
 - **Issues**: a sortable table with each one's size or points, completion date, cycle time, time waiting on
   you (waiting for approval and in Your review), review rounds, interruptions, lines added and removed by
   its merged pull requests, cost and cost per point.

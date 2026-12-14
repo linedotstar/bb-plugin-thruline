@@ -54,11 +54,14 @@ async function descendantsOf(threadIds: string[], sdk: BbPluginApi["sdk"]): Prom
 /**
  * The cost of each issue that has one, counting the threads linked to it or to its
  * sub-issues with everything below them. Fails when Burn or the listing does.
+ * An issue with nothing spent is left out, unless `free` asks for those Burn
+ * reports as costing nothing: only one it has no figure for is left out then.
  */
 export async function issueCosts(
   issues: Array<{ id: string; subIssueIds: string[] }>,
   linked: LinkedThread[],
   sdk: BbPluginApi["sdk"],
+  { free = false } = {},
 ): Promise<IssueCost[]> {
   const byIssue = new Map<string, LinkedThread[]>();
   for (const thread of linked) byIssue.set(thread.issue, [...(byIssue.get(thread.issue) ?? []), thread]);
@@ -74,10 +77,11 @@ export async function issueCosts(
     pluginId: "burn", method: "costs", input: { threadIds: ids }, outputSchema: burnCosts,
   })))) {
     for (const { threadId, cost, familyCost, estimated } of answer.threads) {
-      spent.set(threadId, { total: familyCost ?? cost ?? 0, estimated });
+      const total = familyCost ?? cost;
+      if (total !== null) spent.set(threadId, { total, estimated });
     }
   }
-  if (![...spent.values()].some(({ total }) => total > 0)) return [];
+  if (!free && ![...spent.values()].some(({ total }) => total > 0)) return [];
 
   const below = await descendantsOf(threadIds, sdk);
 
@@ -88,9 +92,11 @@ export async function issueCosts(
     );
     const byRole = new Map<CostRole, number>();
     let estimated = false;
+    let reported = false;
     for (const thread of threads) {
       const cost = spent.get(thread.threadId);
       if (!cost || counted.has(thread.threadId)) continue;
+      reported = true;
       byRole.set(thread.role, (byRole.get(thread.role) ?? 0) + cost.total);
       estimated ||= cost.estimated;
     }
@@ -99,7 +105,7 @@ export async function issueCosts(
       return total > 0 ? [{ role, total }] : [];
     });
     const total = roles.reduce((sum, role) => sum + role.total, 0);
-    return total > 0 ? [{ id, total, estimated, roles }] : [];
+    return total > 0 || (free && reported) ? [{ id, total, estimated, roles }] : [];
   });
 }
 

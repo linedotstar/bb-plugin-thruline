@@ -109,6 +109,15 @@ describe("issue costs", () => {
     expect(fake.calls.costs).toHaveLength(1);
   });
 
+  it("keeps a reported cost of nothing apart from none, when asked to", async () => {
+    const fake = fakeSdk({ a: { cost: 0 } });
+    const issues = [{ id: "1", subIssueIds: [] }, { id: "2", subIssueIds: [] }];
+    const linked = [link("a", "1", "design"), link("b", "2", "design")];
+    const sdk = { plugins: fake.plugins, threads: { experimental_listDescendants: fake.experimental_listDescendants } };
+    expect(await issueCosts(issues, linked, sdk as never, { free: true }))
+      .toEqual([{ id: "1", total: 0, estimated: false, roles: [] }]);
+  });
+
   it("writes money as Burn does", () => {
     const chip = (total: number, estimated: boolean) => costChip({ total, estimated, roles: [] }).amount;
     expect([chip(4.82, false), chip(4.8, true), chip(0.001, false), chip(0.005, false)]).toEqual([
@@ -252,6 +261,18 @@ describe("the stats costs call", () => {
         tokens: [{ role: "design", input: 5, model: "m", units: 1 }],
       },
     });
+  });
+
+  it("shows the tokens of work that cost nothing", async () => {
+    const call = await setup(fakeSdk({ thr_1: { cost: 0 } }, {}, { thr_1: report(5, "free") }));
+    expect(await call()).toMatchObject({
+      costs: { total: 0, perPoint: 0, unpriced: 0, tokens: [{ role: "design", input: 5, model: "free" }] },
+    });
+  });
+
+  it("counts work Burn has no cost for as missing, and still reads its tokens", async () => {
+    const call = await setup(fakeSdk({}, {}, { thr_1: report(5, "m") }));
+    expect(await call()).toMatchObject({ costs: { total: null, unpriced: 1, tokens: [{ input: 5 }] } });
   });
 
   it("has none without Burn", async () => {
