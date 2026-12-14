@@ -271,3 +271,18 @@ export function projectGroups(rows: IssueRow[], filter: string): Group[] {
     return inside.length > 0 ? [{ id, title, rows: inside }] : [];
   });
 }
+
+// Money reads as Burn writes it.
+const usd = (amount: number): string => (amount > 0 && amount < 0.005 ? "<$0.01" : `$${amount.toFixed(2)}`);
+
+/** An issue's cost chip: the total, with a tilde when estimated, and its split by role. */
+export function costChip({ total, estimated, roles }: {
+  total: number;
+  estimated: boolean;
+  roles: Array<{ role: Role; total: number }>;
+}): { amount: string; split: string } {
+  return {
+    amount: `${estimated ? "~" : ""}${usd(total)}`,
+    split: roles.map((role) => `${ROLE_TITLES[role.role]} ${usd(role.total)}`).join(" · "),
+  };
+}

@@ -63,6 +63,12 @@ focusing a number highlights that issue's row and clicking it scrolls there; a b
 here, or in another repository, opens on GitHub. A start that fails shows why on its row and is retried on the next check, without holding
 back other issues.
 
+With the [Burn](https://github.com/kalindudc/burn) plugin running, a row in Queue or Done shows what the
+issue has cost, as `$4.82`, or `~$4.82` when any of it is a list-price estimate; its tooltip splits that
+between Lead, Design, Build and Review. It counts the threads linked to the issue and its current
+sub-issues, with all their descendants. A deleted thread's cost leaves the total, and Burn reports on a
+best-effort basis, so this is not a bill. Without Burn, or with nothing spent, no cost is shown.
+
 ## Cleaning up closed issues
 
 Ten minutes after the every-minute check first sees an issue closed as **completed**, Thruline archives
@@ -335,6 +341,7 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - Cleaning up on a live bb: archiving through `bb.sdk.threads.archive`, bb removing the worktree,
   that the primary host is the machine the plugin's `git` runs on, deleting a real merged branch, and
   the **Archive** buttons in the app.
+- Costs against a live Burn, and the cost chip in the app.
 
 ## Requirements
 
