@@ -4,6 +4,7 @@
 // deleted when an issue closes.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { QUESTION } from "./labels";
+import type { InterruptionRecord } from "./stats";
 
 export type Category = "question" | "stalled" | "failed" | "loop" | "other";
 
@@ -90,5 +91,14 @@ export function createInterruptions(db: ReturnType<BbPluginApi["storage"]["datab
     return found;
   }
 
-  return { repos, record, approved, approvals };
+  /** Every interruption of the repository, open ones included. */
+  const all = (repo: string): InterruptionRecord[] =>
+    db.prepare(
+      `SELECT issue, parent, category, started_at AS startedAt, ended_at AS endedAt
+       FROM interruptions WHERE repo = ?`,
+    ).all(repo) as InterruptionRecord[];
+
+  const since = (): number => (db.prepare("SELECT since FROM recording").get() as { since: number }).since;
+
+  return { repos, record, approved, approvals, all, since };
 }

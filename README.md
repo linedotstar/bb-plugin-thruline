@@ -88,8 +88,19 @@ says when there are more.
   runs from the first `thruline:` label to the last close, nights included. Ready counts as waiting for
   approval until you approved and as Blocked after; an issue with no approval recorded is all waiting. A
   split issue stays in Building until it closes, so the review of its pull requests counts there.
+- **Rework**: over the units of those issues (each sub-issue built here, or an issue without sub-issues),
+  the share whose first reviewed commit passed and the median review rounds, overall and per size; over their
+  merged pull requests, the share that had a merge conflict or failed checks, and the comments sent to Build
+  threads per pull request. A round is a review verdict, repeated ones on the same commit included. Units
+  with no recorded review are left out of the review figures and counted. Conflicts and failed checks are
+  those Thruline noticed once the pull request was at a commit that passed review.
+- **Interruptions**: the times Thruline needed you outside approval and review: count and total time per
+  cause, interruptions per completed issue and the share of issues with none, those of sub-issues included.
+  The page says since when they are recorded; issues completed before are left out. One shorter than a minute
+  can be missed.
 - **Issues**: a sortable table with each one's size or points, completion date, cycle time, time waiting on
-  you (waiting for approval and in Your review) and lines added and removed by its merged pull requests.
+  you (waiting for approval and in Your review), review rounds, interruptions and lines added and removed by
+  its merged pull requests.
 
 A median of fewer than 5 issues is not shown. What cannot be told shows as "—", never as zero.
 

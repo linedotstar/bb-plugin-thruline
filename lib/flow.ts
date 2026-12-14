@@ -11,6 +11,7 @@ import type { githubTracker, IssueData } from "./tracker";
 import { sizeCommand, unitsOf } from "./sizes";
 import type { createQueue, Approval } from "./queue";
 import { WAITING, createInterruptions, type Needs } from "./interruptions";
+import type { ReviewRecord } from "./stats";
 import { createLead } from "./lead";
 import { asideError, createAside } from "./aside";
 import type { UnitThread } from "./cleanup";
@@ -337,7 +338,18 @@ export const MIGRATIONS = [
     at INTEGER NOT NULL
   )`,
   `ALTER TABLE reviews ADD COLUMN earlier_blocking INTEGER NOT NULL DEFAULT 0`,
+  // Since when interruptions are recorded: the oldest row from before this table, or else now.
+  `CREATE TABLE recording (since INTEGER NOT NULL)`,
+  `INSERT INTO recording SELECT COALESCE(MIN(at), CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+   FROM (SELECT started_at AS at FROM interruptions UNION ALL SELECT at FROM approval_times)`,
 ];
+
+/** Every review of the repository's units, in the order their commits were first handed over. */
+export function reviewRecords(db: ReturnType<BbPluginApi["storage"]["database"]>, repo: string): ReviewRecord[] {
+  return db.prepare(
+    "SELECT issue AS unit, verdict, earlier_blocking AS earlierBlocking FROM reviews WHERE repo = ? ORDER BY rowid",
+  ).all(repo) as ReviewRecord[];
+}
 
 interface FlowDeps {
   bb: BbPluginApi;

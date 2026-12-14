@@ -12,8 +12,8 @@ import {
 import { createCleanup, type Archived } from "./lib/cleanup";
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { COST_ROLES, issueCosts, type LinkedThread } from "./lib/cost";
-import { botName } from "./lib/events";
-import { MIGRATIONS, createFlow } from "./lib/flow";
+import { botName, createEvents } from "./lib/events";
+import { MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
 import { asideError } from "./lib/aside";
 import { createInterruptions } from "./lib/interruptions";
 import { createQueue } from "./lib/queue";
@@ -22,7 +22,7 @@ import { createReads, execGh, mapLimited, type RunGh } from "./lib/gh";
 import { execGit, type RunGit } from "./lib/git";
 import { FILING_NOTE, designRules } from "./lib/roles";
 import {
-  CLOSED_LIMIT, PHASES, WINDOWS, closedSince, isCompleted, periodOf, pullsOf, statsOf, type StatsWindow,
+  CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, isCompleted, periodOf, pullsOf, statsOf, type StatsWindow,
 } from "./lib/stats";
 import { POLL_MS, conditionalReads, createStore } from "./lib/store";
 import { blockedOf, githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
@@ -191,6 +191,23 @@ const totals = z.object({
   medianCycle: z.number().nullable(),
   abandoned: z.number(),
 });
+const rework = z.object({
+  units: z.number(),
+  unreviewed: z.number(),
+  firstPass: z.number(),
+  rounds: z.array(z.object({ group: z.enum(["all", ...SIZES]), count: z.number(), median: z.number().nullable() })),
+  pulls: z.number(),
+  conflicted: z.number(),
+  failedChecks: z.number(),
+  comments: z.number(),
+});
+const interruptions = z.object({
+  issues: z.number(),
+  before: z.number(),
+  total: z.number(),
+  uninterrupted: z.number(),
+  categories: z.array(z.object({ category: z.enum(CATEGORIES), count: z.number(), time: z.number() })),
+});
 const statsResult = z.object({
   repo: z.string(),
   // There are closed issues beyond those read.
@@ -203,6 +220,11 @@ const statsResult = z.object({
     count: z.number(),
     phases: z.array(z.object({ phase: z.enum(PHASES), share: z.number().nullable(), median: z.number().nullable() })),
   })),
+  rework,
+  previousRework: rework.nullable(),
+  recordedSince: z.number(),
+  interruptions,
+  previousInterruptions: interruptions.nullable(),
   issues: z.array(z.object({
     id: z.string(),
     title: z.string(),
@@ -216,6 +238,9 @@ const statsResult = z.object({
     waiting: z.number().nullable(),
     added: z.number().nullable(),
     removed: z.number().nullable(),
+    rounds: z.number().nullable(),
+    unreviewed: z.number(),
+    interruptions: z.number().nullable(),
   })),
 });
 export type StatsResult = z.infer<typeof statsResult>;
@@ -1018,10 +1043,15 @@ export function createThruline(
         .flatMap((issue) => pullsOf(issue, pulls).map((pull) => pull.number)));
       const lines = await mapLimited([...numbers], async (number) =>
         [number, await codeHost.pullLines(repo, number)] as const);
+      const recorded = createInterruptions(db);
       const found = statsOf(window, now, {
         issues,
         histories: new Map(histories),
-        approvals: createInterruptions(db).approvals(repo),
+        approvals: recorded.approvals(repo),
+        reviews: reviewRecords(db, repo),
+        events: createEvents(db).history(repo),
+        interruptions: recorded.all(repo),
+        recordedSince: recorded.since(),
         pulls,
         lines: new Map(lines),
       });

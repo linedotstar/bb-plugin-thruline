@@ -2,6 +2,7 @@
 // approval times. Pure: nothing here reads anything.
 import { SIZES, type OpenStage, type Size } from "./board";
 import type { MergedPull } from "./codehost";
+import type { Category } from "./interruptions";
 import type { HistoryEvent, IssueData } from "./tracker";
 
 export const WINDOWS = ["7", "30", "all"] as const;
@@ -15,6 +16,15 @@ export const PHASE_TITLES: Record<Phase, string> = {
   blocked: "Blocked",
   building: "Building",
   review: "Your review",
+};
+
+export const CATEGORIES = ["question", "stalled", "failed", "loop", "other"] as const satisfies readonly Category[];
+export const CATEGORY_TITLES: Record<Category, string> = {
+  question: "A question for you",
+  stalled: "Stalled",
+  failed: "Thread failed or gone",
+  loop: "Review or fix loop",
+  other: "Other",
 };
 
 export const POINTS: Record<Size, number> = { S: 1, M: 2, L: 4 };
@@ -160,6 +170,35 @@ export interface StatsIssue {
   /** Null when no merged pull request of it was found. */
   added: number | null;
   removed: number | null;
+  /** Of its units with a recorded review; null when none has one. */
+  rounds: number | null;
+  unreviewed: number;
+  /** Null when it was completed before they were recorded. */
+  interruptions: number | null;
+}
+
+export interface Rework {
+  /** Units with a recorded review, and those left out for having none. */
+  units: number;
+  unreviewed: number;
+  /** Units whose first reviewed commit passed. */
+  firstPass: number;
+  /** The median is null below the sample. */
+  rounds: Array<{ group: "all" | Size; count: number; median: number | null }>;
+  /** Merged pull requests of the completed issues, and what happened on them. */
+  pulls: number;
+  conflicted: number;
+  failedChecks: number;
+  comments: number;
+}
+
+export interface Interruptions {
+  /** Completed issues since recording began, and those left out for being older. */
+  issues: number;
+  before: number;
+  total: number;
+  uninterrupted: number;
+  categories: Array<{ category: Category; count: number; time: number }>;
 }
 
 export interface Totals {
@@ -193,8 +232,38 @@ export interface Stats {
   previous: Totals | null;
   buckets: Bucket[];
   phases: PhaseGroup[];
+  rework: Rework;
+  previousRework: Rework | null;
+  /** Since when interruptions are recorded. */
+  recordedSince: number;
+  interruptions: Interruptions;
+  previousInterruptions: Interruptions | null;
   /** Newest completed first. */
   issues: StatsIssue[];
+}
+
+export interface ReviewRecord {
+  unit: string;
+  verdict: string | null;
+  /** Blocking verdicts on this commit before it was reviewed again. */
+  earlierBlocking: number;
+}
+
+export interface EventRecord {
+  unit: string;
+  /** `conflict:<sha>`, `checks:<sha>`, `comment:<id>` or another. */
+  key: string;
+  /** The pull request of a comment. */
+  pr: number | null;
+}
+
+export interface InterruptionRecord {
+  issue: string;
+  parent: string | null;
+  category: Category;
+  startedAt: number;
+  /** Null while it lasts. */
+  endedAt: number | null;
 }
 
 export interface StatsInput {
@@ -207,6 +276,11 @@ export interface StatsInput {
   pulls: MergedPull[];
   /** Of the pull requests of the issues in the current window, by number. */
   lines: ReadonlyMap<number, { added: number; removed: number }>;
+  /** In the order their commits were first handed over. */
+  reviews: ReviewRecord[];
+  events: EventRecord[];
+  interruptions: InterruptionRecord[];
+  recordedSince: number;
 }
 
 /** The pull requests that close a unit of the issue. */
@@ -215,12 +289,47 @@ export function pullsOf(issue: IssueData, pulls: MergedPull[]): MergedPull[] {
   return pulls.filter((pull) => pull.issues.some((id) => units.has(id)));
 }
 
-function rowOf(issue: IssueData, input: StatsInput): StatsIssue & { phases: IssueTimes["phases"] } {
+interface UnitReviews {
+  size: Size | null;
+  rounds: number;
+  firstPass: boolean;
+}
+
+/** Null when the unit has no recorded review. */
+function reviewsOf({ id, size }: { id: string; size: Size | null }, reviews: ReviewRecord[]): UnitReviews | null {
+  const reviewed = reviews.filter((review) => review.unit === id && (review.verdict !== null || review.earlierBlocking > 0));
+  const first = reviewed[0];
+  if (!first) return null;
+  return {
+    size,
+    rounds: reviewed.reduce((total, review) => total + review.earlierBlocking + (review.verdict === null ? 0 : 1), 0),
+    firstPass: first.earlierBlocking === 0 && first.verdict === "pass",
+  };
+}
+
+/** Those of the issue and of its sub-issues; null when it was completed before they were recorded. */
+function interruptionsOf(issue: IssueData, input: StatsInput): InterruptionRecord[] | null {
+  if (closedAt(issue) < input.recordedSince) return null;
+  // By parent: a sub-issue elsewhere may share its number with an issue here.
+  return input.interruptions.filter((row) => (row.parent ?? row.issue) === issue.id);
+}
+
+interface Row extends StatsIssue {
+  phases: IssueTimes["phases"];
+  reviewed: UnitReviews[];
+  needed: InterruptionRecord[] | null;
+  merged: MergedPull[];
+}
+
+function rowOf(issue: IssueData, input: StatsInput): Row {
   const units = doneUnits(issue);
   const sized = units.flatMap((unit) => unit.size ? [POINTS[unit.size]] : []);
   const split = issue.subIssues.length > 0;
   const { cycle, phases } = timesOf(input.histories.get(issue.id) ?? [], input.approvals.get(issue.id) ?? []);
-  const lines = pullsOf(issue, input.pulls).flatMap((pull) => input.lines.get(pull.number) ?? []);
+  const merged = pullsOf(issue, input.pulls);
+  const lines = merged.flatMap((pull) => input.lines.get(pull.number) ?? []);
+  const reviewed = units.flatMap((unit) => reviewsOf(unit, input.reviews) ?? []);
+  const needed = interruptionsOf(issue, input);
   const sum = (key: "added" | "removed") => lines.length ? lines.reduce((total, line) => total + line[key], 0) : null;
   return {
     id: issue.id,
@@ -235,7 +344,58 @@ function rowOf(issue: IssueData, input: StatsInput): StatsIssue & { phases: Issu
     waiting: phases && phases.approval + phases.review,
     added: sum("added"),
     removed: sum("removed"),
+    rounds: reviewed.length ? reviewed.reduce((total, unit) => total + unit.rounds, 0) : null,
+    unreviewed: units.length - reviewed.length,
+    interruptions: needed && needed.length,
     phases,
+    reviewed,
+    needed,
+    merged,
+  };
+}
+
+function reworkOf(rows: Row[], events: EventRecord[]): Rework {
+  const units = rows.flatMap((row) => row.reviewed);
+  const pulls = new Map(rows.flatMap((row) => row.merged).map((pull) => [pull.number, pull]));
+  const completed = new Set(rows.flatMap((row) => row.merged.flatMap((pull) => pull.issues)));
+  const having = (prefix: string) => {
+    const found = new Set(events.filter((event) => event.key.startsWith(prefix) && completed.has(event.unit))
+      .map((event) => event.unit));
+    return [...pulls.values()].filter((pull) => pull.issues.some((id) => found.has(id))).length;
+  };
+  return {
+    units: units.length,
+    unreviewed: rows.reduce((total, row) => total + row.unreviewed, 0),
+    firstPass: units.filter((unit) => unit.firstPass).length,
+    rounds: (["all", ...SIZES] as const).map((group) => {
+      const rounds = units.filter((unit) => group === "all" || unit.size === group).map((unit) => unit.rounds);
+      return { group, count: rounds.length, median: sampled(rounds) };
+    }),
+    pulls: pulls.size,
+    // A conflict or failed check is recorded for the unit, not the pull request.
+    conflicted: having("conflict:"),
+    failedChecks: having("checks:"),
+    comments: events.filter((event) => event.key.startsWith("comment:") && event.pr !== null && pulls.has(event.pr)).length,
+  };
+}
+
+/** `now` ends what still lasts. */
+function summed(rows: Row[], now: number): Interruptions {
+  const recorded = rows.flatMap((row) => row.needed ? [row.needed] : []);
+  const all = recorded.flat();
+  return {
+    issues: recorded.length,
+    before: rows.length - recorded.length,
+    total: all.length,
+    uninterrupted: recorded.filter((needed) => needed.length === 0).length,
+    categories: CATEGORIES.map((category) => {
+      const found = all.filter((row) => row.category === category);
+      return {
+        category,
+        count: found.length,
+        time: found.reduce((total, row) => total + Math.max(0, (row.endedAt ?? now) - row.startedAt), 0),
+      };
+    }),
   };
 }
 
@@ -291,10 +451,13 @@ function phaseGroup(group: PhaseGroup["group"], times: Array<Record<Phase, numbe
   };
 }
 
-/** The page needs the phases only summed up. */
-function withoutPhases(row: ReturnType<typeof rowOf>): StatsIssue {
-  const shown: StatsIssue & { phases?: unknown } = { ...row };
+/** The page needs the rest only summed up. */
+function shownRow(row: Row): StatsIssue {
+  const shown: StatsIssue & Partial<Row> = { ...row };
   delete shown.phases;
+  delete shown.reviewed;
+  delete shown.needed;
+  delete shown.merged;
   return shown;
 }
 
@@ -308,20 +471,32 @@ export function statsOf(window: StatsWindow, now: number, input: StatsInput): St
     const closed = input.issues.filter((issue) => counts(issue) && within(closedAt(issue), from, to));
     const rows = closed.filter(isCompleted).map((issue) => rowOf(issue, input));
     const pulls = merged.map((pull) => pull.mergedAt).filter((at) => within(at, from, to));
-    return { rows, pulls, totals: totalsOf(rows, pulls.length, closed.length - rows.length) };
+    return {
+      rows,
+      pulls,
+      totals: totalsOf(rows, pulls.length, closed.length - rows.length),
+      rework: reworkOf(rows, input.events),
+      interruptions: summed(rows, now),
+    };
   };
   const current = of(start, Infinity);
+  const previous = start === null ? null : of(previousStart, start);
   const rows = current.rows.sort((a, b) => b.completedAt - a.completedAt);
   const timed = rows.flatMap((row) => row.phases ? [{ size: row.size, phases: row.phases }] : []);
   return {
     totals: current.totals,
-    previous: start === null ? null : of(previousStart, start).totals,
+    previous: previous && previous.totals,
     buckets: bucketsOf(window, now, rows, current.pulls),
     phases: [
       phaseGroup("all", timed.map((row) => row.phases)),
       ...SIZES.map((size) => phaseGroup(size, timed.filter((row) => row.size === size).map((row) => row.phases))),
     ],
-    issues: rows.map(withoutPhases),
+    rework: current.rework,
+    previousRework: previous && previous.rework,
+    recordedSince: input.recordedSince,
+    interruptions: current.interruptions,
+    previousInterruptions: previous && previous.interruptions,
+    issues: rows.map(shownRow),
   };
 }
 

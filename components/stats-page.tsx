@@ -1,10 +1,10 @@
-// The stats page of the Thruline panel: velocity, where the time goes and each
-// completed issue. It reads only while it is open.
+// The stats page of the Thruline panel: velocity, where the time goes, rework,
+// interruptions and each completed issue. It reads only while it is open.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { StatsResult, rpcContract } from "../server";
 import {
-  CLOSED_LIMIT, PHASE_TITLES, SAMPLE, WINDOWS, duration,
+  CATEGORY_TITLES, CLOSED_LIMIT, PHASE_TITLES, SAMPLE, WINDOWS, duration,
   type StatsWindow,
 } from "../lib/stats";
 import { Button } from "@/components/ui/button";
@@ -174,6 +174,117 @@ function Phases({ groups }: { groups: StatsResult["phases"] }) {
   );
 }
 
+type Rework = StatsResult["rework"];
+type Interruptions = StatsResult["interruptions"];
+
+const percent = (part: number, of: number) => (of ? `${Math.round((part / of) * 100)}%` : "—");
+const perOne = (count: number, of: number) => (of ? (count / of).toFixed(1) : "—");
+
+function ReworkSection({ rework, previous }: { rework: Rework; previous: Rework | null }) {
+  const [all, ...sizes] = rework.rounds;
+  const share = (of: Rework, part: "conflicted" | "failedChecks") => percent(of[part], of.pulls);
+  return (
+    <section aria-label="Rework" className="mt-6">
+      <h2 className="mb-1 text-sm font-semibold">Rework</h2>
+      <p className="mb-2 text-xs text-muted-foreground">
+        Of the issues completed in the window, per unit (what gets one pull request) and per merged pull request.
+        {rework.unreviewed > 0
+          ? ` ${rework.unreviewed} ${rework.unreviewed === 1 ? "unit has" : "units have"} no recorded review and ${rework.unreviewed === 1 ? "is" : "are"} left out of the review figures.`
+          : ""}
+      </p>
+      <dl className="flex flex-wrap gap-2">
+        <Total
+          label="Passed first review"
+          value={percent(rework.firstPass, rework.units)}
+          previous={previous ? percent(previous.firstPass, previous.units) : undefined}
+          note={`${rework.firstPass} of ${rework.units} units`}
+        />
+        <Total
+          label="Median review rounds"
+          value={String(all!.median ?? "—")}
+          previous={previous ? String(previous.rounds[0]!.median ?? "—") : undefined}
+          note={all!.median === null
+            ? `Needs ${SAMPLE} units`
+            : sizes.map((each) => `${each.group} ${each.median ?? "—"}`).join(" · ")}
+        />
+        <Total
+          label="Had a merge conflict"
+          value={share(rework, "conflicted")}
+          previous={previous ? share(previous, "conflicted") : undefined}
+          note={`${rework.conflicted} of ${rework.pulls} pull requests`}
+        />
+        <Total
+          label="Had failed checks"
+          value={share(rework, "failedChecks")}
+          previous={previous ? share(previous, "failedChecks") : undefined}
+          note={`${rework.failedChecks} of ${rework.pulls} pull requests`}
+        />
+        <Total
+          label="Comments per pull request"
+          value={perOne(rework.comments, rework.pulls)}
+          previous={previous ? perOne(previous.comments, previous.pulls) : undefined}
+          note={`${rework.comments} sent to Build threads`}
+        />
+      </dl>
+    </section>
+  );
+}
+
+function InterruptionsSection({ found, previous, since }: {
+  found: Interruptions;
+  previous: Interruptions | null;
+  since: number;
+}) {
+  return (
+    <section aria-label="Interruptions" className="mt-6">
+      <h2 className="mb-1 text-sm font-semibold">Interruptions</h2>
+      <p className="mb-2 text-xs text-muted-foreground">
+        Times Thruline needed you outside approval and review, for issues completed in the window. Recorded since{" "}
+        {new Date(since).toLocaleDateString(undefined, { dateStyle: "medium" })}.
+        {found.before > 0
+          ? ` ${found.before} ${found.before === 1 ? "issue" : "issues"} completed before then ${found.before === 1 ? "is" : "are"} left out.`
+          : ""}
+      </p>
+      <dl className="flex flex-wrap gap-2">
+        <Total
+          label="Interruptions per issue"
+          value={perOne(found.total, found.issues)}
+          previous={previous ? perOne(previous.total, previous.issues) : undefined}
+          note={`${found.total} over ${found.issues} ${found.issues === 1 ? "issue" : "issues"}`}
+        />
+        <Total
+          label="Issues with none"
+          value={percent(found.uninterrupted, found.issues)}
+          previous={previous ? percent(previous.uninterrupted, previous.issues) : undefined}
+          note={`${found.uninterrupted} of ${found.issues}`}
+        />
+      </dl>
+      {found.total > 0 ? (
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="text-muted-foreground">
+              <tr className="border-b border-border">
+                <th scope="col" className={cell}>Cause</th>
+                <th scope="col" className={cell}>Count</th>
+                <th scope="col" className={cell}>Total time</th>
+              </tr>
+            </thead>
+            <tbody>
+              {found.categories.map(({ category, count, time: total }) => (
+                <tr key={category} className="border-b border-border">
+                  <th scope="row" className={`${cell} font-normal`}>{CATEGORY_TITLES[category]}</th>
+                  <td className={cell}>{count}</td>
+                  <td className={cell}>{duration(total)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 type Row = StatsResult["issues"][number];
 
 const COLUMNS: Array<{ id: string; title: string; hint?: string; value: (row: Row) => number | null; show: (row: Row) => string }> = [
@@ -197,6 +308,16 @@ const COLUMNS: Array<{ id: string; title: string; hint?: string; value: (row: Ro
     value: (row) => row.waiting,
     show: (row) => time(row.waiting),
   },
+  {
+    id: "rounds",
+    title: "Review rounds",
+    value: (row) => row.rounds,
+    show: (row) => {
+      const unreviewed = row.split && row.unreviewed > 0 ? ` (${row.unreviewed} unreviewed)` : "";
+      return `${row.rounds ?? "—"}${unreviewed}`;
+    },
+  },
+  { id: "interruptions", title: "Interruptions", value: (row) => row.interruptions, show: (row) => String(row.interruptions ?? "—") },
   { id: "added", title: "Lines added", value: (row) => row.added, show: (row) => (row.added === null ? "—" : `+${row.added}`) },
   { id: "removed", title: "Lines removed", value: (row) => row.removed, show: (row) => (row.removed === null ? "—" : `−${row.removed}`) },
 ];
@@ -351,6 +472,12 @@ export function StatsPage({ projectId }: { projectId: string }) {
           ) : null}
           <Velocity stats={stats} range={range} />
           <Phases groups={stats.phases} />
+          <ReworkSection rework={stats.rework} previous={stats.previousRework} />
+          <InterruptionsSection
+            found={stats.interruptions}
+            previous={stats.previousInterruptions}
+            since={stats.recordedSince}
+          />
           <Issues issues={stats.issues} />
         </>
       ) : null}

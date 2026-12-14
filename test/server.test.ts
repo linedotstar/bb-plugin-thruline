@@ -597,7 +597,17 @@ describe("stats", () => {
       sdk: { projects: { list: async () => [project] as never } },
     });
     createThruline(run, () => {})(bb);
+    const db = bb.storage.database();
+    db.prepare("INSERT INTO reviews (repo, issue, sha, thread_id, verdict, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("me/app", "1", "a".repeat(40), "thr_r", "pass", 0);
+    db.prepare("INSERT INTO events (repo, issue, key, pr) VALUES (?, ?, ?, ?)").run("me/app", "1", "comment:5", 9);
+    db.prepare("INSERT INTO interruptions (repo, issue, category, reason, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("me/app", "1", "question", "?", 0, 60_000);
+    // The issue closed before the database was made.
+    db.prepare("UPDATE recording SET since = 0").run();
     const found = await harness.behavior.callRpc("stats", { projectId: "proj_1", window: "7" }) as any;
+    expect(found.rework).toMatchObject({ units: 1, firstPass: 1, pulls: 1, comments: 1 });
+    expect(found.interruptions).toMatchObject({ issues: 1, total: 1 });
     expect(found).toMatchObject({ repo: "me/app", more: false, totals: { issues: 1, pulls: 1, points: 2 } });
     expect(found.issues).toMatchObject([{ id: "1", size: "M", added: 12, removed: 3 }]);
     expect(found.issues[0].cycle).toBeGreaterThan(3_500_000);
