@@ -37,7 +37,8 @@ function world(issues: GraphqlIssue[] = [{ number: 1, state: "OPEN", labels: ["t
     const head = /\/pulls\?state=open&head=me:([^&]+)/.exec(path ?? "")?.[1];
     if (head) {
       // Every open one, as when GitHub ignores the filter.
-      return JSON.stringify(github.open.map(({ number, ref, owner = "me" }) =>
+      const from = (Number(/&page=(\d+)/.exec(path!)![1]) - 1) * 100;
+      return JSON.stringify(github.open.slice(from, from + 100).map(({ number, ref, owner = "me" }) =>
         ({ number, head: { ref, sha: "a".repeat(40), repo: { full_name: `${owner}/app` } } })));
     }
     if (area === "pr" && path === "close") {
@@ -577,6 +578,14 @@ describe("abandoning an issue", () => {
     expect(w.issues[0]!.labels).toEqual(["thruline:aside"]);
     expect(w.archivedIds()).toEqual(["lead", "part"]);
     expect(await w.cards()).toEqual([]);
+  });
+
+  it("closes the pull requests beyond the first page", async () => {
+    const w = world();
+    w.github.open = Array.from({ length: 201 }, (_, i) => ({ number: i + 1, ref: "thruline/1" }));
+    await abandon(w);
+    expect(w.github.closed).toHaveLength(201);
+    expect(w.github.open).toEqual([]);
   });
 
   it("can be tried again after a step fails, and stays set aside meanwhile", async () => {

@@ -524,8 +524,15 @@ export function githubCodeHost(
   async function closeBranches(repo: string, branches: string[], comment: string): Promise<void> {
     const owner = repo.split("/")[0]!;
     for (const branch of branches) {
-      const out = await run(["api", `repos/${repo}/pulls?state=open&head=${owner}:${branch}&per_page=100`]);
-      for (const { number, head } of JSON.parse(out) as RestPullRequest[]) {
+      // Every page is read before anything is closed, which would move the later ones up.
+      const found: RestPullRequest[] = [];
+      for (let page = 1; ; page++) {
+        const out = await run(["api", `repos/${repo}/pulls?state=open&head=${owner}:${branch}&per_page=100&page=${page}`]);
+        const raw = JSON.parse(out) as RestPullRequest[];
+        found.push(...raw);
+        if (raw.length < 100) break;
+      }
+      for (const { number, head } of found) {
         // Closing cannot be taken back quietly, so the filter is not taken on trust.
         if (head.ref !== branch || head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) continue;
         await run(["pr", "close", String(number), "--repo", repo, `--comment=${comment}`]);
