@@ -233,6 +233,21 @@ describe("cleaning up a closed issue", () => {
     expect(w.archivedIds()).toEqual(["build", "review"]);
   });
 
+  it("notices a reopening after the issue's last thread is deleted", async () => {
+    const w = world();
+    w.add("first", "1", {}, "design");
+    w.close();
+    await w.clean();
+    await w.harness.behavior.emitThreadEvent("thread.deleted", { thread: { id: "first" } } as never);
+    w.threads.length = 0;
+    w.reopen();
+    await w.check();
+    w.add("second", "1", {}, "design");
+    w.close();
+    await w.clean();
+    expect(w.archivedIds()).toEqual(["second"]);
+  });
+
   it("does not read a finished issue again", async () => {
     const w = world();
     w.add("build", "1");

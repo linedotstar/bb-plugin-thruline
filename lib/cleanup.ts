@@ -78,12 +78,15 @@ export function createCleanup({ bb, db, tracker, current, serial, changed, runGh
   const forget = (repo: string, issue: string) =>
     db.prepare("DELETE FROM cleanups WHERE repo = ? AND issue = ?").run(repo, issue);
 
-  /** The issues anything is recorded about, of every repository. */
+  /**
+   * The issues anything is recorded about, of every repository. Closings count:
+   * a reopening has to be noticed even when nothing else about the issue is left.
+   */
   const candidates = () =>
     db.prepare(
       `SELECT repo, issue FROM threads WHERE tracked = 1 AND repo IS NOT NULL AND issue IS NOT NULL
        UNION SELECT repo, issue FROM leads UNION SELECT repo, issue FROM builds
-       UNION SELECT repo, issue FROM worktrees`,
+       UNION SELECT repo, issue FROM worktrees UNION SELECT repo, issue FROM cleanups`,
     ).all() as Array<{ repo: string; issue: string }>;
 
   const PARENTS = ["builds", "subtasks", "consults", "questions"];
