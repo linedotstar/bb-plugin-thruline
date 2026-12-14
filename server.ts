@@ -11,6 +11,7 @@ import {
 } from "./lib/board";
 import { createCleanup, type Archived } from "./lib/cleanup";
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
+import { COST_ROLES, issueCosts, type LinkedThread } from "./lib/cost";
 import { botName } from "./lib/events";
 import { MIGRATIONS, createFlow } from "./lib/flow";
 import { createQueue } from "./lib/queue";
@@ -195,6 +196,19 @@ export const rpcContract = defineRpcContract({
       recent: z.array(threadRef),
       // Other boards that hold tracked threads, so none of them go unnoticed.
       elsewhere: z.array(z.object({ projectId: z.string(), name: z.string(), count: z.number() })),
+    }),
+  },
+  // What the Burn plugin says each issue has cost; none without it.
+  costs: {
+    input: z.object({ projectId: z.string() }),
+    output: z.object({
+      repo: z.string(),
+      costs: z.array(z.object({
+        id: z.string(),
+        total: z.number(),
+        estimated: z.boolean(),
+        roles: z.array(z.object({ role: z.enum(COST_ROLES), total: z.number() })),
+      })),
     }),
   },
   track: { input: z.object({ threadId: z.string() }), output: ok },
@@ -868,6 +882,28 @@ export function createThruline(
           if (designVersion(await tracker.body(repo, issue.id), issue) !== seen) throw new DesignChanged();
         };
 
+    /** Apart from `board`, so that a slow Burn never delays the list. */
+    async function costs(projectId: string) {
+      const repo = await repoFor(projectId);
+      if (!repo) throw new Error("That project has no GitHub repository.");
+      const { open, closed } = await store.read(repo, false);
+      const issues = [...open, ...closed].filter((issue) => issue.parent === null).map((issue) => ({
+        id: issue.id,
+        // A sub-issue elsewhere may share its number with an issue here.
+        subIssueIds: issue.subIssues.filter((sub) => sub.local).map((sub) => sub.id),
+      }));
+      const linked = db.prepare(
+        "SELECT thread_id AS threadId, issue, role FROM threads WHERE repo = ? AND issue IS NOT NULL",
+      ).all(repo) as LinkedThread[];
+      try {
+        return { repo, costs: await issueCosts(issues, linked, bb.sdk) };
+      } catch (error) {
+        // Burn is not installed or is off, or its answer changed.
+        bb.log.debug(`no costs: ${String(error)}`);
+        return { repo, costs: [] };
+      }
+    }
+
     bb.rpc.register(rpcContract, {
       threadCard({ threadId, projectId, tab }) {
         return cardOfThread(threadId, projectId, tab);
@@ -887,6 +923,9 @@ export function createThruline(
             boardId: all.find((project) => project.repo === row.repo)?.id ?? null,
           })),
         };
+      },
+      costs({ projectId }) {
+        return costs(projectId);
       },
       board({ projectId, refresh }) {
         return board(projectId, refresh);

@@ -9,8 +9,9 @@ import {
   type Status, type ThreadState, type Tone,
 } from "./lib/board";
 import type { PullRequest } from "./lib/codehost";
+import type { IssueCost } from "./lib/cost";
 import {
-  NO_PROJECT, age, inProject, needsYou, progress, projectGroups, projectsOf, rowOf, rowStatus, subtaskStatus,
+  NO_PROJECT, age, costChip, inProject, needsYou, progress, projectGroups, projectsOf, rowOf, rowStatus, subtaskStatus,
   type IssueRow, type Need, type Subtask,
 } from "./lib/list";
 import { detail, isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
@@ -339,6 +340,16 @@ function BlockedBadge({ blocked: { by, unread } }: { blocked: Blocked }) {
   );
 }
 
+function CostChip({ cost }: { cost: IssueCost }) {
+  const { amount, split } = costChip(cost);
+  return (
+    <span title={split} className="rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground">
+      {amount}
+      <span className="sr-only">, {split}</span>
+    </span>
+  );
+}
+
 // `flow` is the graph, which a Done row shows only once expanded.
 function SubtaskItem({ subtask, done, flow }: { subtask: Subtask; done: boolean; flow: ReactNode }) {
   return (
@@ -398,6 +409,7 @@ function IssueItem({
   projectId,
   repo,
   act,
+  cost,
   ordering,
   also,
 }: {
@@ -405,6 +417,7 @@ function IssueItem({
   projectId: string;
   repo: string;
   act: Act;
+  cost: IssueCost | undefined;
   ordering?: Ordering;
   /** The other projects of a row shown under one of them. */
   also?: string[];
@@ -482,9 +495,11 @@ function IssueItem({
             </span>
             <StatusBadge status={rowStatus(row)} />
             {single?.pr ? <LinkChip href={single.pr.url}>{prLabel(single.pr)}</LinkChip> : null}
+            {cost ? <CostChip cost={cost} /> : null}
             {row.archivable ? <ArchiveButton id={row.id} repo={repo} act={act} /> : null}
           </>
         ) : null}
+        {!done && cost ? <CostChip cost={cost} /> : null}
         {ordering ? (
           <div className="flex gap-1">
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
@@ -613,6 +628,10 @@ function ListPage({ subPath }: { subPath: string }) {
   const [projects, setProjects] = useState<Projects | null>(null);
   const [projectId, setProjectId] = useState(() => localStorage.getItem("thruline:project") ?? "");
   const [board, setBoard] = useState<Board | null>(null);
+  const [spent, setSpent] = useState<{ repo: string; costs: IssueCost[] } | null>(null);
+  // Numbers the costs calls, so a slow answer never replaces a newer one.
+  const asked = useRef(0);
+  const answered = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState<{ id: string; group: string } | null>(null);
   const [grouping, setGrouping] = useState(() => localStorage.getItem("thruline:group") !== "off");
@@ -652,6 +671,16 @@ function ListPage({ subPath }: { subPath: string }) {
       (result) => {
         setBoard(result);
         setError(null);
+        // Asked once the board is in, and never waited for.
+        const call = ++asked.current;
+        rpc.call("costs", { projectId: selected }).then(
+          (costs) => {
+            if (call < answered.current) return;
+            answered.current = call;
+            setSpent(costs);
+          },
+          (cause) => console.debug("thruline:", message(cause)),
+        );
       },
       (cause) => setError(message(cause)),
     );
@@ -724,6 +753,9 @@ function ListPage({ subPath }: { subPath: string }) {
       return next;
     });
 
+  // Issue numbers repeat between repositories.
+  const costs = new Map(spent && spent.repo === board?.repo ? spent.costs.map((cost) => [cost.id, cost]) : []);
+
   // Priority is one order per repository; moving a row only passes rows of its own list.
   const queueList = (list: IssueRow[], group: string) => (
     <ol className="space-y-2">
@@ -734,6 +766,7 @@ function ListPage({ subPath }: { subPath: string }) {
           projectId={selected!}
           repo={board!.repo}
           act={act}
+          cost={costs.get(row.id)}
           also={group ? row.projects.filter((project) => project.id !== group).map((project) => project.title) : undefined}
           ordering={{
             group,
@@ -853,7 +886,7 @@ function ListPage({ subPath }: { subPath: string }) {
             </summary>
             <ul className="mt-2 space-y-2">
               {done.map((row) => (
-                <IssueItem key={row.id} row={row} projectId={selected!} repo={board.repo} act={act} />
+                <IssueItem key={row.id} row={row} projectId={selected!} repo={board.repo} act={act} cost={costs.get(row.id)} />
               ))}
             </ul>
           </details>
