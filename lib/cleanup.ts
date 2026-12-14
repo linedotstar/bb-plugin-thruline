@@ -40,7 +40,8 @@ export interface Archived {
   title: string;
 }
 
-type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
+export type UnitThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
+type Thread = UnitThread;
 
 interface Target {
   thread: Thread;
@@ -69,7 +70,8 @@ interface CleanupDeps {
 /** GitHub says these about a commit it does not have. Other failures may pass. */
 const UNKNOWN_COMMIT = /HTTP (404|410|422)/;
 
-const busy = (thread: Thread) =>
+/** Working or waiting, or about to work. */
+export const busy = (thread: Thread) =>
   thread.status === "pending" || ["working", "waiting"].includes(threadState(thread));
 
 export function createCleanup({ bb, db, tracker, current, serial, changed, runGh, runGit }: CleanupDeps) {
@@ -155,6 +157,14 @@ export function createCleanup({ bb, db, tracker, current, serial, changed, runGh
     }
     for (const row of rows.values()) if (own(row)) visit(row.thread_id, row.issue, row.role);
     return found;
+  }
+
+  /** The issue and its subtasks, and the threads of them that are not archived, helpers included. */
+  async function unitThreads(repo: string, issue: IssueData): Promise<{ ids: string[]; threads: Thread[] }> {
+    const ids = unit(repo, issue, (await current(repo)).open);
+    const threads = targets(repo, ids, await everyThread())
+      .flatMap(({ thread }) => (thread.archivedAt === null ? [thread] : []));
+    return { ids: [...ids], threads };
   }
 
   /** True while there is something the Archive button would archive. `threads` are those not archived. */
@@ -427,5 +437,5 @@ export function createCleanup({ bb, db, tracker, current, serial, changed, runGh
     });
   }
 
-  return { check, archive, unit, archivable, archived, note };
+  return { check, archive, unit, unitThreads, archivable, archived, note };
 }

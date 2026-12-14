@@ -5,6 +5,7 @@ import type { Stage } from "./board";
 import type { PullRequest } from "./codehost";
 import type { IssueData, SubIssue } from "./tracker";
 import type { FlowContext, LiveThread } from "./flow";
+import { asideError } from "./aside";
 import { createConsults } from "./consults";
 import { QUESTION } from "./labels";
 import { allCompleted, pickSubtask, waitingOn } from "./subtasks";
@@ -73,6 +74,11 @@ export function createLead(context: FlowContext) {
     db.prepare("SELECT * FROM questions WHERE repo = ? AND issue = ? ORDER BY since").all(repo, id) as QuestionRow[];
 
   const alive = async (threadId: string) => (await allThreads()).some((thread) => thread.id === threadId);
+
+  /** For commands that would start or message threads of a set-aside issue. */
+  async function refuseAside(repo: string, id: string): Promise<void> {
+    if ((await tracker.view(repo, id)).aside) throw asideError(id);
+  }
 
   function saveLead(repo: string, id: string, lead: Omit<LeadRow, "repo" | "issue" | "since">): void {
     db.prepare(
@@ -158,10 +164,25 @@ export function createLead(context: FlowContext) {
       if (rows.length === 0) return;
       const live = new Set((await allThreads()).map((thread) => thread.id));
       const failed = new Set<string>();
+      // Read once per unit of work.
+      const held = new Map<string, Promise<boolean>>();
+      const heldFor = (threadId: string): Promise<boolean> => {
+        const unit = db.prepare("SELECT repo, issue FROM threads WHERE thread_id = ?").get(threadId) as
+          | { repo: string | null; issue: string | null }
+          | undefined;
+        if (!unit?.repo || !unit.issue) return Promise.resolve(false);
+        const key = `${unit.repo}#${unit.issue}`;
+        let found = held.get(key);
+        if (!found) held.set(key, found = context.aside.holds(unit.repo, unit.issue));
+        return found;
+      };
       for (const row of rows) {
         if (failed.has(row.thread_id)) continue;
         try {
-          if (live.has(row.thread_id)) await context.send(row.thread_id, row.text);
+          if (live.has(row.thread_id)) {
+            if (await heldFor(row.thread_id)) continue;
+            await context.send(row.thread_id, row.text);
+          }
           db.prepare("DELETE FROM outbox WHERE id = ?").run(row.id);
         } catch (error) {
           failed.add(row.thread_id);
@@ -232,6 +253,7 @@ export function createLead(context: FlowContext) {
       const issue = await tracker.view(repo, lead.issue);
       const sub = issue.subIssues.find((candidate) => candidate.id === id);
       const split = issue.subIssues.length > 0;
+      if (issue.aside) throw asideError(issue.id);
       const stage = issue.stage;
       // A repeated request for a finished build arrives when the card is already in Your review.
       if (!issue.open || (stage !== "building" && stage !== "review")) {
@@ -258,6 +280,7 @@ export function createLead(context: FlowContext) {
     if (!found || found.design_thread !== threadId) return null;
     const { parent } = found;
     const reply = await serial(repo, parent, async () => {
+      await refuseAside(repo, parent);
       const row = subtaskRow(repo, id)!;
       if (row.design === "checking" || row.design === "approved") return `The design of #${id} is already in.`;
       const live = new Set((await allThreads()).map((thread) => thread.id));
@@ -295,6 +318,7 @@ export function createLead(context: FlowContext) {
     if (!found) throw new Error(`Only the issue's Design thread checks the design of #${id}.`);
     const { repo, parent } = found;
     const reply = await serial(repo, parent, async () => {
+      await refuseAside(repo, parent);
       const row = subtaskRow(repo, id)!;
       if (row.design === "approved" && check.result === "pass") return "Already recorded.";
       if (row.design !== "checking" || !row.design_thread) {
@@ -381,6 +405,7 @@ export function createLead(context: FlowContext) {
     if (!thread) throw new Error(`This thread does not work on #${id}.`);
     const { repo, role } = thread;
     const parent = context.buildRow(repo, id)?.parent ?? subtaskRow(repo, id)?.parent ?? id;
+    await refuseAside(repo, parent);
     const lead = await liveLead(repo, parent);
     if (!lead) throw new Error(`#${id} has no Lead to ask. Ask the user here.`);
     const sent = questions(repo, id).some((row) =>
@@ -423,6 +448,8 @@ export function createLead(context: FlowContext) {
   async function answer(threadId: string, id: string, text: string, onParent = false): Promise<string> {
     if (!leadBy(threadId)) return consults.answer(threadId, id, text, onParent);
     if (onParent) throw new Error("Only a Design thread writes into the design.");
+    const asking = asked(threadId, id).lead;
+    await refuseAside(asking.repo, asking.issue);
     const { lead, rows, abandoned } = await own(threadId, id);
     db.transaction(() => {
       for (const row of rows) {
@@ -454,7 +481,8 @@ export function createLead(context: FlowContext) {
   async function consult(threadId: string, id: string, text: string): Promise<string> {
     const { lead } = asked(threadId, id);
     const { repo, issue: parent, project_id } = lead;
-    const reply = await serial(repo, parent, () => {
+    const reply = await serial(repo, parent, async () => {
+      await refuseAside(repo, parent);
       const { rows } = asked(threadId, id);
       return consults.ask(
         { repo, id, parent },

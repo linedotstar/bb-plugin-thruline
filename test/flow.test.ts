@@ -47,6 +47,10 @@ function world(stage = "ready", count = 1) {
     return id;
   };
   const notFound = () => Object.assign(new Error("not found"), { status: 404 });
+  /** Messages waiting in bb's queue, and the threads that were stopped or cannot be. */
+  const queued = new Map<string, Array<{ id: string; originPluginId: string | null; content: object[] }>>();
+  const stops: string[] = [];
+  const unstoppable = new Set<string>();
   const spawns: any[] = [];
   const sent: Array<{ threadId: string; text: string }> = [];
   const comments: Array<{ number: number; body: string }> = [];
@@ -147,6 +151,20 @@ function world(stage = "ready", count = 1) {
         metadata.set(thread.id, args.pluginMetadata);
         return thread;
       },
+      stop: async ({ threadId }: { threadId: string }) => {
+        if (unstoppable.has(threadId)) throw new Error("machine offline");
+        stops.push(threadId);
+        const index = threads.findIndex((t) => t.id === threadId);
+        threads[index] = { ...threads[index]!, status: "idle", updatedAt: Date.now() };
+        return { ok: true, status: "idle" } as never;
+      },
+      queuedMessages: {
+        list: async ({ threadId }: { threadId: string }) => (queued.get(threadId) ?? []) as never,
+        delete: async ({ threadId, queuedMessageId }: { threadId: string; queuedMessageId: string }) => {
+          queued.set(threadId, (queued.get(threadId) ?? []).filter((message) => message.id !== queuedMessageId));
+          return { ok: true } as never;
+        },
+      },
       send: async (args: any) => {
         if (bbState.sendFails) throw new Error("offline");
         sent.push({ threadId: args.threadId, text: args.input[0].text });
@@ -219,7 +237,7 @@ function world(stage = "ready", count = 1) {
   const sentTo = (threadId: string) => sent.filter((m) => m.threadId === threadId).map((m) => m.text);
   return {
     bb, harness, sdk, metadata, runGh, poll, issue, pr, prFor, gh, bbState, threads, spawns, sent, sentTo, approve, approveOnly, check, card,
-    environments, addEnvironment, stageNow, comments, permissions, posted, submit, push, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
+    queued, stops, unstoppable, environments, addEnvironment, stageNow, comments, permissions, posted, submit, push, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
   };
 }
 
@@ -2361,5 +2379,252 @@ describe("from an issue's threads", () => {
     (w.issues[1] as GraphqlIssue).blockedBy = [3];
     expect(await approveNew(reread)).toEqual({ ok: false, stale: true });
     expect(await approveNew((await read(w)).version)).toEqual({ ok: true });
+  });
+});
+
+describe("setting aside and resuming", () => {
+  type World = ReturnType<typeof world>;
+  const setAside = (w: World, number = 1) =>
+    w.harness.behavior.callRpc("setAside", { repo: "me/app", id: String(number) }) as Promise<{ failed: string[] }>;
+  const resume = (w: World, number = 1) => w.harness.behavior.callRpc("resume", { repo: "me/app", id: String(number) });
+  const board = (w: World) =>
+    w.harness.behavior.callRpc("board", { projectId: "proj_1", refresh: true }) as Promise<any>;
+  const bannerOf = (w: World, threadId: string) =>
+    w.harness.behavior.callRpc("threadCard", { threadId }) as Promise<any>;
+  const attachDesign = async (w: World) => {
+    await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "design" });
+    w.sent.length = 0;
+  };
+  const working = (w: World, threadId: string) => {
+    const index = w.threads.findIndex((t) => t.id === threadId);
+    w.threads[index] = { ...w.threads[index]!, status: "active", updatedAt: Date.now() };
+  };
+  /** Building, with a Lead (thr_1), a Build thread (thr_2) and a commit under review (thr_3). */
+  const reviewing = async () => {
+    const w = world();
+    await w.approve();
+    await w.submit(1);
+    return w;
+  };
+
+  it.each([
+    ["talking", "talking"],
+    ["ready", "ready"],
+  ])("moves a %s issue to the Inbox and back, telling its Design thread to continue", async (stage, back) => {
+    const w = world(stage);
+    await attachDesign(w);
+    working(w, "thr_design");
+
+    expect(await setAside(w)).toEqual({ failed: [] });
+    expect(w.issue.labels).toEqual(["thruline:aside"]);
+    expect(w.stops).toEqual(["thr_design"]);
+    const listed = await board(w);
+    expect(listed.cards).toEqual([]);
+    expect(listed.issues).toEqual([]);
+    expect(listed.offBoard).toEqual([]);
+    expect(listed.aside).toMatchObject([{ id: "1" }]);
+    expect(await bannerOf(w, "thr_design")).toMatchObject({ kind: "aside", issue: { id: "1" } });
+
+    await resume(w);
+    expect(w.stageNow()).toBe(back);
+    expect(w.sentTo("thr_design")).toEqual([expect.stringContaining("has been resumed")]);
+    expect((await board(w)).aside).toEqual([]);
+    await expect(resume(w)).rejects.toThrow("not set aside");
+  });
+
+  it("drops a waiting approval and keeps the issue's place in the queue", async () => {
+    const w = world("ready", 3);
+    w.issues[2]!.state = "CLOSED";
+    w.issues[0]!.blockedBy = [3];
+    await board(w);
+    await w.approveOnly(1);
+    w.issues[2]!.stateReason = null;
+
+    await setAside(w, 1);
+    await resume(w, 1);
+    w.issues[2]!.stateReason = "COMPLETED";
+    await w.check();
+    expect(w.spawns).toEqual([]);
+    expect((await w.cards()).map((c: { id: string }) => c.id).slice(0, 2)).toEqual(["1", "2"]);
+  });
+
+  it("goes from Building to Ready, and approval restarts the same threads", async () => {
+    const w = await reviewing();
+    working(w, "thr_1");
+    working(w, "thr_2");
+    working(w, "thr_3");
+    await setAside(w);
+    expect(w.stops.sort()).toEqual(["thr_1", "thr_2", "thr_3"]);
+
+    vi.setSystemTime(Date.now() + 60 * MINUTE);
+    await resume(w);
+    expect(w.stageNow()).toBe("ready");
+    await w.check();
+    expect(w.sent).toEqual([]);
+    expect(w.spawns).toHaveLength(3);
+    const ready = await w.card();
+    expect(ready).toMatchObject({ stage: "ready", approved: false, blocker: null, subtasks: [] });
+
+    await w.approve();
+    expect(w.stageNow()).toBe("building");
+    expect(w.spawns).toHaveLength(3);
+    expect(w.sentTo("thr_1")[0]).toContain("The design is approved.");
+    // The Lead starts the Build thread again, which tells it to carry on.
+    expect(w.sentTo("thr_2")).toEqual([]);
+    expect((await w.cli("thr_1", "start", "1")).exitCode).toBe(0);
+    expect(w.sentTo("thr_2")[0]).toContain("The design is approved.");
+    expect(w.sentTo("thr_3")).toEqual([expect.stringContaining(`Finish your review of ${SHA(1)}`)]);
+    // The review was started an hour ago, and its clock starts again.
+    w.settle("thr_3");
+    expect((await w.card()).blocker).toBeNull();
+  });
+
+  it("records Your review as Ready", async () => {
+    const w = world();
+    await w.approve();
+    await w.round(1, "pass");
+    expect(w.stageNow()).toBe("review");
+    await setAside(w);
+    await resume(w);
+    expect(w.stageNow()).toBe("ready");
+  });
+
+  it("stays approved work when set aside again before it is approved", async () => {
+    const w = await reviewing();
+    await setAside(w);
+    await resume(w);
+    await setAside(w);
+    await resume(w);
+    await w.verdict("thr_3", "blocking");
+    expect(w.sent).toEqual([]);
+    expect(w.comments.filter((c) => c.body.includes("Notes on"))).toEqual([]);
+  });
+
+  it("starts and sends nothing while set aside", async () => {
+    const w = await reviewing();
+    await attachDesign(w);
+    await setAside(w);
+    const before = { spawns: w.spawns.length, sent: w.sent.length };
+
+    for (const [threadId, ...argv] of [
+      ["thr_1", "start", "1"],
+      ["thr_2", "submit", "1", "--commit", SHA(2)],
+      ["thr_2", "question", "1", "Which colour?"],
+      ["thr_design", "ready", "1"],
+    ]) {
+      const result = await w.cli(threadId!, ...argv);
+      expect(result.stderr).toContain("#1 is set aside");
+    }
+    w.pr.head = SHA(1);
+    w.pr.mergeable = "CONFLICTING";
+    await w.check();
+    expect({ spawns: w.spawns.length, sent: w.sent.length }).toEqual(before);
+    expect(w.stageNow()).toBe("aside");
+  });
+
+  it("refuses Design, Ready as is and Attach", async () => {
+    const w = world("talking");
+    await setAside(w);
+    const call = (method: string, input: object) => w.harness.behavior.callRpc(method, input);
+    await expect(call("design", { projectId: "proj_1", id: "1" })).rejects.toThrow("set aside");
+    await expect(call("readyAsIs", { projectId: "proj_1", id: "1" })).rejects.toThrow("set aside");
+    await call("track", { threadId: "thr_design" });
+    await expect(call("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "design" }))
+      .rejects.toThrow("set aside");
+    expect((await w.cli("thr_design", "attach", "1")).stderr).toContain("set aside");
+    await expect(w.approve()).rejects.toThrow("not in Ready");
+    expect(w.issue.labels).toEqual(["thruline:aside"]);
+    expect(w.spawns).toEqual([]);
+  });
+
+  it("holds a verdict and its posting until the issue is approved again", async () => {
+    const w = await reviewing();
+    await setAside(w);
+    expect((await w.verdict("thr_3", "blocking")).exitCode).toBe(0);
+    await w.check();
+    await resume(w);
+    await w.check();
+    expect(w.sent).toEqual([]);
+    expect(w.comments.filter((c) => c.body.includes("Notes on"))).toEqual([]);
+
+    await w.approve();
+    await w.check();
+    expect(w.comments.filter((c) => c.body.includes("Notes on"))).toHaveLength(1);
+    expect(w.sentTo("thr_2").some((text) => text.includes("Notes on"))).toBe(true);
+  });
+
+  it("holds outbox messages, and those pulled out of bb's queue", async () => {
+    const w = await reviewing();
+    const mine = (id: string, text: string, originPluginId: string | null) =>
+      ({ id, originPluginId, content: [{ type: "text", text, mentions: [] }] });
+    w.queued.set("thr_2", [mine("q1", "From Thruline", "thruline"), mine("q2", "From the user", null)]);
+    await setAside(w);
+    expect(w.queued.get("thr_2")!.map((m) => m.id)).toEqual(["q2"]);
+    await w.check();
+    await resume(w);
+    await w.check();
+    expect(w.sent).toEqual([]);
+    await w.approve();
+    expect(w.sentTo("thr_2")).toContain("From Thruline");
+  });
+
+  it("stops pinned threads and helpers, and reports one that cannot be stopped", async () => {
+    const w = await reviewing();
+    w.threads.push(makeThreadResponse({
+      id: "thr_helper", projectId: "proj_1", parentThreadId: "thr_2", status: "active", pinnedAt: Date.now(),
+    }));
+    working(w, "thr_2");
+    working(w, "thr_3");
+    w.unstoppable.add("thr_3");
+    const { failed } = await setAside(w);
+    expect(failed).toHaveLength(1);
+    expect(w.stops).toContain("thr_helper");
+    expect(w.stops).toContain("thr_2");
+    expect(w.stageNow()).toBe("aside");
+  });
+
+  it("leaves the stage as it was when the label cannot be written", async () => {
+    const w = await reviewing();
+    w.gh.editsFail = true;
+    await expect(setAside(w)).rejects.toThrow("cannot edit");
+    expect(w.stageNow()).toBe("building");
+    expect(w.stops).toEqual([]);
+  });
+
+  it("resumes an issue labelled by hand into Talking, and lets a stage label win", async () => {
+    const w = world("talking");
+    w.issue.labels = ["thruline:aside", "thruline:ready"];
+    expect((await w.cards())[0]).toMatchObject({ stage: "ready" });
+    w.issue.labels = ["thruline:aside"];
+    expect((await board(w)).aside).toHaveLength(1);
+    await resume(w);
+    expect(w.stageNow()).toBe("talking");
+  });
+
+  it("is Done when it is closed on GitHub", async () => {
+    const w = world();
+    await setAside(w);
+    w.issue.state = "CLOSED";
+    w.issue.stateReason = "COMPLETED";
+    const listed = await board(w);
+    expect(listed.aside).toEqual([]);
+    expect(listed.cards).toMatchObject([{ id: "1", stage: "done" }]);
+  });
+
+  it("takes its sub-issues' threads along, and refuses their commands", async () => {
+    const w = world("ready", 2);
+    w.issues[1]!.parent = 1;
+    w.issues[1]!.labels = [];
+    await w.approve(1);
+    await w.cli("thr_1", "start", "2");
+    working(w, "thr_2");
+    await setAside(w);
+    expect(w.stops).toContain("thr_2");
+    expect((await board(w)).issues).toEqual([]);
+    expect((await w.cli("thr_2", "question", "2", "Which colour?")).stderr).toContain("#1 is set aside");
+    expect((await w.cli("thr_2", "submit", "2", "--commit", SHA(1))).stderr).toContain("#1 is set aside");
+    expect(await bannerOf(w, "thr_2")).toMatchObject({ kind: "aside", issue: { id: "1" } });
+    await expect(setAside(w, 2)).rejects.toThrow("sub-issue");
   });
 });

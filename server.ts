@@ -14,6 +14,7 @@ import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { COST_ROLES, issueCosts, type LinkedThread } from "./lib/cost";
 import { botName } from "./lib/events";
 import { MIGRATIONS, createFlow } from "./lib/flow";
+import { asideError } from "./lib/aside";
 import { createQueue } from "./lib/queue";
 import { waitsNote } from "./lib/subtasks";
 import { createReads, execGh, type RunGh } from "./lib/gh";
@@ -105,6 +106,10 @@ export type Card = z.infer<typeof card>;
 export type ThreadRef = z.infer<typeof threadRef>;
 export type CardThread = z.infer<typeof cardThread>;
 
+// A set-aside issue, which has no stage to show a card in.
+const asideIssue = z.object({ id: z.string(), title: z.string(), url: z.string() });
+export type AsideIssue = z.infer<typeof asideIssue>;
+
 // What a thread's banner and design tab show.
 const threadCard = z.discriminatedUnion("kind", [
   // Neither tracked nor linked to an issue.
@@ -127,6 +132,7 @@ const threadCard = z.discriminatedUnion("kind", [
     card,
     designThreadId: z.string().nullable(),
   }),
+  z.object({ kind: z.literal("aside"), repo: z.string(), issue: asideIssue }),
 ]);
 export type ThreadCard = z.infer<typeof threadCard>;
 
@@ -186,6 +192,8 @@ export const rpcContract = defineRpcContract({
       cards: z.array(card),
       // Tracked threads with no issue yet.
       inbox: z.array(threadRef),
+      // Set-aside issues, in priority order.
+      aside: z.array(asideIssue),
       // Open issues with no stage that the user can import, newest first.
       issues: z.array(z.object({
         id: z.string(), title: z.string(), url: z.string(), author: z.string(), createdAt: z.string(),
@@ -261,6 +269,12 @@ export const rpcContract = defineRpcContract({
     input: z.object({ repo: repoName, id: issueId, confirmed: z.array(z.string()).optional() }),
     output: z.object({ left: z.number(), unconfirmed: z.array(z.string()) }),
   },
+  // Pauses an issue and stops its threads. `failed` are those that could not be stopped.
+  setAside: {
+    input: z.object({ repo: repoName, id: issueId }),
+    output: z.object({ failed: z.array(z.string()) }),
+  },
+  resume: { input: z.object({ repo: repoName, id: issueId }), output: ok },
   // Gives an issue the priority of the target.
   reorder: {
     input: z.object({ repo: repoName, id: issueId, target: issueId }),
@@ -434,6 +448,7 @@ export function createThruline(
         const issue = await tracker.view(repo, id);
         if (!issue.open) throw new Error(`#${id} is closed.`);
         if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}. Attach to that one.`);
+        if (issue.aside) throw asideError(id);
         if (role !== "design" && issue.subIssues.length > 0) {
           throw new Error(`#${id} has sub-issues, which get their own ${role} threads.`);
         }
@@ -521,6 +536,7 @@ export function createThruline(
       db,
       projects,
       allThreads: () => allThreads(),
+      unitThreads: (repo, issue) => cleanup.unitThreads(repo, issue),
       changed,
       async builder() {
         const { buildProvider, buildModel } = await settings.get();
@@ -678,7 +694,8 @@ export function createThruline(
       /** The issue's sub-issues, once there is an approval for them to show. */
       const subtasksOf = (issue: IssueData, past: boolean) => {
         const approved = flow.lead.leadRow(project.repo, issue.id) !== undefined;
-        if (!approved) return [];
+        // An earlier approval's rows are not shown once it is back in Talking or Ready.
+        if (!approved || issue.stage === "talking" || issue.stage === "ready") return [];
         return issue.subIssues.map((sub) => {
           const pr = prs.get(sub.id);
           return {
@@ -743,16 +760,17 @@ export function createThruline(
       const offBoard = issues.filter((issue) => !issue.onBoard).map(({ id, title }) => ({ id, title }));
       const hidden = flow.dismissed(project.repo);
       const importable = issues
-        .filter((issue) => issue.stage === null && !hidden.has(issue.id))
+        .filter((issue) => issue.stage === null && !issue.aside && !hidden.has(issue.id))
         .map(({ id, title, url, author, createdAt }) => ({ id, title, url, author, createdAt }));
       const elsewhere = all.flatMap((other) => {
         if (other.repo === project.repo) return [];
         const count = rows.filter((row) => row.repo === other.repo && live.has(row.thread_id)).length;
         return count > 0 ? [{ projectId: other.id, name: other.name, count }] : [];
       });
+      const aside = ordered.filter((issue) => issue.aside).map(({ id, title, url }) => ({ id, title, url }));
       const sync = { syncedAt, error };
       const projectsError = githubProjects.error;
-      return { repo: project.repo, sync, projectsError, cards, inbox, issues: importable, offBoard, recent, elsewhere };
+      return { repo: project.repo, sync, projectsError, cards, inbox, aside, issues: importable, offBoard, recent, elsewhere };
     }
 
     async function requireProject(repo: string): Promise<void> {
@@ -841,6 +859,9 @@ export function createThruline(
         // A subtask not listed yet, or an issue closed too long ago to be listed.
         const linked = await tracker.view(repo, row.issue);
         const issue = linked.parent === null ? linked : await tracker.view(repo, linked.parent);
+        if (issue.aside) {
+          return { kind: "aside", repo, issue: { id: issue.id, title: issue.title, url: issue.url } };
+        }
         shown = holds(issue.id);
         if (!shown && issue.stage === "done") {
           const { id, title, url } = issue;
@@ -997,6 +1018,15 @@ export function createThruline(
       async archive({ repo, id, confirmed }) {
         await requireProject(repo);
         return cleanup.archive(repo, id, confirmed);
+      },
+      async setAside({ repo, id }) {
+        await requireProject(repo);
+        return flow.setAside(repo, id);
+      },
+      async resume({ repo, id }) {
+        await requireProject(repo);
+        await flow.resume(repo, id);
+        return { ok: true as const };
       },
       async reorder({ repo, id, target }) {
         await requireProject(repo);
