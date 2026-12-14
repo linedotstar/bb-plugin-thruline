@@ -568,3 +568,57 @@ describe("reading GitHub from the store", () => {
     await service.done;
   });
 });
+
+describe("stats", () => {
+  it("reads completed issues, their history and their pull requests' lines", async () => {
+    const now = new Date().toISOString();
+    const gh = fakeGh();
+    const run = async (args: string[]) => {
+      const path = args[1] ?? "";
+      if (path.startsWith("repos/me/app/issues/1/events")) {
+        return JSON.stringify([
+          { event: "labeled", created_at: new Date(Date.now() - 3_600_000).toISOString(), label: { name: "thruline:building" } },
+          { event: "closed", created_at: now },
+        ]);
+      }
+      if (path.startsWith("repos/me/app/pulls?state=closed")) {
+        const pr = { number: 9, created_at: now, merged_at: now, body: "Closes #1" };
+        return JSON.stringify([pr, { ...pr, number: 10, merged_at: null }]);
+      }
+      if (path === "repos/me/app/pulls/9") return JSON.stringify({ additions: 12, deletions: 3 });
+      if (args[0] === "api" && args[1] === "graphql") {
+        const states = args.find((arg) => arg.startsWith("query="))!.includes("states: [CLOSED]") ? "CLOSED" : "OPEN";
+        return graphql(args, states === "CLOSED" ? [{ number: 1, state: "CLOSED", stateReason: "COMPLETED", closedAt: now, labels: ["thruline:building", "size:M"] }] : []);
+      }
+      return gh.run(args);
+    };
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "thruline",
+      sdk: { projects: { list: async () => [project] as never } },
+    });
+    createThruline(run, () => {})(bb);
+    const found = await harness.behavior.callRpc("stats", { projectId: "proj_1", window: "7" }) as any;
+    expect(found).toMatchObject({ repo: "me/app", more: false, totals: { issues: 1, pulls: 1, points: 2 } });
+    expect(found.issues).toMatchObject([{ id: "1", size: "M", added: 12, removed: 3 }]);
+    expect(found.issues[0].cycle).toBeGreaterThan(3_500_000);
+  });
+
+  it("counts the pull request of an open issue older than the list shows", async () => {
+    const merged = new Date().toISOString();
+    const issues = Array.from({ length: 201 }, (_, i) => ({ number: i + 1, state: "OPEN", labels: ["thruline:building"] }));
+    const run = async (args: string[]) => {
+      if (args[1]?.startsWith("repos/me/app/pulls?state=closed")) {
+        return JSON.stringify([{ number: 900, created_at: merged, merged_at: merged, body: "Closes #201" }]);
+      }
+      const closedList = args.some((arg) => arg.startsWith("query=") && arg.includes("states: [CLOSED]"));
+      return graphql(args, closedList ? [] : issues);
+    };
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "thruline",
+      sdk: { projects: { list: async () => [project] as never } },
+    });
+    createThruline(run, () => {})(bb);
+    const found = await harness.behavior.callRpc("stats", { projectId: "proj_1", window: "7" }) as any;
+    expect(found.totals.pulls).toBe(1);
+  });
+});

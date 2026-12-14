@@ -9,6 +9,7 @@ export interface GraphqlIssue {
   /** Null for a deleted account. */
   author?: string | null;
   createdAt?: string;
+  closedAt?: string | null;
   blockedBy?: number[];
   projects?: Array<{ id: string; title: string; closed?: boolean }>;
 }
@@ -67,6 +68,7 @@ export function graphql(
     url: `https://github.com/${repo}/issues/${issue.number}`,
     author: issue.author === null ? null : { login: issue.author ?? "octocat" },
     createdAt: issue.createdAt ?? "2026-01-01T00:00:00Z",
+    closedAt: issue.closedAt ?? null,
     labels: labels(issue),
     parent: issue.parent === undefined
       ? null
@@ -101,8 +103,12 @@ export function graphql(
     return JSON.stringify({ data: { repository } });
   }
   const state = /states: \[(\w+)\]/.exec(value("query")!)?.[1];
-  const found = state
-    ? { issues: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: issues.filter((i) => i.state === state).slice(0, Number(value("size"))).map(node) } }
-    : { issue: node(find(Number(value("number")))) };
+  const page = () => {
+    const all = issues.filter((i) => i.state === state);
+    const from = Number(value("cursor") ?? 0);
+    const to = from + Number(value("size"));
+    return { pageInfo: { hasNextPage: to < all.length, endCursor: String(to) }, nodes: all.slice(from, to).map(node) };
+  };
+  const found = state ? { issues: page() } : { issue: node(find(Number(value("number")))) };
   return JSON.stringify({ data: { repository: found } });
 }

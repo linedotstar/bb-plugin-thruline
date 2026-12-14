@@ -49,3 +49,25 @@ export function createReads(written?: (repo: string) => void) {
 
   return { cached, invalidate };
 }
+
+/** How many reads run at once: each is a `gh` process, and GitHub limits bursts. */
+const AT_ONCE = 8;
+
+/** As `Promise.all` over `items.map(work)`, a few at a time. */
+export async function mapLimited<T, R>(items: T[], work: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  await Promise.all(Array.from({ length: Math.min(AT_ONCE, items.length) }, async () => {
+    while (next < items.length && !failed) {
+      const index = next++;
+      try {
+        results[index] = await work(items[index]!);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  }));
+  return results;
+}

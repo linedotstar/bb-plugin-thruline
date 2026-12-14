@@ -15,11 +15,15 @@ import { COST_ROLES, issueCosts, type LinkedThread } from "./lib/cost";
 import { botName } from "./lib/events";
 import { MIGRATIONS, createFlow } from "./lib/flow";
 import { asideError } from "./lib/aside";
+import { createInterruptions } from "./lib/interruptions";
 import { createQueue } from "./lib/queue";
 import { waitsNote } from "./lib/subtasks";
-import { createReads, execGh, type RunGh } from "./lib/gh";
+import { createReads, execGh, mapLimited, type RunGh } from "./lib/gh";
 import { execGit, type RunGit } from "./lib/git";
 import { FILING_NOTE, designRules } from "./lib/roles";
+import {
+  CLOSED_LIMIT, PHASES, WINDOWS, closedSince, isCompleted, periodOf, pullsOf, statsOf, type StatsWindow,
+} from "./lib/stats";
 import { POLL_MS, conditionalReads, createStore } from "./lib/store";
 import { blockedOf, githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
 
@@ -179,6 +183,43 @@ const repoName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
 const issueId = z.string().refine(isIssueId, "Not an issue ID");
 const ok = z.object({ ok: z.literal(true) });
 
+const totals = z.object({
+  issues: z.number(),
+  pulls: z.number(),
+  points: z.number(),
+  unsized: z.number(),
+  medianCycle: z.number().nullable(),
+  abandoned: z.number(),
+});
+const statsResult = z.object({
+  repo: z.string(),
+  // There are closed issues beyond those read.
+  more: z.boolean(),
+  totals,
+  previous: totals.nullable(),
+  buckets: z.array(z.object({ start: z.number(), issues: z.number(), pulls: z.number(), points: z.number() })),
+  phases: z.array(z.object({
+    group: z.enum(["all", ...SIZES]),
+    count: z.number(),
+    phases: z.array(z.object({ phase: z.enum(PHASES), share: z.number().nullable(), median: z.number().nullable() })),
+  })),
+  issues: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    url: z.string(),
+    size: size.nullable(),
+    split: z.boolean(),
+    points: z.number().nullable(),
+    unsized: z.number(),
+    completedAt: z.number(),
+    cycle: z.number().nullable(),
+    waiting: z.number().nullable(),
+    added: z.number().nullable(),
+    removed: z.number().nullable(),
+  })),
+});
+export type StatsResult = z.infer<typeof statsResult>;
+
 export const rpcContract = defineRpcContract({
   projects: {
     input: z.null(),
@@ -228,6 +269,11 @@ export const rpcContract = defineRpcContract({
         roles: z.array(z.object({ role: z.enum(COST_ROLES), total: z.number() })),
       })),
     }),
+  },
+  // How the work has gone, for the stats page.
+  stats: {
+    input: z.object({ projectId: z.string(), window: z.enum(WINDOWS) }),
+    output: statsResult,
   },
   track: { input: z.object({ threadId: z.string() }), output: ok },
   dismiss: { input: z.object({ threadId: z.string() }), output: ok },
@@ -951,7 +997,41 @@ export function createThruline(
       }
     }
 
+    async function stats(projectId: string, window: StatsWindow) {
+      const repo = await repoFor(projectId);
+      if (!repo) throw new Error("That project has no GitHub repository.");
+      const now = Date.now();
+      const [open, closed, pulls] = await Promise.all([
+        // All of them, however many the list shows: any may have a pull request that merged.
+        tracker.list(repo, "open", Infinity),
+        // One more than is used, to tell whether there are more.
+        tracker.list(repo, "closed", CLOSED_LIMIT + 1),
+        codeHost.mergedPulls(repo),
+      ]);
+      const issues = [...open, ...closed.slice(0, CLOSED_LIMIT)];
+      const { start, previousStart } = periodOf(window, now);
+      const completed = issues.filter((issue) => isCompleted(issue) && closedSince(issue, previousStart));
+      const histories = await mapLimited(completed, async (issue) =>
+        [issue.id, await tracker.history(repo, issue.id)] as const);
+      const numbers = new Set(completed
+        .filter((issue) => closedSince(issue, start))
+        .flatMap((issue) => pullsOf(issue, pulls).map((pull) => pull.number)));
+      const lines = await mapLimited([...numbers], async (number) =>
+        [number, await codeHost.pullLines(repo, number)] as const);
+      const found = statsOf(window, now, {
+        issues,
+        histories: new Map(histories),
+        approvals: createInterruptions(db).approvals(repo),
+        pulls,
+        lines: new Map(lines),
+      });
+      return { repo, more: closed.length > CLOSED_LIMIT, ...found };
+    }
+
     bb.rpc.register(rpcContract, {
+      stats({ projectId, window }) {
+        return stats(projectId, window);
+      },
       threadCard({ threadId, projectId, tab }) {
         return cardOfThread(threadId, projectId, tab);
       },

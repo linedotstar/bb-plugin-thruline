@@ -12,6 +12,8 @@ export interface IssueData {
   author: string;
   /** ISO 8601. */
   createdAt: string;
+  /** ISO 8601, or null while it is open. */
+  closedAt: string | null;
   open: boolean;
   /** Why it is closed, or null while it is open. */
   closeReason: CloseReason | null;
@@ -72,6 +74,11 @@ export interface IssueProjects {
   byIssue: Record<string, GithubProject[]>;
   error: string | null;
 }
+
+/** A change to an issue that says which stage it was in. `stage` is null for Thruline's other labels. */
+export type HistoryEvent =
+  | { kind: "added" | "removed"; stage: OpenStage | null; at: number }
+  | { kind: "closed" | "reopened"; at: number };
 
 export interface IssueRef {
   repo: string;
@@ -246,7 +253,7 @@ const projectItems = (size: number, after = "") =>
 
 const BLOCKER_LIMIT = 20;
 const BLOCKED_BY = `blockedBy(first: ${BLOCKER_LIMIT}) { pageInfo { hasNextPage } nodes { number state stateReason repository { nameWithOwner } } }`;
-const ISSUE_FIELDS = `number title url state stateReason createdAt author { login }
+const ISSUE_FIELDS = `number title url state stateReason createdAt closedAt author { login }
   ${BLOCKED_BY}
   labels(first: 50) { nodes { name } }
   parent { number repository { nameWithOwner } labels(first: 50) { nodes { name } } }
@@ -279,6 +286,7 @@ interface RawIssue {
   /** Null when the account was deleted. */
   author: { login: string } | null;
   createdAt: string;
+  closedAt?: string | null;
   state: "OPEN" | "CLOSED";
   stateReason: string | null;
   labels: Labels;
@@ -301,6 +309,7 @@ interface RestIssue {
   url: string;
   user?: { login: string } | null;
   created_at: string;
+  closed_at?: string | null;
   state: "open" | "closed";
   state_reason: string | null;
   labels: Array<{ name: string }>;
@@ -380,6 +389,7 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     url: raw.url,
     author: raw.author?.login ?? DELETED_AUTHOR,
     createdAt: raw.createdAt,
+    closedAt: raw.closedAt ?? null,
     open,
     closeReason: closeReasonOf(open, raw.stateReason ?? ""),
     stage: stageOf(labels, open, raw.stateReason ?? ""),
@@ -431,6 +441,7 @@ function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Om
     url: raw.html_url,
     author: raw.user?.login ?? DELETED_AUTHOR,
     createdAt: raw.created_at,
+    closedAt: open ? null : raw.closed_at ?? null,
     open,
     closeReason: closeReasonOf(open, restState(raw).stateReason),
     stage: stageOf(labels, open, restState(raw).stateReason),
@@ -738,5 +749,26 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
     reads.invalidate(repo);
   }
 
-  return { list, view, body, projects, refresh, create, setStage, setAside, setSize, comment, clarify, close };
+  /** When the issue was labelled, closed and reopened. REST only: GitHub keeps this for closed issues too. */
+  async function history(repo: string, id: string): Promise<HistoryEvent[]> {
+    const found: HistoryEvent[] = [];
+    for (let page = 1; ; page++) {
+      const out = await run(["api", `repos/${repo}/issues/${id}/events?per_page=${REST_PAGE}&page=${page}`]);
+      const raw = JSON.parse(out) as Array<{ event: string; created_at: string; label?: { name: string } }>;
+      for (const { event, created_at, label } of raw) {
+        const at = Date.parse(created_at);
+        if (event === "closed" || event === "reopened") found.push({ kind: event, at });
+        else if ((event === "labeled" || event === "unlabeled") && label?.name.startsWith(LABEL_PREFIX)) {
+          found.push({
+            kind: event === "labeled" ? "added" : "removed",
+            stage: OPEN_STAGES.find((stage) => stageLabel(stage) === label.name) ?? null,
+            at,
+          });
+        }
+      }
+      if (raw.length < REST_PAGE) return found;
+    }
+  }
+
+  return { history, list, view, body, projects, refresh, create, setStage, setAside, setSize, comment, clarify, close };
 }

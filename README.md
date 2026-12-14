@@ -70,6 +70,29 @@ between Lead, Design, Build and Review. It counts the threads linked to the issu
 sub-issues, with all their descendants. A deleted thread's cost leaves the total, and Burn reports on a
 best-effort basis, so this is not a bill. Without Burn, or with nothing spent, no cost is shown.
 
+## Stats
+
+**List | Stats** in the Thruline panel switches to the figures for the project's repository, over 7 days,
+30 days (the default) or all time. Totals also show the window of the same length before, except for all.
+They are read from GitHub only while the page is open, on opening it, changing the window and **Refresh**.
+
+They cover the issues on the board closed as completed in the window, by close date; those closed as not
+planned or duplicate are only counted, as abandoned. The newest 500 closed issues are read, and the page
+says when there are more.
+
+- **Velocity**: issues completed, pull requests merged (each once, by merge date, any that closes a
+  sub-issue, or an issue without sub-issues, of an issue on the board, completed or not) and points (S=1, M=2, L=4) per day, or per week for all, and the median cycle time.
+  Unsized work adds no points.
+- **Where the time goes**: the share and median of Talking, waiting for approval, Blocked, Building and Your
+  review, overall and per size, from when GitHub says each stage label was added and removed. Cycle time
+  runs from the first `thruline:` label to the last close, nights included. Ready counts as waiting for
+  approval until you approved and as Blocked after; an issue with no approval recorded is all waiting. A
+  split issue stays in Building until it closes, so the review of its pull requests counts there.
+- **Issues**: a sortable table with each one's size or points, completion date, cycle time, time waiting on
+  you (waiting for approval and in Your review) and lines added and removed by its merged pull requests.
+
+A median of fewer than 5 issues is not shown. What cannot be told shows as "—", never as zero.
+
 ## Setting an issue aside
 
 **Set aside** on a Queue row or thread banner pauses an open issue at any stage, with all its sub-issues. It
@@ -408,6 +431,8 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - Sending conflicts, failed checks, reviews and comments on a live pull request, and posting replies. The
   cost of the query was measured on GitHub, on a pull request without checks.
 - The every-minute schedule on a running server, and recovery after a real restart.
+- The stats page: its figures are covered by tests against a fake `gh`, the page has not been rendered, and
+  the reads of issue events and pull requests have not been run through the plugin on a live repository.
 - Cleaning up on a live bb: archiving through `bb.sdk.threads.archive`, bb removing the worktree,
   that the primary host is the machine the plugin's `git` runs on, deleting a real merged branch, and
   the **Archive** buttons in the app.
