@@ -318,6 +318,13 @@ questions, what is with a Design thread and unsent messages, what was sent about
 does not start them again. For closed issues it records when each closing was seen and cleaned up, why
 something is left, which branches stay, and the threads that were archived.
 
+For statistics that GitHub cannot give later, it also records when you approved each issue or subtask,
+how many blocking reviews were cleared to be done again, and each stretch of time a unit of work in
+Building or Your review needed you outside those two: a question (or a thread asking you something), a
+stall, a failed or missing thread, a review or check loop, or anything else its card said. The
+every-minute check records these, so shorter ones can be missed, and history starts when this version
+is installed.
+
 ## Not verified
 
 Thread roles are covered by tests against a fake bb and a fake `gh`, and have not been run live:
