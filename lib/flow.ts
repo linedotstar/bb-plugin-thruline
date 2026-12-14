@@ -5,10 +5,11 @@
 // has none, and each has its own Build thread, reviews and pull request. All
 // the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { STAGE_TITLES, type ThreadState } from "./board";
+import { ROLE_TITLES, STAGE_TITLES, threadState, type Role, type ThreadState } from "./board";
 import type { githubCodeHost, PrComment, PullRequest } from "./codehost";
 import type { githubTracker, IssueData } from "./tracker";
 import type { createQueue, Approval } from "./queue";
+import { WAITING, createInterruptions, type Needs } from "./interruptions";
 import { createLead } from "./lead";
 import { asideError, createAside } from "./aside";
 import type { UnitThread } from "./cleanup";
@@ -57,6 +58,8 @@ interface ReviewRow {
   opened: number;
   /** Set when the design was clarified since, so a blocking review may be done again. */
   clarified: number;
+  /** Blocking verdicts cleared by reviewing the commit again. */
+  earlier_blocking: number;
   created_at: number;
 }
 
@@ -317,6 +320,22 @@ export const MIGRATIONS = [
     since INTEGER NOT NULL,
     PRIMARY KEY (repo, issue)
   )`,
+  // History for the stats (lib/interruptions.ts).
+  `CREATE TABLE interruptions (
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    parent TEXT,
+    category TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER
+  )`,
+  `CREATE TABLE approval_times (
+    repo TEXT NOT NULL,
+    issue TEXT NOT NULL,
+    at INTEGER NOT NULL
+  )`,
+  `ALTER TABLE reviews ADD COLUMN earlier_blocking INTEGER NOT NULL DEFAULT 0`,
 ];
 
 interface FlowDeps {
@@ -327,7 +346,7 @@ interface FlowDeps {
   current(repo: string): Promise<{ open: IssueData[]; pullRequests: Map<string, PullRequest> }>;
   db: ReturnType<BbPluginApi["storage"]["database"]>;
   projects(): Promise<Array<{ id: string; repo: string; hostId?: string }>>;
-  allThreads(): Promise<Array<{ id: string }>>;
+  allThreads(): Promise<Array<{ id: string; status: string; hasPendingInteraction?: boolean; updatedAt: number }>>;
   /** The issue and its sub-issues, and the threads of them that are not archived. */
   unitThreads(repo: string, issue: IssueData): Promise<{ ids: string[]; threads: UnitThread[] }>;
   /** Archives the threads of an issue just abandoned. Runs inside the card's chain. */
@@ -408,6 +427,7 @@ export function createFlow({
   const chains = new Map<string, Promise<unknown>>();
   const worktrees = createWorktrees(bb, db);
   const events = createEvents(db);
+  const interruptions = createInterruptions(db);
   const keyOf = (repo: string, id: string) => `${repo}#${id}`;
   const leadKey = (repo: string, id: string) => `${keyOf(repo, id)}:lead`;
 
@@ -784,6 +804,7 @@ export function createFlow({
       await guard?.(issue);
       lead.approveSubtasks(repo, issue);
       queue.approve(repo, id, projectId);
+      interruptions.approved(repo, id);
       errors.delete(keyOf(repo, id));
       changed();
       return tryStart(repo, id);
@@ -802,6 +823,7 @@ export function createFlow({
     guard?: (issue: IssueData) => Promise<void>,
   ): Promise<void> {
     await lead.approveSubtask(repo, parent, id, guard);
+    interruptions.approved(repo, id);
     await serial(repo, parent, async () => lead.tick(repo, await tracker.view(repo, parent)))
       .then(() => lead.flush())
       .catch((error) => bb.log.warn(`${keyOf(repo, parent)} not advanced yet: ${String(error)}`));
@@ -954,7 +976,8 @@ export function createFlow({
         db.transaction(() => {
           db.prepare(
             `UPDATE reviews SET verdict = NULL, findings = NULL, commented = 0, applied_at = NULL, counted = 0,
-               opened = 0, clarified = 0, created_at = ? WHERE repo = ? AND issue = ? AND sha = ?`,
+               opened = 0, clarified = 0, earlier_blocking = earlier_blocking + 1, created_at = ?
+             WHERE repo = ? AND issue = ? AND sha = ?`,
           ).run(Date.now(), repo, id, commit);
           lead.queueMessage(review.thread_id, rereviewMessage({ repo, id, parent }, commit));
         })();
@@ -1112,12 +1135,52 @@ export function createFlow({
     await follow(build, issue.title, pr);
   }
 
+  /**
+   * Records which units of the issues in Building or Your review need the user:
+   * what their cards and subtask rows say, and threads that are asking something.
+   */
+  async function recordInterruptions(repo: string, open: IssueData[], prs: Map<string, PullRequest>): Promise<void> {
+    const live = new Map(
+      (await allThreads()).map((thread) => [thread.id, { state: threadState(thread), updatedAt: thread.updatedAt }]),
+    );
+    const linked = db
+      .prepare("SELECT thread_id, issue, role FROM threads WHERE repo = ? AND issue IS NOT NULL AND tracked = 1")
+      .all(repo) as Array<{ thread_id: string; issue: string; role: Role }>;
+    const needs = (issue: string, parent: string | null, blocked: string | null): Needs => ({
+      issue,
+      parent,
+      reasons: [
+        ...(blocked ? [blocked] : []),
+        ...linked
+          .filter((row) => row.issue === issue && live.get(row.thread_id)?.state === "waiting")
+          .map((row) => `${ROLE_TITLES[row.role]} thread ${WAITING}`),
+      ],
+    });
+    const units: Needs[] = [];
+    for (const issue of open) {
+      const { id, parent, stage } = issue;
+      if (parent !== null || (stage !== "building" && stage !== "review")) continue;
+      // `open` may be from before the issue was set aside.
+      if (await aside.setAsideSince(repo, issue)) continue;
+      units.push(needs(id, null, cardBlocker(repo, issue, stage, prs.get(id), live)));
+      for (const sub of issue.subIssues.filter((sub) => sub.local && sub.state === "open")) {
+        units.push(needs(sub.id, id, lead.subtaskState(repo, id, sub, prs.get(sub.id), live).blocker));
+      }
+    }
+    interruptions.record(repo, units);
+  }
+
   /** The background check: GitHub has no events for plugins. */
   async function check(): Promise<void> {
     await lead.flush();
     const builds = db.prepare("SELECT * FROM builds").all() as BuildRow[];
     const leads = db.prepare("SELECT repo, issue FROM leads").all() as Array<{ repo: string; issue: string }>;
-    const repos = new Set([...[...builds, ...leads].map((row) => row.repo), ...queue.approvedRepos()]);
+    const repos = new Set([
+      ...[...builds, ...leads].map((row) => row.repo),
+      ...queue.approvedRepos(),
+      // So that a row closes even when nothing else is left of its issue.
+      ...interruptions.repos(),
+    ]);
     if (repos.size === 0) return;
     const known = new Set((await projects()).map((project) => project.repo));
     for (const repo of repos) {
@@ -1148,6 +1211,7 @@ export function createFlow({
         // All at once, so one slow or failing start holds back no other. After the
         // cards have moved, so an issue they unblocked starts now.
         await Promise.all(queue.approved(repo).map(({ issue }) => serial(repo, issue, () => tryStart(repo, issue))));
+        await recordInterruptions(repo, open, prs);
       } catch (error) {
         // Rate limits and outages: try again on the next run.
         bb.log.warn(`check of ${repo} failed: ${String(error)}`);

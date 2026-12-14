@@ -1,5 +1,6 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { categoryOf } from "../lib/interruptions";
 import { createThruline } from "../server";
 import { graphql, type GraphqlIssue } from "./graphql";
 
@@ -1925,6 +1926,11 @@ describe("reviewing the same commit again", () => {
     await w.cli("thr_design", "answer", "2", "One table");
     expect((await w.submit(2, 2)).stdout).toContain("being reviewed again");
     expect((await w.submit(2, 2)).stdout).toContain("being reviewed. Wait");
+    // The cleared verdict is still counted, once, on that commit alone.
+    expect(w.bb.storage.database().prepare("SELECT sha, earlier_blocking FROM reviews ORDER BY sha").all()).toEqual([
+      { sha: SHA(1), earlier_blocking: 0 },
+      { sha: SHA(2), earlier_blocking: 1 },
+    ]);
     expect(reread(w, reviewer)).toHaveLength(1);
     expect(w.reviews()).toHaveLength(2);
     await w.verdict(reviewer, "pass", SHA(2), 2);
@@ -2648,5 +2654,165 @@ describe("setting aside and resuming", () => {
     expect((await w.cli("thr_2", "submit", "2", "--commit", SHA(1))).stderr).toContain("#1 is set aside");
     expect(await bannerOf(w, "thr_2")).toMatchObject({ kind: "aside", issue: { id: "1" } });
     await expect(setAside(w, 2)).rejects.toThrow("sub-issue");
+  });
+});
+
+const interruptions = (w: ReturnType<typeof world>) =>
+  w.bb.storage.database().prepare("SELECT * FROM interruptions ORDER BY rowid").all() as Array<{
+    issue: string; parent: string | null; category: string; reason: string; started_at: number; ended_at: number | null;
+  }>;
+const asking = (w: ReturnType<typeof world>, threadId: string, waiting: boolean) => {
+  const index = w.threads.findIndex((t) => t.id === threadId);
+  w.threads[index] = { ...w.threads[index]!, hasPendingInteraction: waiting } as never;
+};
+
+describe("recording interruptions", () => {
+  it("opens a row for a blocker, updates its reason and closes it, across restarts", async () => {
+    const w = world();
+    await w.approve();
+    await w.submit(1);
+    const reviewer = w.threadOf("review")!;
+    await w.check();
+    expect(interruptions(w)).toEqual([]);
+
+    w.settle(reviewer, "error");
+    const opened = Date.now();
+    await w.check();
+    await w.check();
+    const row = { repo: "me/app", issue: "1", parent: null, category: "failed", started_at: opened, ended_at: null };
+    expect(interruptions(w)).toEqual([{ ...row, reason: "Review thread failed" }]);
+
+    vi.advanceTimersByTime(MINUTE);
+    w.threads.splice(w.threads.findIndex((t) => t.id === reviewer), 1);
+    const next = await restart(w);
+    const after = () => interruptions({ ...w, bb: next.bb });
+    expect(after()).toEqual([{ ...row, reason: "Review thread is gone" }]);
+
+    vi.advanceTimersByTime(MINUTE);
+    await next.harness.behavior.runCli(["submit", "1", "--commit", SHA(2)], { threadId: w.threadOf("build")! });
+    await next.harness.behavior.runSchedule("check");
+    expect(after()).toEqual([{ ...row, reason: "Review thread is gone", ended_at: Date.now() }]);
+  });
+
+  it("counts a thread that is asking you as a question, on its own unit", async () => {
+    const w = await building();
+    asking(w, w.builder, true);
+    await w.check();
+    expect(interruptions(w)).toMatchObject([
+      { issue: "2", parent: "1", category: "question", reason: "Build thread is waiting on you", ended_at: null },
+    ]);
+    asking(w, w.builder, false);
+    asking(w, w.lead(), true);
+    await w.check();
+    expect(interruptions(w)).toMatchObject([
+      { issue: "2", ended_at: Date.now() },
+      { issue: "1", parent: null, reason: "Lead thread is waiting on you", ended_at: null },
+    ]);
+  });
+
+  it("records a subtask's own blocker, and each category apart", async () => {
+    const w = await consulting();
+    await w.cli("thr_design", "escalate", "2", "Which did you mean?");
+    w.settle(w.builder);
+    asking(w, w.builder, true);
+    await w.check();
+    // The escalated question and the asking thread are one stretch of the same kind.
+    expect(interruptions(w)).toMatchObject([{ issue: "2", category: "question", reason: "Question for you" }]);
+    w.threads.splice(w.threads.findIndex((t) => t.id === w.lead()), 1);
+    await w.check();
+    expect(interruptions(w)).toMatchObject([
+      { issue: "2", category: "question", ended_at: null },
+      { issue: "1", category: "failed", reason: "Lead thread is gone", ended_at: null },
+    ]);
+  });
+
+  it("leaves a conversation about an issue in Talking alone", async () => {
+    const w = world("ready", 2);
+    await w.approve(1);
+    w.issues[1]!.labels = ["thruline:talking"];
+    await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
+    await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "2", role: "design" });
+    asking(w, "thr_design", true);
+    await w.check();
+    expect(interruptions(w)).toEqual([]);
+  });
+
+  it.each([
+    ["is closed", (issue: FakeIssue) => Object.assign(issue, { state: "CLOSED", stateReason: "COMPLETED" })],
+    ["leaves Building", (issue: FakeIssue) => Object.assign(issue, { labels: ["thruline:ready"] })],
+  ])("closes the row when the issue %s", async (_, change) => {
+    const w = world();
+    await w.approve();
+    asking(w, w.threadOf("build")!, true);
+    await w.check();
+    vi.advanceTimersByTime(MINUTE);
+    change(w.issue);
+    await w.check();
+    expect(interruptions(w)).toMatchObject([{ ended_at: Date.now() }]);
+  });
+
+  it("closes the row when the issue is set aside", async () => {
+    const w = world();
+    await w.approve();
+    asking(w, w.threadOf("build")!, true);
+    await w.check();
+    vi.advanceTimersByTime(MINUTE);
+    // The fake bb has no queue or stop, so the thread stays as it was.
+    await w.harness.behavior.callRpc("setAside", { repo: "me/app", id: "1" });
+    await w.check();
+    expect(interruptions(w)).toMatchObject([{ ended_at: Date.now() }]);
+  });
+
+  it("leaves rows as they are while the repository cannot be read", async () => {
+    const w = world();
+    await w.approve();
+    asking(w, w.threadOf("build")!, true);
+    await w.check();
+    asking(w, w.threadOf("build")!, false);
+    w.gh.down = true;
+    await w.check();
+    expect(interruptions(w)).toMatchObject([{ ended_at: null }]);
+    w.gh.down = false;
+    await w.check();
+    expect(interruptions(w)).toMatchObject([{ ended_at: Date.now() }]);
+  });
+
+  it.each([
+    ["Question for you", "question"],
+    ["Design answer stalled", "stalled"],
+    ["Push stalled", "stalled"],
+    ["Comments not answered", "stalled"],
+    ["Design thread failed", "failed"],
+    ["Lead thread is gone", "failed"],
+    ["3 blocking reviews", "loop"],
+    ["Checks failed on 3 commits", "loop"],
+    ["Bot comments after 2 rounds", "loop"],
+    ["Fork PR, not reviewed", "other"],
+    ["Automation failed, retrying", "other"],
+    ["#3 closed as not planned", "other"],
+  ])("files %j as %s", (reason, category) => {
+    expect(categoryOf(reason)).toBe(category);
+  });
+});
+
+describe("recording approvals", () => {
+  const approvals = (w: ReturnType<typeof world>) =>
+    w.bb.storage.database().prepare("SELECT issue, at FROM approval_times ORDER BY rowid").all();
+
+  it("keeps when you approved an issue and a subtask, once for a repeated click", async () => {
+    const w = await split(2);
+    await w.approve();
+    const first = Date.now();
+    vi.advanceTimersByTime(MINUTE);
+    await w.approve();
+    w.issues.push({ number: 3, state: "OPEN", labels: [], parent: 1 });
+    await w.harness.behavior.callRpc("approveSubtask", { repo: "me/app", parent: "1", id: "3" });
+    expect(approvals(w)).toEqual([{ issue: "1", at: first }, { issue: "3", at: Date.now() }]);
+  });
+
+  it("records nothing for an approval that is refused", async () => {
+    const w = world("talking");
+    await expect(w.approve()).rejects.toThrow("not in Ready");
+    expect(approvals(w)).toEqual([]);
   });
 });
