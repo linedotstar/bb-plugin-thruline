@@ -74,6 +74,9 @@ function retype(table: string, columns: string): string {
   ALTER TABLE ${table}_retyped RENAME TO ${table}`;
 }
 
+/** The place of `CREATE TABLE interruptions`; statements are only ever appended. */
+const INTERRUPTIONS_MIGRATION = 45;
+
 export const MIGRATIONS = [
   `CREATE TABLE builds (
     repo TEXT NOT NULL,
@@ -338,10 +341,10 @@ export const MIGRATIONS = [
     at INTEGER NOT NULL
   )`,
   `ALTER TABLE reviews ADD COLUMN earlier_blocking INTEGER NOT NULL DEFAULT 0`,
-  // Since when interruptions are recorded: the oldest row from before this table, or else now.
+  // Since when interruptions are recorded: when the migration creating their table ran, which the
+  // plugin SDK notes by its place among all the statements, the two in server.ts before these included.
   `CREATE TABLE recording (since INTEGER NOT NULL)`,
-  `INSERT INTO recording SELECT COALESCE(MIN(at), CAST(strftime('%s', 'now') AS INTEGER) * 1000)
-   FROM (SELECT started_at AS at FROM interruptions UNION ALL SELECT at FROM approval_times)`,
+  `INSERT INTO recording SELECT applied_at FROM _bb_migrations WHERE id = ${INTERRUPTIONS_MIGRATION}`,
 ];
 
 /** Every review of the repository's units, in the order their commits were first handed over. */

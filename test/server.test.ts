@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardStatus } from "../lib/board";
@@ -5,6 +6,8 @@ import { NO_PROJECT, projectGroups, rowOf } from "../lib/list";
 import { repoFromRemote, type PullRequest } from "../lib/codehost";
 import { isIssueId, parseIssueId, stageOf } from "../lib/tracker";
 import { createThruline } from "../server";
+import { MIGRATIONS } from "../lib/flow";
+import { createInterruptions } from "../lib/interruptions";
 import { graphql } from "./graphql";
 
 interface FakeIssue {
@@ -570,6 +573,21 @@ describe("reading GitHub from the store", () => {
 });
 
 describe("stats", () => {
+  it("takes the start of recording interruptions from when their table was made", () => {
+    const { bb } = createFakePluginHost({ pluginId: "thruline" });
+    createThruline(fakeGh().run, () => {})(bb);
+    const db = bb.storage.database();
+    const rows = db.prepare("SELECT id, statement_hash AS hash FROM _bb_migrations").all() as
+      Array<{ id: number; hash: string }>;
+    const created = MIGRATIONS.find((statement) => statement.startsWith("CREATE TABLE interruptions"))!;
+    const { id } = rows.find((row) => row.hash === createHash("sha256").update(created).digest("hex"))!;
+    // As on an install that has recorded since long before this version, with nothing recorded yet.
+    db.prepare("UPDATE _bb_migrations SET applied_at = 1234 WHERE id = ?").run(id);
+    db.prepare("DELETE FROM recording").run();
+    db.exec(MIGRATIONS.at(-1)!);
+    expect(createInterruptions(db).since()).toBe(1234);
+  });
+
   it("reads completed issues, their history and their pull requests' lines", async () => {
     const now = new Date().toISOString();
     const gh = fakeGh();
