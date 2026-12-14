@@ -932,7 +932,7 @@ function ListPage({ subPath }: { subPath: string }) {
 /** The list, or the stats of the project its path names. */
 function Panel({ subPath }: { subPath: string }) {
   return subPath.startsWith(STATS_PATH)
-    ? <StatsPage projectId={subPath.slice(STATS_PATH.length)} />
+    ? <StatsPage projectId={decodeURIComponent(subPath.slice(STATS_PATH.length))} />
     : <ListPage subPath={subPath} />;
 }
 
