@@ -39,7 +39,8 @@ const pull = (number: number, closes: number[], mergedAt: number): MergedPull =>
   number, issues: closes.map(String), createdAt: mergedAt - HOUR, mergedAt,
 });
 const input = (issues: IssueData[], patch: Partial<StatsInput> = {}): StatsInput => ({
-  issues, histories: new Map(), approvals: new Map(), pulls: [], lines: new Map(), ...patch,
+  issues, histories: new Map(), approvals: new Map(), pulls: [], lines: new Map(),
+  reviews: [], events: [], interruptions: [], recordedSince: 0, ...patch,
 });
 
 describe("time in each phase", () => {
@@ -162,6 +163,75 @@ describe("stats", () => {
     expect(found.phases[1]!.phases[3]).toEqual({ phase: "building", share: 0.4, median: 4 * HOUR });
     expect(found.phases[2]!.phases[3]).toEqual({ phase: "building", share: null, median: null });
     expect(found.issues[0]).toMatchObject({ cycle: 10 * HOUR, waiting: 5 * HOUR });
+  });
+
+  const review = (unit: number, verdict: string | null, earlierBlocking = 0) =>
+    ({ unit: String(unit), verdict, earlierBlocking });
+
+  it("takes rounds and the first pass from each unit's reviews", () => {
+    const split = issue(1, at(19), { subIssues: [sub(2), sub(3, { size: "L" }), sub(4)] });
+    const found = statsOf("7", now, input([split, issue(5, at(19)), issue(6, at(19)), issue(7, at(8))], {
+      reviews: [
+        review(2, "pass"),
+        review(3, "blocking"), review(3, "pass"),
+        // No verdict yet, so no recorded review.
+        review(4, null),
+        // Blocked once, then passed when the same commit was reviewed again.
+        review(5, "pass", 1),
+        // The first one never got a verdict.
+        review(6, null), review(6, "pass"),
+        review(7, "blocking"),
+      ],
+    }));
+    expect(found.rework).toMatchObject({ units: 4, unreviewed: 1, firstPass: 2 });
+    expect(found.rework.rounds.map(({ group, count, median }) => [group, count, median]))
+      .toEqual([["all", 4, null], ["S", 2, null], ["M", 1, null], ["L", 1, null]]);
+    expect(found.previousRework).toMatchObject({ units: 1, firstPass: 0 });
+    expect(found.issues.map(({ id, rounds, unreviewed }) => [id, rounds, unreviewed]))
+      .toEqual([["1", 3, 1], ["5", 2, 0], ["6", 1, 0]]);
+
+    const five = Array.from({ length: 5 }, (_, i) => issue(i + 1, at(19)));
+    const enough = statsOf("7", now, input(five, {
+      reviews: five.flatMap(({ id }) => Number(id) > 3 ? [review(Number(id), "pass")]
+        : [review(Number(id), "blocking"), review(Number(id), "pass")]),
+    }));
+    expect(enough.rework.rounds[0]).toEqual({ group: "all", count: 5, median: 2 });
+  });
+
+  it("counts conflicts, failed checks and comments of the completed issues' pull requests", () => {
+    const event = (unit: number, key: string, pr: number | null = null) => ({ unit: String(unit), key, pr });
+    const found = statsOf("7", now, input([issue(1, at(19)), issue(2, at(19)), issue(3, null)], {
+      pulls: [pull(10, [1], at(18)), pull(11, [2], at(18)), pull(12, [3], at(18))],
+      events: [
+        event(1, "conflict:a"), event(1, "conflict:b"), event(1, "checks:a"), event(2, "checks:c"),
+        event(1, "comment:5", 10), event(1, "comment:6", 10), event(1, "own:7"),
+        event(3, "conflict:d"), event(3, "comment:8", 12),
+      ],
+    }));
+    expect(found.rework).toMatchObject({ pulls: 2, conflicted: 1, failedChecks: 2, comments: 2 });
+  });
+
+  it("sums interruptions by cause, leaving out issues completed before they were recorded", () => {
+    const stop = (id: number, parent: number | null, category: "question" | "stalled", hours: number | null) => ({
+      issue: String(id), parent: parent === null ? null : String(parent), category,
+      startedAt: at(18), endedAt: hours === null ? null : at(18, hours),
+    });
+    const split = issue(1, at(19), { subIssues: [sub(2)] });
+    const found = statsOf("7", now, input([split, issue(3, at(19)), issue(4, at(15))], {
+      recordedSince: at(16),
+      interruptions: [
+        stop(1, null, "question", 1), stop(2, 1, "question", 2), stop(2, 1, "stalled", 3),
+        // A sub-issue elsewhere numbered like the issue here.
+        stop(3, 9, "stalled", 4), stop(4, null, "stalled", 5),
+      ],
+    }));
+    expect(found.interruptions).toMatchObject({ issues: 2, before: 1, total: 3, uninterrupted: 1 });
+    expect(found.interruptions.categories.slice(0, 3)).toEqual([
+      { category: "question", count: 2, time: 3 * HOUR },
+      { category: "stalled", count: 1, time: 3 * HOUR },
+      { category: "failed", count: 0, time: 0 },
+    ]);
+    expect(found.issues.map((row) => [row.id, row.interruptions])).toEqual([["1", 3], ["3", 0], ["4", null]]);
   });
 
   it("writes durations", () => {

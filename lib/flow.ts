@@ -11,6 +11,7 @@ import type { githubTracker, IssueData } from "./tracker";
 import { sizeCommand, unitsOf } from "./sizes";
 import type { createQueue, Approval } from "./queue";
 import { WAITING, createInterruptions, type Needs } from "./interruptions";
+import type { ReviewRecord } from "./stats";
 import { createLead } from "./lead";
 import { asideError, createAside } from "./aside";
 import type { UnitThread } from "./cleanup";
@@ -72,6 +73,9 @@ function retype(table: string, columns: string): string {
   DROP TABLE ${table};
   ALTER TABLE ${table}_retyped RENAME TO ${table}`;
 }
+
+/** The place of `CREATE TABLE interruptions`; statements are only ever appended. */
+const INTERRUPTIONS_MIGRATION = 45;
 
 export const MIGRATIONS = [
   `CREATE TABLE builds (
@@ -337,7 +341,18 @@ export const MIGRATIONS = [
     at INTEGER NOT NULL
   )`,
   `ALTER TABLE reviews ADD COLUMN earlier_blocking INTEGER NOT NULL DEFAULT 0`,
+  // Since when interruptions are recorded: when the migration creating their table ran, which the
+  // plugin SDK notes by its place among all the statements, the two in server.ts before these included.
+  `CREATE TABLE recording (since INTEGER NOT NULL)`,
+  `INSERT INTO recording SELECT applied_at FROM _bb_migrations WHERE id = ${INTERRUPTIONS_MIGRATION}`,
 ];
+
+/** Every review of the repository's units, in the order their commits were first handed over. */
+export function reviewRecords(db: ReturnType<BbPluginApi["storage"]["database"]>, repo: string): ReviewRecord[] {
+  return db.prepare(
+    "SELECT issue AS unit, verdict, earlier_blocking AS earlierBlocking FROM reviews WHERE repo = ? ORDER BY rowid",
+  ).all(repo) as ReviewRecord[];
+}
 
 interface FlowDeps {
   bb: BbPluginApi;

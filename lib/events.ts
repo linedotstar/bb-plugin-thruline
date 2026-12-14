@@ -4,6 +4,7 @@
 // decides when it may be.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Check, PrComment, PullRequest } from "./codehost";
+import type { EventRecord } from "./stats";
 
 /** Failing checks are sent for this many heads in a row; the next one needs the user. */
 export const MAX_FAILING_HEADS = 2;
@@ -165,8 +166,12 @@ export function createEvents(db: ReturnType<BbPluginApi["storage"]["database"]>)
     return sent.some(({ kind }) => kind === "checks") ? "Checks still failing" : "Comments not answered";
   }
 
+  /** What was recorded about the repository's pull requests, for the stats. */
+  const history = (repo: string): EventRecord[] =>
+    db.prepare("SELECT issue AS unit, key, pr FROM events WHERE repo = ?").all(repo) as EventRecord[];
+
   return {
-    unrecorded, failingHeads, record, reset, approved, unsent, botsCapped, holdBots, botsHeld, recordComments,
+    history, unrecorded, failingHeads, record, reset, approved, unsent, botsCapped, holdBots, botsHeld, recordComments,
     sentComment, answered, blocker,
   };
 }

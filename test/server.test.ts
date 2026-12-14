@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardStatus } from "../lib/board";
@@ -5,6 +6,8 @@ import { NO_PROJECT, projectGroups, rowOf } from "../lib/list";
 import { repoFromRemote, type PullRequest } from "../lib/codehost";
 import { isIssueId, parseIssueId, stageOf } from "../lib/tracker";
 import { createThruline } from "../server";
+import { MIGRATIONS } from "../lib/flow";
+import { createInterruptions } from "../lib/interruptions";
 import { graphql } from "./graphql";
 
 interface FakeIssue {
@@ -570,6 +573,21 @@ describe("reading GitHub from the store", () => {
 });
 
 describe("stats", () => {
+  it("takes the start of recording interruptions from when their table was made", () => {
+    const { bb } = createFakePluginHost({ pluginId: "thruline" });
+    createThruline(fakeGh().run, () => {})(bb);
+    const db = bb.storage.database();
+    const rows = db.prepare("SELECT id, statement_hash AS hash FROM _bb_migrations").all() as
+      Array<{ id: number; hash: string }>;
+    const created = MIGRATIONS.find((statement) => statement.startsWith("CREATE TABLE interruptions"))!;
+    const { id } = rows.find((row) => row.hash === createHash("sha256").update(created).digest("hex"))!;
+    // As on an install that has recorded since long before this version, with nothing recorded yet.
+    db.prepare("UPDATE _bb_migrations SET applied_at = 1234 WHERE id = ?").run(id);
+    db.prepare("DELETE FROM recording").run();
+    db.exec(MIGRATIONS.at(-1)!);
+    expect(createInterruptions(db).since()).toBe(1234);
+  });
+
   it("reads completed issues, their history and their pull requests' lines", async () => {
     const now = new Date().toISOString();
     const gh = fakeGh();
@@ -597,7 +615,17 @@ describe("stats", () => {
       sdk: { projects: { list: async () => [project] as never } },
     });
     createThruline(run, () => {})(bb);
+    const db = bb.storage.database();
+    db.prepare("INSERT INTO reviews (repo, issue, sha, thread_id, verdict, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("me/app", "1", "a".repeat(40), "thr_r", "pass", 0);
+    db.prepare("INSERT INTO events (repo, issue, key, pr) VALUES (?, ?, ?, ?)").run("me/app", "1", "comment:5", 9);
+    db.prepare("INSERT INTO interruptions (repo, issue, category, reason, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("me/app", "1", "question", "?", 0, 60_000);
+    // The issue closed before the database was made.
+    db.prepare("UPDATE recording SET since = 0").run();
     const found = await harness.behavior.callRpc("stats", { projectId: "proj_1", window: "7" }) as any;
+    expect(found.rework).toMatchObject({ units: 1, firstPass: 1, pulls: 1, comments: 1 });
+    expect(found.interruptions).toMatchObject({ issues: 1, total: 1 });
     expect(found).toMatchObject({ repo: "me/app", more: false, totals: { issues: 1, pulls: 1, points: 2 } });
     expect(found.issues).toMatchObject([{ id: "1", size: "M", added: 12, removed: 3 }]);
     expect(found.issues[0].cycle).toBeGreaterThan(3_500_000);
