@@ -1,6 +1,6 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
-import { issueCosts, type CostRole, type LinkedThread } from "../lib/cost";
+import { issueCosts, issueTokens, type CostRole, type LinkedThread, type UsageCache } from "../lib/cost";
 import { costChip } from "../lib/list";
 import { createThruline } from "../server";
 import { graphql } from "./graphql";
@@ -8,11 +8,20 @@ import { graphql } from "./graphql";
 type Spend = { cost?: number; familyCost?: number; estimated?: boolean };
 
 /** Burn and the descendant listing, over a table of what threads cost. */
-function fakeSdk(spend: Record<string, Spend>, children: Record<string, string[]> = {}) {
-  const calls: { costs: string[][]; descendants: Array<Record<string, unknown>> } = { costs: [], descendants: [] };
+function fakeSdk(spend: Record<string, Spend>, children: Record<string, string[]> = {}, reports: Record<string, object> = {}) {
+  const calls: { costs: string[][]; descendants: Array<Record<string, unknown>>; usage: string[] } =
+    { costs: [], descendants: [], usage: [] };
   const plugins = {
-    callRpc: async ({ pluginId, method, input }: { pluginId: string; method: string; input: { threadIds: string[] } }) => {
-      expect([pluginId, method]).toEqual(["burn", "costs"]);
+    callRpc: async ({ pluginId, method, input }: {
+      pluginId: string; method: string; input: { threadIds: string[]; threadId: string };
+    }) => {
+      expect(pluginId).toBe("burn");
+      if (method === "usage") {
+        calls.usage.push(input.threadId);
+        if (reports[input.threadId] instanceof Error) throw reports[input.threadId];
+        return { report: reports[input.threadId] ?? null };
+      }
+      expect(method).toBe("costs");
       expect(input.threadIds.length).toBeLessThanOrEqual(200);
       calls.costs.push(input.threadIds);
       return {
@@ -111,6 +120,53 @@ describe("issue costs", () => {
   });
 });
 
+const report = (input: number, model: string, running = false) => ({
+  running,
+  tokens: { input, output: 2 * input, cacheRead: 3 * input, cacheWrite: 4 * input },
+  byModel: [{ key: model, cost: input }],
+});
+
+describe("issue tokens", () => {
+  const issues = [{ id: "1", subIssueIds: ["2"], done: "then" }];
+  const read = (fake: ReturnType<typeof fakeSdk>, linked: LinkedThread[], cache: UsageCache = new Map(), of = issues) =>
+    issueTokens(of, linked, {
+      plugins: fake.plugins,
+      threads: { experimental_listDescendants: fake.experimental_listDescendants },
+    } as never, cache);
+
+  it("adds up each role's threads and those below them, each once", async () => {
+    const fake = fakeSdk(
+      {},
+      { design: ["helper", "build", "deeper"], build: ["deeper"] },
+      { design: report(1, "a"), helper: report(10, "b"), build: report(100, "c"), deeper: report(1000, "c") },
+    );
+    const found = await read(fake, [link("design", "1", "design"), link("build", "2", "build"), link("other", "7", "lead")]);
+    expect(found).toEqual({
+      threads: 4,
+      unread: 0,
+      roles: [
+        { role: "design", input: 11, output: 22, cacheRead: 33, cacheWrite: 44, model: "b", issues: ["1"] },
+        { role: "build", input: 1100, output: 2200, cacheRead: 3300, cacheWrite: 4400, model: "c", issues: ["1"] },
+      ],
+    });
+    expect(fake.calls.usage.sort()).toEqual(["build", "deeper", "design", "helper"]);
+  });
+
+  it("counts the threads with no figures, and keeps only what will not change", async () => {
+    const fake = fakeSdk({}, {}, { a: report(1, "m"), b: report(1, "m", true), c: new Error("gone") });
+    const linked = [link("a", "1", "build"), link("b", "1", "build"), link("c", "1", "build"), link("d", "1", "build")];
+    const cache: UsageCache = new Map();
+    expect(await read(fake, linked, cache)).toMatchObject({ threads: 4, unread: 2, roles: [{ input: 2 }] });
+    fake.calls.usage.length = 0;
+    await read(fake, linked, cache);
+    expect(fake.calls.usage.sort()).toEqual(["b", "c", "d"]);
+    // Reopened and completed again, it may have spent more.
+    fake.calls.usage.length = 0;
+    await read(fake, linked, cache, [{ ...issues[0]!, done: "later" }]);
+    expect(fake.calls.usage).toContain("a");
+  });
+});
+
 describe("the costs call", () => {
   async function setup(burn: ReturnType<typeof fakeSdk> | null) {
     const project = { id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git" };
@@ -155,5 +211,51 @@ describe("the costs call", () => {
     const call = await setup(null);
     expect(await call("costs", { projectId: "proj_1" })).toEqual({ repo: "me/app", costs: [] });
     expect((await call("board", { projectId: "proj_1" })).cards).toMatchObject([{ id: "1" }]);
+  });
+});
+
+describe("the stats costs call", () => {
+  async function setup(burn: ReturnType<typeof fakeSdk> | null) {
+    const project = { id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git" };
+    const closedAt = new Date().toISOString();
+    const issue = {
+      number: 1, title: "Dark mode", state: "CLOSED" as const, stateReason: "COMPLETED", closedAt,
+      labels: ["thruline:building", "size:M"], comments: [] as string[], body: "",
+    };
+    const gh = async (args: string[]) => {
+      const closed = args.some((arg) => arg.startsWith("query=") && arg.includes("states: [CLOSED]"));
+      return args[0] === "api" ? graphql(args, closed ? [issue] : []) : "[]";
+    };
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "thruline",
+      sdk: {
+        projects: { list: async () => [project] as never },
+        ...(burn && {
+          threads: { experimental_listDescendants: burn.experimental_listDescendants as never },
+          plugins: { callRpc: burn.plugins.callRpc as never },
+        }),
+      },
+    });
+    createThruline(gh, () => {})(bb);
+    bb.storage.database().prepare(
+      "INSERT INTO threads (thread_id, project_id, repo, issue, role, tracked, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("thr_1", "proj_1", "me/app", "1", "design", 1, 0);
+    return () => harness.behavior.callRpc("statsCosts", { projectId: "proj_1", window: "7" });
+  }
+
+  it("reads the cost and tokens of completed issues", async () => {
+    const call = await setup(fakeSdk({ thr_1: { familyCost: 1.5 } }, {}, { thr_1: report(5, "m") }));
+    expect(await call()).toMatchObject({
+      costs: {
+        total: 1.5, perPoint: 0.75, completed: 1, unpriced: 0, threads: 1, unread: 0,
+        roles: [{ role: "design", total: 1.5 }],
+        tokens: [{ role: "design", input: 5, model: "m", units: 1 }],
+      },
+    });
+  });
+
+  it("has none without Burn", async () => {
+    const call = await setup(null);
+    expect(await call()).toEqual({ costs: null });
   });
 });

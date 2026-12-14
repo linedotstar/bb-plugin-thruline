@@ -98,11 +98,25 @@ says when there are more.
   cause, interruptions per completed issue and the share of issues with none, those of sub-issues included.
   The page says since when they are recorded; issues completed before are left out. One shorter than a minute
   can be missed.
+- **Cost**, with [Burn](https://github.com/kalindudc/burn) only: the median cost per completed issue and per
+  unit of each size, the cost per point of the issues with every unit sized, the split by role, and per role
+  the input, output, cache read and cache write tokens, the cache hit rate (cache read over input, cache read
+  and cache write) and the model with the most cost. Velocity then also shows the cost of what was completed,
+  on the day it was completed, not the day it was spent. It loads after the rest of the page. Threads are
+  counted with all their descendants, and the page says how many had no token figures. A deleted thread's
+  cost and tokens are gone, and Burn reports on a best-effort basis. Without Burn, or with nothing spent,
+  none of this is shown.
 - **Issues**: a sortable table with each one's size or points, completion date, cycle time, time waiting on
-  you (waiting for approval and in Your review), review rounds, interruptions and lines added and removed by
-  its merged pull requests.
+  you (waiting for approval and in Your review), review rounds, interruptions, lines added and removed by
+  its merged pull requests, cost and cost per point.
 
-A median of fewer than 5 issues is not shown. What cannot be told shows as "—", never as zero.
+Above the figures, up to three **callouts** name what to look at, by these rules in this order: waiting for
+approval and Your review is over 40% of cycle time; under 60% of units passed their first review; a unit took
+3 or more review rounds; an issue cost over twice the median per point; a role's cache hit rate is under 50%;
+over 25% of pull requests had a merge conflict; the most common interruption, when there were 3 or more. A
+share or median needs at least 5 units behind it.
+
+A median of fewer than 5 issues or units is not shown. What cannot be told shows as "—", never as zero.
 
 ## Setting an issue aside
 
@@ -447,7 +461,7 @@ Thread roles are covered by tests against a fake bb and a fake `gh`, and have no
 - Cleaning up on a live bb: archiving through `bb.sdk.threads.archive`, bb removing the worktree,
   that the primary host is the machine the plugin's `git` runs on, deleting a real merged branch, and
   the **Archive** buttons in the app.
-- Costs against a live Burn, and the cost chip in the app.
+- Costs and tokens against a live Burn, and the cost chip in the app.
 - Setting aside on a live bb: stopping threads, taking back queued messages and resuming. How bb holds
   queued messages after a stop was read in its code, not observed.
 - Abandoning on a live repository and bb: closing pull requests and issues, and the confirmation dialog in

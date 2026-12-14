@@ -2,6 +2,7 @@
 // approval times. Pure: nothing here reads anything.
 import { SIZES, type OpenStage, type Size } from "./board";
 import type { MergedPull } from "./codehost";
+import type { CostRole, IssueCost, RoleTokens, Tokens } from "./cost";
 import type { Category } from "./interruptions";
 import type { HistoryEvent, IssueData } from "./tracker";
 
@@ -28,6 +29,9 @@ export const CATEGORY_TITLES: Record<Category, string> = {
 };
 
 export const POINTS: Record<Size, number> = { S: 1, M: 2, L: 4 };
+export const ROLE_NAMES: Record<CostRole, string> = { lead: "Lead", design: "Design", build: "Build", review: "Review" };
+/** As `COST_ROLES`, which the page must not import with all that reads Burn. */
+const COST_ORDER = Object.keys(ROLE_NAMES) as CostRole[];
 /** Closed issues read for the stats. */
 export const CLOSED_LIMIT = 500;
 /** A median of fewer than this many says too little to show. */
@@ -72,9 +76,10 @@ export const isCompleted = (issue: IssueData): boolean => counts(issue) && issue
 export const closedSince = (issue: IssueData, start: number | null): boolean => start === null || closedAt(issue) >= start;
 
 /** What gets one pull request: each sub-issue built here, or else the issue itself. */
-export function doneUnits(issue: IssueData): Array<{ id: string; size: Size | null }> {
-  if (issue.subIssues.length === 0) return [{ id: issue.id, size: issue.size }];
-  return issue.subIssues.filter((sub) => sub.local && sub.state !== "dropped").map(({ id, size }) => ({ id, size }));
+export function doneUnits(issue: IssueData): Array<{ id: string; size: Size | null; url: string }> {
+  if (issue.subIssues.length === 0) return [{ id: issue.id, size: issue.size, url: issue.url }];
+  return issue.subIssues.filter((sub) => sub.local && sub.state !== "dropped")
+    .map(({ id, size, url }) => ({ id, size, url }));
 }
 
 /**
@@ -163,6 +168,8 @@ export interface StatsIssue {
   points: number | null;
   /** Units with no size, which add no points. */
   unsized: number;
+  /** What got, or would have got, a pull request of its own. */
+  units: number;
   completedAt: number;
   cycle: number | null;
   /** Time waiting for approval and in Your review. */
@@ -185,6 +192,8 @@ export interface Rework {
   firstPass: number;
   /** The median is null below the sample. */
   rounds: Array<{ group: "all" | Size; count: number; median: number | null }>;
+  /** The unit with the most review rounds; null when none has a recorded review. */
+  mostRounds: { unit: string; url: string; rounds: number } | null;
   /** Merged pull requests of the completed issues, and what happened on them. */
   pulls: number;
   conflicted: number;
@@ -290,17 +299,24 @@ export function pullsOf(issue: IssueData, pulls: MergedPull[]): MergedPull[] {
 }
 
 interface UnitReviews {
+  unit: string;
+  url: string;
   size: Size | null;
   rounds: number;
   firstPass: boolean;
 }
 
 /** Null when the unit has no recorded review. */
-function reviewsOf({ id, size }: { id: string; size: Size | null }, reviews: ReviewRecord[]): UnitReviews | null {
+function reviewsOf(
+  { id, size, url }: { id: string; size: Size | null; url: string },
+  reviews: ReviewRecord[],
+): UnitReviews | null {
   const reviewed = reviews.filter((review) => review.unit === id && (review.verdict !== null || review.earlierBlocking > 0));
   const first = reviewed[0];
   if (!first) return null;
   return {
+    unit: id,
+    url,
     size,
     rounds: reviewed.reduce((total, review) => total + review.earlierBlocking + (review.verdict === null ? 0 : 1), 0),
     firstPass: first.earlierBlocking === 0 && first.verdict === "pass",
@@ -339,6 +355,7 @@ function rowOf(issue: IssueData, input: StatsInput): Row {
     split,
     points: sized.length ? sized.reduce((total, points) => total + points, 0) : null,
     unsized: units.length - sized.length,
+    units: units.length,
     completedAt: closedAt(issue),
     cycle,
     waiting: phases && phases.approval + phases.review,
@@ -371,6 +388,8 @@ function reworkOf(rows: Row[], events: EventRecord[]): Rework {
       const rounds = units.filter((unit) => group === "all" || unit.size === group).map((unit) => unit.rounds);
       return { group, count: rounds.length, median: sampled(rounds) };
     }),
+    mostRounds: units.reduce<Rework["mostRounds"]>((most, { unit, url, rounds }) =>
+      most && most.rounds >= rounds ? most : { unit, url, rounds }, null),
     pulls: pulls.size,
     // A conflict or failed check is recorded for the unit, not the pull request.
     conflicted: having("conflict:"),
@@ -507,4 +526,192 @@ export function duration(ms: number): string {
   if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
   const hours = Math.round(minutes / 60);
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+export interface CostFigures {
+  /** Of the completed issues with a cost; null when none has one. */
+  total: number | null;
+  /** Null below the sample. */
+  medianPerIssue: number | null;
+  /** Cost over points of the issues with a cost and every unit sized; null when there is none. */
+  perPoint: number | null;
+  /** Some of the cost is a list-price estimate. */
+  estimated: boolean;
+}
+
+export interface CostStats extends CostFigures {
+  previous: CostFigures | null;
+  /** Completed issues, and those of them with no cost. */
+  completed: number;
+  unpriced: number;
+  /** Issues behind `perPoint`. */
+  pointed: number;
+  /** Of the cost per point of each of those; null below the sample. */
+  medianPerPoint: number | null;
+  /** Units with a cost, by size. */
+  bySize: Array<{ size: Size; count: number; median: number | null }>;
+  roles: Array<{ role: CostRole; total: number }>;
+  /** Completed issues with a cost, newest first. */
+  issues: Array<{ id: string; url: string; completedAt: number; cost: number; estimated: boolean; perPoint: number | null }>;
+  /** `units` is how many are behind the role's figures. */
+  tokens: Array<Omit<RoleTokens, "issues"> & { units: number }>;
+  /** Threads asked about their tokens, and those with no figures. */
+  threads: number;
+  unread: number;
+}
+
+export interface CostInput {
+  /** The board's issues, open and closed. */
+  issues: IssueData[];
+  /** Of the completed issues and of the sub-issues of the split ones, by ID. */
+  costs: IssueCost[];
+  /** Of the threads of the issues completed in the current window. */
+  tokens: Tokens;
+}
+
+export function costStatsOf(window: StatsWindow, now: number, input: CostInput): CostStats {
+  const { start, previousStart } = periodOf(window, now);
+  const costs = new Map(input.costs.map((cost) => [cost.id, cost]));
+
+  const of = (from: number | null, to: number) => {
+    const completed = input.issues.filter((issue) =>
+      isCompleted(issue) && (from === null || closedAt(issue) >= from) && closedAt(issue) < to);
+    const priced = completed.flatMap((issue) => {
+      const cost = costs.get(issue.id);
+      if (!cost) return [];
+      const units = doneUnits(issue);
+      // An unsized unit would make the issue look dear per point.
+      const points = units.length && units.every((unit) => unit.size)
+        ? units.reduce((total, unit) => total + POINTS[unit.size!], 0)
+        : null;
+      return [{ issue, cost, points }];
+    });
+    const sum = (rows: typeof priced) => rows.reduce((total, row) => total + row.cost.total, 0);
+    const pointed = priced.filter((row) => row.points !== null);
+    const points = pointed.reduce((total, row) => total + row.points!, 0);
+    const figures: CostFigures = {
+      total: priced.length ? sum(priced) : null,
+      medianPerIssue: sampled(priced.map((row) => row.cost.total)),
+      perPoint: points ? sum(pointed) / points : null,
+      estimated: priced.some((row) => row.cost.estimated),
+    };
+    return { completed, priced, pointed, figures };
+  };
+
+  const current = of(start, Infinity);
+  const units = current.completed.flatMap(doneUnits);
+  const roles = new Map<CostRole, number>();
+  for (const { cost } of current.priced) {
+    for (const { role, total } of cost.roles) roles.set(role, (roles.get(role) ?? 0) + total);
+  }
+  return {
+    ...current.figures,
+    previous: start === null ? null : of(previousStart, start).figures,
+    completed: current.completed.length,
+    unpriced: current.completed.length - current.priced.length,
+    pointed: current.pointed.length,
+    medianPerPoint: sampled(current.pointed.map((row) => row.cost.total / row.points!)),
+    bySize: SIZES.map((size) => {
+      const found = units.flatMap((unit) => unit.size === size ? costs.get(unit.id)?.total ?? [] : []);
+      return { size, count: found.length, median: sampled(found) };
+    }),
+    roles: COST_ORDER.flatMap((role) => roles.has(role) ? [{ role, total: roles.get(role)! }] : []),
+    issues: current.priced
+      .map(({ issue, cost, points }) => ({
+        id: issue.id,
+        url: issue.url,
+        completedAt: closedAt(issue),
+        cost: cost.total,
+        estimated: cost.estimated,
+        perPoint: points === null ? null : cost.total / points,
+      }))
+      .sort((a, b) => b.completedAt - a.completedAt),
+    tokens: input.tokens.roles.map(({ issues, ...role }) => ({
+      ...role,
+      units: current.completed.filter((issue) => issues.includes(issue.id))
+        .reduce((total, issue) => total + doneUnits(issue).length, 0),
+    })),
+    threads: input.tokens.threads,
+    unread: input.tokens.unread,
+  };
+}
+
+/** The cost of the issues completed in each bucket, in the order of the buckets. */
+export function costPerBucket(buckets: Bucket[], issues: CostStats["issues"]): number[] {
+  const found = buckets.map(() => 0);
+  for (const { completedAt, cost } of issues) {
+    // In order of time, so the last to have started by then.
+    const index = buckets.filter((bucket) => bucket.start <= completedAt).length - 1;
+    if (index >= 0) found[index]! += cost;
+  }
+  return found;
+}
+
+/** Cache reads over all that was read in; null when nothing was. */
+export function hitRate({ input, cacheRead, cacheWrite }: { input: number; cacheRead: number; cacheWrite: number }): number | null {
+  const read = input + cacheRead + cacheWrite;
+  return read ? cacheRead / read : null;
+}
+
+export interface Callout {
+  text: string;
+  /** The issue it is about, when there is one. */
+  issue: { id: string; url: string } | null;
+}
+
+const percentOf = (share: number): string => `${Math.round(share * 100)}%`;
+
+/** Up to three things worth a look, by fixed rules in order of priority. `costs` is null without Burn. */
+export function calloutsOf(stats: Stats, costs: CostStats | null): Callout[] {
+  const found: Callout[] = [];
+  const say = (text: string, issue: Callout["issue"] = null) => found.push({ text, issue });
+  const { rework, interruptions } = stats;
+
+  const all = stats.phases[0]!;
+  const waiting = all.phases
+    .filter(({ phase }) => phase === "approval" || phase === "review")
+    .reduce((total, { share }) => total + (share ?? 0), 0);
+  const timed = stats.issues.filter((issue) => issue.cycle !== null).reduce((total, issue) => total + issue.units, 0);
+  if (timed >= SAMPLE && waiting > 0.4) {
+    say(`Waiting for approval and Your review took ${percentOf(waiting)} of cycle time.`);
+  }
+
+  if (rework.units >= SAMPLE && rework.firstPass / rework.units < 0.6) {
+    say(`Only ${percentOf(rework.firstPass / rework.units)} of units passed their first review (${rework.firstPass} of ${rework.units}).`);
+  }
+
+  const most = rework.mostRounds;
+  if (most && most.rounds >= 3) say(`#${most.unit} took ${most.rounds} review rounds.`, { id: most.unit, url: most.url });
+
+  const median = costs?.medianPerPoint ?? null;
+  if (costs && median) {
+    const dearest = costs.issues
+      .filter((issue) => issue.perPoint !== null && issue.perPoint > 2 * median)
+      .sort((a, b) => b.perPoint! - a.perPoint!)[0];
+    if (dearest) {
+      say(
+        `#${dearest.id} cost ${(dearest.perPoint! / median).toFixed(1)} times the median per point.`,
+        { id: dearest.id, url: dearest.url },
+      );
+    }
+  }
+
+  const cold = (costs?.tokens ?? [])
+    .flatMap((tokens) => {
+      const rate = hitRate(tokens);
+      return rate !== null && rate < 0.5 && tokens.units >= SAMPLE ? [{ role: tokens.role, rate }] : [];
+    })
+    .sort((a, b) => a.rate - b.rate)[0];
+  if (cold) say(`The ${ROLE_NAMES[cold.role]} role's cache hit rate is ${percentOf(cold.rate)}.`);
+
+  if (rework.pulls >= SAMPLE && rework.conflicted / rework.pulls > 0.25) {
+    say(`${percentOf(rework.conflicted / rework.pulls)} of pull requests had a merge conflict (${rework.conflicted} of ${rework.pulls}).`);
+  }
+
+  const common = [...interruptions.categories].sort((a, b) => b.count - a.count)[0];
+  if (common && common.count >= 3) {
+    say(`The most common interruption was “${CATEGORY_TITLES[common.category]}”, ${common.count} times.`);
+  }
+
+  return found.slice(0, 3);
 }
