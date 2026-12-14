@@ -131,6 +131,16 @@ describe("stats", () => {
     expect(found.buckets[2]).toEqual({ start: at(16), issues: 0, pulls: 1, points: 0 });
   });
 
+  it("counts each merged pull request of any unit on the board once", () => {
+    const split = issue(1, null, { subIssues: [sub(2, { state: "dropped" }), sub(3), sub(4, { local: false })] });
+    const abandoned = issue(5, at(15), { closeReason: "not_planned", stage: null, abandoned: true });
+    const found = statsOf("7", now, input([split, abandoned, issue(6, at(15), { onBoard: false })], {
+      pulls: [pull(10, [2, 3], at(16)), pull(11, [5], at(16)), pull(12, [4], at(16)), pull(13, [6], at(16)), pull(14, [1], at(16))],
+    }));
+    expect(found.totals.pulls).toBe(2);
+    expect(found.issues).toEqual([]);
+  });
+
   it("buckets all time by the week, from Monday", () => {
     const found = statsOf("all", now, input([issue(1, at(4, 9)), issue(2, at(20))]));
     expect(found.buckets.map(({ start, issues }) => [start, issues])).toEqual([[at(2), 1], [at(9), 0], [at(16), 1]]);

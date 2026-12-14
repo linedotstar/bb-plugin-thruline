@@ -67,10 +67,13 @@ export function doneUnits(issue: IssueData): Array<{ id: string; size: Size | nu
   return issue.subIssues.filter((sub) => sub.local && sub.state !== "dropped").map(({ id, size }) => ({ id, size }));
 }
 
-/** Every unit of the issues on the board, whose merged pull requests count as merged. */
+/**
+ * Every unit of the issues on the board, done or not, whose merged pull requests
+ * count as merged. A sub-issue elsewhere may share its number with an issue here.
+ */
 export function boardUnits(issues: IssueData[]): Set<string> {
-  return new Set(issues.filter((issue) => issue.onBoard && issue.parent === null)
-    .flatMap((issue) => doneUnits(issue).map((unit) => unit.id)));
+  return new Set(issues.filter((issue) => issue.onBoard && issue.parent === null).flatMap((issue) =>
+    issue.subIssues.length === 0 ? [issue.id] : issue.subIssues.filter((sub) => sub.local).map((sub) => sub.id)));
 }
 
 export interface IssueTimes {

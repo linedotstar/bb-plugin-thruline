@@ -80,8 +80,8 @@ They cover the issues on the board closed as completed in the window, by close d
 planned or duplicate are only counted, as abandoned. The newest 500 closed issues are read, and the page
 says when there are more.
 
-- **Velocity**: issues completed, pull requests merged (by merge date, any that closes an issue or
-  sub-issue on the board) and points (S=1, M=2, L=4) per day, or per week for all, and the median cycle time.
+- **Velocity**: issues completed, pull requests merged (each once, by merge date, any that closes a
+  sub-issue, or an issue without sub-issues, of an issue on the board, completed or not) and points (S=1, M=2, L=4) per day, or per week for all, and the median cycle time.
   Unsized work adds no points.
 - **Where the time goes**: the share and median of Talking, waiting for approval, Blocked, Building and Your
   review, overall and per size, from when GitHub says each stage label was added and removed. Cycle time
