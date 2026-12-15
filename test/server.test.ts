@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardStatus } from "../lib/board";
 import { NO_PROJECT, projectGroups, rowOf } from "../lib/list";
 import { repoFromRemote, type PullRequest } from "../lib/codehost";
-import { githubDialect } from "../lib/dialect";
+import { bindRepo, githubDialect, kindFor } from "../lib/dialect";
 import { stageOf } from "../lib/tracker";
 import { createThruline } from "../server";
 import { MIGRATIONS } from "../lib/flow";
@@ -63,7 +63,10 @@ function fakeGh(issues: FakeIssue[] = [], prs: object[] = []) {
 const project = { id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/me/app.git" };
 const second = { id: "proj_2", name: "site", gitRemoteUrl: "https://github.com/me/site.git" };
 
-async function setup(issues: FakeIssue[] = [], prs: object[] = [], extra: ReturnType<typeof makeThreadResponse>[] = []) {
+async function setup(
+  issues: FakeIssue[] = [], prs: object[] = [], extra: ReturnType<typeof makeThreadResponse>[] = [],
+  settings: Record<string, string> = {},
+) {
   const gh = fakeGh(issues, prs);
   // While `down`, every call fails. A call naming `hold.area` waits, after reading, until released.
   const state: { down: boolean; hold: { area: string; until: Promise<void> } | null } = { down: false, hold: null };
@@ -81,6 +84,7 @@ async function setup(issues: FakeIssue[] = [], prs: object[] = [], extra: Return
   ];
   const { bb, harness } = createFakePluginHost({
     pluginId: "thruline",
+    settings,
     sdk: {
       projects: { list: async () => [project, second] as never },
       threads: {
@@ -96,7 +100,7 @@ async function setup(issues: FakeIssue[] = [], prs: object[] = [], extra: Return
   const board = (refresh?: boolean) => call("board", { projectId: "proj_1", refresh });
   const cli = (threadId: string, ...argv: string[]) =>
     harness.behavior.runCli(argv, { threadId, projectId: threads.find((t) => t.id === threadId)?.projectId });
-  return { gh, call, board, cli, harness, state, poll };
+  return { gh, call, board, cli, harness, state, poll, bb };
 }
 
 const open = (number: number, labels: string[] = []): FakeIssue => ({
@@ -649,5 +653,129 @@ describe("stats", () => {
     createThruline(run, () => {})(bb);
     const found = await harness.behavior.callRpc("stats", { projectId: "proj_1", window: "7" }) as any;
     expect(found.totals.pulls).toBe(1);
+  });
+});
+
+describe("the tracker of a board", () => {
+  const jiraSettings = { jiraSite: "https://Acme.atlassian.net/", jiraEmail: "a@b.c", jiraToken: "tok-123" };
+
+  /** A Jira that knows the account and the project PROJ, which has a sub-task type unless `subtasks` is false. */
+  function stubJira(subtasks = true) {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url).pathname.replace("/rest/api/3", "");
+      seen.push(path);
+      const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+      if (path === "/myself") return json({ displayName: "Ann" });
+      if (path === "/project/PROJ") return json({ name: "Project", issueTypes: [{ subtask: false }, { subtask: subtasks }] });
+      if (path === "/search/jql") return json({ issues: [], isLast: true });
+      return json({}, 404);
+    });
+    return seen;
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    bindRepo("me/app", "github");
+  });
+
+  it("is GitHub for a repository with no binding, and never shows the token", async () => {
+    const { call } = await setup([], [], [], jiraSettings);
+    const binding = await call("trackerBinding", { projectId: "proj_1" });
+    expect(binding).toEqual({
+      kind: "github", projectKey: null, jira: { site: "https://acme.atlassian.net", email: "a@b.c", hasToken: true },
+    });
+    expect(JSON.stringify(binding)).not.toContain("tok-123");
+    const unset = await (await setup()).call("trackerBinding", { projectId: "proj_1" });
+    expect(unset.jira).toEqual({ site: null, email: null, hasToken: false });
+  });
+
+  it("binds a repository to a Jira project, keeps it across a restart and unbinds it", async () => {
+    stubJira();
+    const { call, harness, bb } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
+    const before = await call("board", { projectId: "proj_1" });
+    expect(before.cards.map((card: { id: string }) => card.id)).toEqual(["1"]);
+    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "proj" })).resolves.toEqual({ ok: true });
+    expect(await call("trackerBinding", { projectId: "proj_1" })).toMatchObject({ kind: "jira", projectKey: "PROJ" });
+    // GitHub's issue is gone from the board, and the other repository is unaffected.
+    expect((await call("board", { projectId: "proj_1" })).cards).toEqual([]);
+    expect(await call("trackerBinding", { projectId: "proj_2" })).toMatchObject({ kind: "github", projectKey: null });
+    expect(bb.storage.database().prepare("SELECT * FROM repo_trackers").all())
+      .toEqual([{ repo: "me/app", kind: "jira", project_key: "PROJ" }]);
+
+    bindRepo("me/app", "github");
+    const next = (await harness.lifecycle.reload(createThruline(async () => "[]"))).harness;
+    expect(kindFor("me/app")).toBe("jira");
+    await next.behavior.callRpc("setTrackerBinding", { projectId: "proj_1", kind: "github" });
+    expect(kindFor("me/app")).toBe("github");
+  });
+
+  it("forgets the snapshot of the old tracker", async () => {
+    stubJira();
+    const { call, bb } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
+    await call("board", { projectId: "proj_1" });
+    const snapshots = () => bb.storage.database().prepare("SELECT repo FROM snapshots").all();
+    expect(snapshots()).toEqual([{ repo: "me/app" }]);
+    await call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" });
+    expect(snapshots()).toEqual([]);
+  });
+
+  it("refuses while there is work tied to the old tracker's issues", async () => {
+    stubJira();
+    const { call } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
+    await call("track", { threadId: "thr_1" });
+    await call("attach", { threadId: "thr_1", projectId: "proj_1", id: "1", role: "design" });
+    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" }))
+      .rejects.toThrow("Finish or dismiss the work on the board first.");
+    expect(kindFor("me/app")).toBe("github");
+  });
+
+  it("refuses a Jira that does not check out, and a bad key", async () => {
+    stubJira();
+    const { call } = await setup([], [], [], jiraSettings);
+    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "NOPE" }))
+      .rejects.toThrow("The project NOPE was not found or is not visible to this user.");
+    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "p" }))
+      .rejects.toThrow("two to ten capital letters");
+    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira" })).rejects.toThrow("two to ten");
+    const unset = await setup();
+    await expect(unset.call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" }))
+      .rejects.toThrow("Jira is not set up");
+    expect(kindFor("me/app")).toBe("github");
+  });
+
+  it("checks the connection and says what is wrong", async () => {
+    const seen = stubJira();
+    const { call } = await setup([], [], [], jiraSettings);
+    expect(await call("checkJira", {})).toEqual({ ok: true, user: "Ann", subtaskType: false, problems: [] });
+    expect(await call("checkJira", { projectKey: "proj" })).toEqual({
+      ok: true, user: "Ann", project: "Project", subtaskType: true, problems: [],
+    });
+    expect(seen).toEqual(["/myself", "/myself", "/project/PROJ"]);
+    expect(await call("checkJira", { projectKey: "NOPE" })).toMatchObject({ ok: false, problems: ["The project NOPE was not found or is not visible to this user."] });
+    expect(await call("checkJira", { projectKey: "x y" })).toMatchObject({ ok: false });
+
+    stubJira(false);
+    expect(await call("checkJira", { projectKey: "PROJ" })).toEqual({
+      ok: true, user: "Ann", project: "Project", subtaskType: false,
+      problems: ["This project has no sub-task type, so Thruline cannot split issues there."],
+    });
+
+    vi.stubGlobal("fetch", async () => new Response("", { status: 401 }));
+    expect(await call("checkJira", {})).toMatchObject({ ok: false, problems: ["Jira rejected the email or API token."] });
+    vi.stubGlobal("fetch", async () => { throw new Error("down"); });
+    expect(await call("checkJira", {})).toMatchObject({ ok: false, problems: ["Jira: could not reach acme.atlassian.net"] });
+  });
+
+  it("reaches the secret token only to send it to Jira", async () => {
+    const headers: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      headers.push(new Headers(init.headers).get("Authorization")!);
+      return new Response(JSON.stringify({ displayName: "Ann" }), { status: 200 });
+    });
+    const { call } = await setup([], [], [], jiraSettings);
+    const out = await call("checkJira", {});
+    expect(headers).toEqual([`Basic ${Buffer.from("a@b.c:tok-123").toString("base64")}`]);
+    expect(JSON.stringify(out)).not.toContain("tok-123");
   });
 });

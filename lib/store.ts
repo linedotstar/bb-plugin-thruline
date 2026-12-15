@@ -178,6 +178,8 @@ export function createStore(
       } catch (error) {
         failure = error;
       }
+      // Forgotten while this was reading: it belongs to a tracker the repository no longer uses.
+      if (repositories.get(repo) !== entry) return;
       // Written to while this was reading, so it may show what was there before.
       if (entry.writes !== writes) continue;
       entry.triedAt = Date.now();
@@ -257,5 +259,15 @@ export function createStore(
     return { version, failed: error !== null };
   };
 
-  return { sync, current, read, outdate, viewedRecently, due, state };
+  /** Drops what is known of the repository, so that nothing of another tracker's issues is shown. */
+  function forget(repo: string): void {
+    repositories.delete(repo);
+    try {
+      db.prepare("DELETE FROM snapshots WHERE repo = ?").run(repo);
+    } catch {
+      // The database is only a starting point.
+    }
+  }
+
+  return { sync, current, read, outdate, viewedRecently, due, state, forget };
 }

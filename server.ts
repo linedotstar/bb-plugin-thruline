@@ -26,10 +26,15 @@ import {
   type StatsWindow,
 } from "./lib/stats";
 import { POLL_MS, SNAPSHOTS_MIGRATION, conditionalReads, createStore } from "./lib/store";
-import { dialectFor, isIssueId, issueLabel } from "./lib/dialect";
-import { blockedOf, createTrackers, githubTracker, threadNote, type IssueData } from "./lib/tracker";
+import { PROJECT_KEY, bindRepo, dialectFor, isIssueId, issueLabel, kindFor, type TrackerKind } from "./lib/dialect";
+import {
+  JiraError, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraConfig,
+} from "./lib/jira";
+import { createTrackers, githubTracker, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
+/** Which tracker each repository's issues are in. No row means GitHub. */
+const REPO_TRACKERS_MIGRATION = "CREATE TABLE repo_trackers (repo TEXT PRIMARY KEY, kind TEXT NOT NULL, project_key TEXT)";
 const MAX_FINDINGS = 30_000;
 const MAX_REPLY = 30_000;
 const MAX_TITLE = 200;
@@ -401,6 +406,29 @@ export const rpcContract = defineRpcContract({
     input: z.object({ repo: repoName, issue: issueId, id: issueId, size }),
     output: ok,
   },
+  trackerBinding: {
+    input: z.object({ projectId: z.string() }),
+    output: z.object({
+      kind: z.enum(["github", "jira"]),
+      projectKey: z.string().nullable(),
+      // Never the token.
+      jira: z.object({ site: z.string().nullable(), email: z.string().nullable(), hasToken: z.boolean() }),
+    }),
+  },
+  setTrackerBinding: {
+    input: z.object({ projectId: z.string(), kind: z.enum(["github", "jira"]), projectKey: z.string().max(40).optional() }),
+    output: ok,
+  },
+  checkJira: {
+    input: z.object({ projectKey: z.string().max(40).optional() }),
+    output: z.object({
+      ok: z.boolean(),
+      user: z.string().optional(),
+      project: z.string().optional(),
+      subtaskType: z.boolean(),
+      problems: z.array(z.string()),
+    }),
+  },
   // Gives an issue the priority of the target.
   reorder: {
     input: z.object({ repo: repoName, id: issueId, target: issueId }),
@@ -429,7 +457,11 @@ export function createThruline(
     // Tests provide a command-shaped fake that only knows the GraphQL fixture.
     const rest = runGh === execGh;
     const run = rest ? conditionalReads(runGh, db) : runGh;
-    const trackerFor = createTrackers({ github: githubTracker(run, reads, rest) });
+    const jira = createJiraClient(readJiraConfig);
+    const trackerFor = createTrackers({
+      github: githubTracker(run, reads, rest),
+      jira: jiraTracker(jira, projectKeyOf, reads),
+    });
     const codeHost = githubCodeHost(run, reads, rest, (repo) => new Set(
       (db.prepare("SELECT issue FROM builds WHERE repo = ?").all(repo) as Array<{ issue: string }>)
         .map((row) => row.issue),
@@ -447,7 +479,15 @@ export function createThruline(
       `ALTER TABLE threads ADD COLUMN role TEXT NOT NULL DEFAULT 'design'`,
       ...MIGRATIONS,
       SNAPSHOTS_MIGRATION,
+      REPO_TRACKERS_MIGRATION,
     ]);
+    try {
+      for (const { repo, kind } of db.prepare("SELECT repo, kind FROM repo_trackers").all() as Array<{ repo: string; kind: TrackerKind }>) {
+        bindRepo(repo, kind);
+      }
+    } catch {
+      // A database migrated only part way, as the upgrade tests leave one, has no bindings.
+    }
     const settings = bb.settings.define({
       buildProvider: {
         type: "string",
@@ -491,7 +531,42 @@ export function createThruline(
         description: "Logins of bots whose pull request reviews and comments go to Build threads, separated by commas.",
         default: "",
       },
+      jiraSite: {
+        type: "string",
+        label: "Jira site URL",
+        description: "For boards bound to Jira, such as https://acme.atlassian.net.",
+        default: "",
+      },
+      jiraEmail: {
+        type: "string",
+        label: "Jira email",
+        description: "The email of the Atlassian account the API token belongs to.",
+        default: "",
+      },
+      jiraToken: {
+        type: "string",
+        label: "Jira API token",
+        description: "Stored apart from the database and never given to threads.",
+        secret: true,
+        default: "",
+      },
     });
+
+    /** The Jira site, email and token, read each time so that edits apply at once. Null when not all are set. */
+    async function readJiraConfig(): Promise<JiraConfig | null> {
+      const { jiraSite, jiraEmail, jiraToken } = await settings.get();
+      const site = normaliseSite(jiraSite);
+      const email = jiraEmail.trim();
+      const token = jiraToken.trim();
+      return site && email && token ? { site, email, token } : null;
+    }
+
+    /** The Jira project a repository is bound to, or null. */
+    function projectKeyOf(repo: string): string | null {
+      const row = db.prepare("SELECT project_key AS key FROM repo_trackers WHERE repo = ? AND kind = 'jira'")
+        .get(repo.toLowerCase()) as { key: string | null } | undefined;
+      return row?.key ?? null;
+    }
 
     const changed = () => bb.realtime.publish(CHANGED, {});
     const trackedRows = () =>
@@ -835,7 +910,7 @@ export function createThruline(
             threads: linked(sub.id, past),
             pr: pr ?? null,
             url: sub.url,
-            blocked: sub.state === "open" ? blockedOf(project.repo, sub.waitsOn) : null,
+            blocked: sub.state === "open" ? trackerFor(project.repo).blocked(project.repo, sub.waitsOn) : null,
             handled: flow.handles(project.repo, sub.id, issue.stage),
             reviewPassed: flow.reviewPassed(project.repo, sub.id),
           };
@@ -859,7 +934,7 @@ export function createThruline(
           : null;
         const waiting = approved ? waitsNote(issue.waitsOn) : pending?.waiting ?? null;
         const asking = pending?.asking ?? null;
-        const blocked = issue.open ? blockedOf(project.repo, issue.waitsOn) : null;
+        const blocked = issue.open ? trackerFor(project.repo).blocked(project.repo, issue.waitsOn) : null;
         const subtasks = subtasksOf(issue, past);
         const reviewPassed = flow.reviewPassed(project.repo, id);
         const cardThreads = linked(id, past);
@@ -1023,7 +1098,7 @@ export function createThruline(
           title: sub.title,
           url: sub.url,
           state: sub.state,
-          blocked: sub.state === "open" ? blockedOf(repo, sub.waitsOn) : null,
+          blocked: sub.state === "open" ? trackerFor(repo).blocked(repo, sub.waitsOn) : null,
         })),
       };
     }
@@ -1134,7 +1209,87 @@ export function createThruline(
       }
     }
 
+    const problemOf = (error: unknown, what: string): string => {
+      if (error instanceof JiraError) {
+        if (error.status === 401) return "Jira rejected the email or API token.";
+        if (error.status === 403 || error.status === 404) return `${what} was not found or is not visible to this user.`;
+      }
+      return error instanceof Error ? error.message : "Jira could not be read.";
+    };
+
+    async function checkJira(projectKey: string | undefined) {
+      const key = projectKey?.trim().toUpperCase();
+      if (key !== undefined && key !== "" && !PROJECT_KEY.test(key)) {
+        return { ok: false, subtaskType: false, problems: ["A Jira project key is two to ten capital letters or digits, such as PROJ."] };
+      }
+      if (!(await readJiraConfig())) return { ok: false, subtaskType: false, problems: [NOT_SET_UP] };
+      let user: string | undefined;
+      try {
+        const me = await jira.request<{ displayName?: string; emailAddress?: string }>("GET", "/myself");
+        user = me?.displayName ?? me?.emailAddress;
+      } catch (error) {
+        return { ok: false, subtaskType: false, problems: [problemOf(error, "The account")] };
+      }
+      if (!key) return { ok: true, user, subtaskType: false, problems: [] };
+      try {
+        const found = await jira.request<{ name?: string; issueTypes?: Array<{ subtask?: boolean }> }>(
+          "GET", `/project/${encodeURIComponent(key)}`);
+        const subtaskType = (found?.issueTypes ?? []).some((type) => type.subtask === true);
+        return {
+          ok: true, user, project: found?.name ?? key, subtaskType,
+          problems: subtaskType ? [] : ["This project has no sub-task type, so Thruline cannot split issues there."],
+        };
+      } catch (error) {
+        return { ok: false, user, subtaskType: false, problems: [problemOf(error, `The project ${key}`)] };
+      }
+    }
+
+    /** Whether Thruline has work on the repository that is tied to issue IDs of its tracker. */
+    function hasLinkedWork(repo: string): boolean {
+      const lower = repo.toLowerCase();
+      return ["builds", "leads"].some((table) =>
+        db.prepare(`SELECT 1 FROM ${table} WHERE lower(repo) = ? LIMIT 1`).get(lower) !== undefined) ||
+        db.prepare("SELECT 1 FROM threads WHERE lower(repo) = ? AND tracked = 1 AND issue IS NOT NULL LIMIT 1").get(lower) !== undefined;
+    }
+
     bb.rpc.register(rpcContract, {
+      async trackerBinding({ projectId }) {
+        const repo = await repoFor(projectId);
+        if (!repo) throw new Error("That project has no GitHub repository.");
+        const { jiraSite, jiraEmail, jiraToken } = await settings.get();
+        return {
+          kind: kindFor(repo),
+          projectKey: projectKeyOf(repo),
+          jira: { site: normaliseSite(jiraSite), email: jiraEmail.trim() || null, hasToken: jiraToken.trim() !== "" },
+        };
+      },
+      async setTrackerBinding({ projectId, kind, projectKey }) {
+        const repo = await repoFor(projectId);
+        if (!repo) throw new Error("That project has no GitHub repository.");
+        const key = kind === "jira" ? (projectKey ?? "").trim().toUpperCase() : null;
+        if (kind === "jira" && !PROJECT_KEY.test(key!)) {
+          throw new Error("A Jira project key is two to ten capital letters or digits, such as PROJ.");
+        }
+        if (kind === kindFor(repo) && key === projectKeyOf(repo)) return { ok: true as const };
+        if (hasLinkedWork(repo)) throw new Error("Finish or dismiss the work on the board first.");
+        if (kind === "jira") {
+          const checked = await checkJira(key!);
+          if (!checked.ok) throw new Error(checked.problems.join(" "));
+          db.prepare("INSERT OR REPLACE INTO repo_trackers (repo, kind, project_key) VALUES (?, 'jira', ?)")
+            .run(repo.toLowerCase(), key);
+        } else {
+          db.prepare("DELETE FROM repo_trackers WHERE repo = ?").run(repo.toLowerCase());
+        }
+        trackerFor(repo).refresh(repo);
+        bindRepo(repo, kind);
+        trackerFor(repo).refresh(repo);
+        store.forget(repo);
+        changed();
+        return { ok: true as const };
+      },
+      checkJira({ projectKey }) {
+        return checkJira(projectKey);
+      },
       statsCosts({ projectId, window }) {
         return statsCosts(projectId, window);
       },

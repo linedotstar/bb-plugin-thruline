@@ -8,7 +8,7 @@ export interface IssueRef {
   id: string;
 }
 
-export type TrackerKind = "github";
+export type TrackerKind = "github" | "jira";
 
 export interface Dialect {
   kind: TrackerKind;
@@ -81,7 +81,47 @@ export const githubDialect: Dialect = {
       : null,
 };
 
-const DIALECTS: Record<TrackerKind, Dialect> = { github: githubDialect };
+const JIRA_KEY = /^([A-Z][A-Z0-9_]+)-([1-9]\d*)$/;
+const RESOLVES = /\bresolves:?\s+([A-Z][A-Z0-9_]+-\d+)/gi;
+
+/** A Jira project key as it is written: upper case, two to ten characters. */
+export const PROJECT_KEY = /^[A-Z][A-Z0-9_]{1,9}$/;
+
+export const jiraDialect: Dialect = {
+  kind: "jira",
+  name: "Jira",
+  isId: (value) => JIRA_KEY.test(value),
+  parseId(value) {
+    const id = value.trim().toUpperCase();
+    return JIRA_KEY.test(id) ? id : null;
+  },
+  compareIds(a, b) {
+    const [, keyA, numberA] = JIRA_KEY.exec(a) ?? [];
+    const [, keyB, numberB] = JIRA_KEY.exec(b) ?? [];
+    if (!keyA || !keyB) return a.localeCompare(b);
+    return keyA === keyB ? Number(numberA) - Number(numberB) : keyA.localeCompare(keyB);
+  },
+  display: (id) => id,
+  // Keys are unique per site.
+  qualified: (_repo, id) => id,
+  subIssues: "Jira sub-tasks",
+  unlinkedCreateCommand: "bb thruline issue create",
+  viewCommand: ({ repo, id }) => `bb thruline issue show ${id} --repo ${repo}`,
+  readCommand: ({ repo, id }) => `bb thruline issue show ${id} --repo ${repo} --comments`,
+  editCommand: ({ repo, id }) => `bb thruline issue edit ${id} --repo ${repo}`,
+  splitInstructions: ({ repo, id }) =>
+    `If it needs more than one pull request, split it into Jira sub-tasks, one per pull request, in the order they should be built. Create each with \`bb thruline issue create --repo ${repo} --parent ${id}\` (or all at once with \`bb thruline issue split ${id} --repo ${repo}\`), with the description from standard input. An issue that needs only one has no sub-tasks.`,
+  closingKeyword: (id) => `Resolves ${id}`,
+  issuesClosedBy(_repo, body) {
+    const ids = new Set<string>();
+    for (const [, key] of (body ?? "").matchAll(RESOLVES)) ids.add(key!.toUpperCase());
+    return [...ids];
+  },
+  // GitHub's closing references never name a Jira issue.
+  referencedIssue: () => null,
+};
+
+const DIALECTS: Record<TrackerKind, Dialect> = { github: githubDialect, jira: jiraDialect };
 
 // Which tracker a repository's issues are in. A repository with no binding uses GitHub.
 

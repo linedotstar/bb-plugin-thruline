@@ -225,6 +225,28 @@ Without it, or when the read fails, the Queue is not grouped and the page says w
 with GraphQL every five minutes at most, so a change on GitHub can take that long; **Refresh** reads
 them at once.
 
+## Jira
+
+A repository's board can read its issues from Jira Cloud instead of GitHub Issues. Branches, pull
+requests and reviews stay on GitHub. **This is read only for now:** a bound board lists, shows and
+follows Jira issues, but Thruline cannot change them (stages, sizes, comments, closing) until the write
+support lands, and such changes fail with "Thruline cannot change Jira issues yet".
+
+Fill in three Thruline plugin settings: **Jira site URL** (`https://acme.atlassian.net`), **Jira email**
+and **Jira API token** (an Atlassian API token, kept apart from the database and never given to threads).
+Then, on the list page, **Issue tracker** binds the selected repository to a Jira project key, after
+**Check connection** has shown that the site, account and project work. Without a binding a repository
+uses GitHub. A repository with Thruline work on its board cannot change tracker: finish or dismiss that
+work first.
+
+Stages, size and set-aside are labels on the Jira issue (`thruline:*`, `size:*`), as on GitHub. Done is
+the status category Done; a resolution of Won't Do, Won't Fix or Declined counts as not planned and
+Duplicate as a duplicate. Sub-tasks are the sub-issues, and an issue link of type Blocks is "blocked by"
+(unlike GitHub, a blocker closed as not planned counts as released, since the link carries no resolution).
+Descriptions are converted from Jira's document format to markdown. Jira has no change tags, so the 15
+second check searches for the issues updated in the last minutes and reads everything again every ten
+minutes; a rate limit makes it wait as Jira asks.
+
 ## Issues written outside Thruline
 
 The Inbox lists open issues that have no stage, with their author and age. Sub-issues of an issue that

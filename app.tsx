@@ -30,6 +30,7 @@ import {
   chipClass, fieldClass, message, type Act,
 } from "@/components/shared";
 import { ThreadBanner } from "@/components/thread-banner";
+import { TrackerBinding } from "@/components/tracker-binding";
 import { DESIGN_TAB } from "@/components/thread-card";
 
 // The server says when GitHub changed. Reading this often also keeps the open
@@ -920,6 +921,7 @@ function ListPage({ subPath }: { subPath: string }) {
         <Button size="sm" variant="ghost" onClick={() => refetch(true)}>
           Refresh
         </Button>
+        {selected ? <TrackerBinding projectId={selected} /> : null}
         {inProjects ? (
           <div className="ml-auto flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
             <label className="flex items-center gap-1">
