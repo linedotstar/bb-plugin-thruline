@@ -344,7 +344,9 @@ describe("failing syncs", () => {
 });
 
 describe("the stored snapshot", () => {
-  const issue = (number: number) => ({ number, title: `Issue ${number}` }) as never;
+  const issue = (number: number) => ({
+    id: `#${number}`, title: `Issue ${number}`, url: "", open: true, waitsOn: [], subIssues: [],
+  }) as never;
   function stores(db = database()) {
     const server = { issues: [issue(1)] as never[], listed: 0, gate: null as Promise<void> | null };
     const tracker = {
@@ -396,6 +398,22 @@ describe("the stored snapshot", () => {
     db.prepare("UPDATE snapshots SET body = ? WHERE repo = ?").run("{nope", "me/app");
     server.issues = [issue(3)];
     expect((await make().read("me/app", false)).open).toEqual([issue(3)]);
+  });
+
+  it("falls back to a live read when the nested shape is wrong", async () => {
+    const { server, db, make } = stores();
+    await make().read("me/app", false);
+    const good = (db.prepare("SELECT body FROM snapshots").get() as { body: string }).body;
+    const [open, closed, prs, projects] = JSON.parse(good) as unknown[][];
+    for (const bad of [
+      [open, closed, prs, {}],
+      [[{ title: "no id" }], closed, prs, projects],
+      [open, closed, [["1", { number: 1 }]], projects],
+    ]) {
+      db.prepare("UPDATE snapshots SET body = ?").run(JSON.stringify(bad));
+      server.issues = [issue(9)];
+      expect((await make().read("me/app", false)).open).toEqual([issue(9)]);
+    }
   });
 
   it("waits for a live sync on refresh and after a write", async () => {

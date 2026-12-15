@@ -88,10 +88,20 @@ const serial = ({ open, closed, pullRequests, projects }: Snapshot) =>
 function parse(body: string): Snapshot | null {
   try {
     const [open, closed, pullRequests, projects] = JSON.parse(body) as unknown[];
-    const list = (value: unknown) => Array.isArray(value);
-    const object = (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value);
-    if (!list(open) || !list(closed) || !list(pullRequests) || !object(projects)) return null;
-    if (!(pullRequests as unknown[]).every((entry) => list(entry) && (entry as unknown[]).length === 2)) return null;
+    const object = (value: unknown): value is Record<string, unknown> =>
+      typeof value === "object" && value !== null && !Array.isArray(value);
+    const issue = (value: unknown) =>
+      object(value) && typeof value.id === "string" && typeof value.title === "string" &&
+      typeof value.url === "string" && typeof value.open === "boolean" &&
+      Array.isArray(value.waitsOn) && Array.isArray(value.subIssues);
+    const pullRequest = (value: unknown) =>
+      Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && object(value[1]) &&
+      typeof value[1].number === "number" && typeof value[1].state === "string" &&
+      typeof value[1].checks === "string";
+    if (!Array.isArray(open) || !open.every(issue) || !Array.isArray(closed) || !closed.every(issue)) return null;
+    if (!Array.isArray(pullRequests) || !pullRequests.every(pullRequest)) return null;
+    if (!object(projects) || !object(projects.byIssue) || !Object.values(projects.byIssue).every(Array.isArray)) return null;
+    if (projects.error !== null && typeof projects.error !== "string") return null;
     return {
       open: open as IssueData[],
       closed: closed as IssueData[],
