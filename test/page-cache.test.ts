@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  MAX_ENTRY, readBoard, readCollapsed, readCosts, readRange, readScroll, readSort,
+  MAX_ENTRY, clearCaches, readBoard, readCollapsed, readCosts, readRange, readScroll, readSort,
   writeBoard, writeCollapsed, writeCosts, writeRange, writeScroll, writeSort, type Store,
 } from "../lib/page-cache";
 
@@ -118,5 +118,22 @@ describe("page state", () => {
     expect(readSort(store, fallback)).toEqual(fallback);
     store.setItem("thruline:stats-sort", "oops");
     expect(readSort(store, fallback)).toEqual(fallback);
+  });
+});
+
+describe("clearing", () => {
+  it("forgets boards and costs and keeps page state", () => {
+    const store = memory();
+    writeBoard(store, "p1", { a: 1 }, 1);
+    writeCosts(store, "p1", { a: 1 }, 1);
+    writeCollapsed(store, "p1", new Set(["x"]));
+    const keys = [...store.data.keys()];
+    clearCaches({
+      get length() { return store.data.size; },
+      key: (i) => [...store.data.keys()][i] ?? null,
+      removeItem: store.removeItem,
+    });
+    expect(keys.length).toBe(3);
+    expect([...store.data.keys()]).toEqual(["thruline:collapsed:p1"]);
   });
 });

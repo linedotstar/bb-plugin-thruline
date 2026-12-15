@@ -1,6 +1,6 @@
 // Thruline frontend: the Track button on threads and the list page, and it
 // registers the banner above the composer and the design tab.
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Component, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { AsideIssue, Card, ThreadRef, rpcContract } from "./server";
@@ -15,7 +15,7 @@ import {
   type IssueRow, type Need, type Subtask,
 } from "./lib/list";
 import {
-  readBoard, readCollapsed, readCosts, readScroll, writeBoard, writeCollapsed, writeCosts, writeScroll,
+  clearCaches, readBoard, readCollapsed, readCosts, readScroll, writeBoard, writeCollapsed, writeCosts, writeScroll,
 } from "./lib/page-cache";
 import { detail, isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
 import type { Blocked } from "./lib/tracker";
@@ -41,8 +41,34 @@ const isBoard = (value: unknown) =>
   isObject(value) &&
   typeof value.repo === "string" &&
   isObject(value.sync) && typeof value.sync.syncedAt === "number" && Number.isFinite(value.sync.syncedAt) &&
-  (["cards", "inbox", "aside", "issues", "offBoard", "recent", "elsewhere"] as const).every((key) => Array.isArray(value[key]));
-const isSpent = (value: unknown) => isObject(value) && typeof value.repo === "string" && Array.isArray(value.costs);
+  (["cards", "inbox", "aside", "issues", "offBoard", "recent", "elsewhere"] as const).every(
+    (key) => Array.isArray(value[key]) && value[key].every(isObject),
+  );
+const isSpent = (value: unknown) =>
+  isObject(value) && typeof value.repo === "string" && Array.isArray(value.costs) && value.costs.every(isObject);
+
+/**
+ * The shape check above cannot know every field the page reads. If something
+ * saved still breaks the page, forget the saved boards and start it again once.
+ */
+class CacheGuard extends Component<{ children: ReactNode }, { tries: number; failed: boolean }> {
+  state = { tries: 0, failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(cause: unknown) {
+    console.debug("thruline:", message(cause));
+    if (this.state.tries > 0) return;
+    clearCaches(localStorage);
+    this.setState({ tries: 1, failed: false });
+  }
+  render() {
+    if (this.state.failed) {
+      return <p role="alert" className="p-4 text-sm text-destructive">The Thruline page failed to draw. Reload to try again.</p>;
+    }
+    return <Fragment key={this.state.tries}>{this.props.children}</Fragment>;
+  }
+}
 type Spent = { repo: string; costs: IssueCost[] };
 type Projects = Array<{ id: string; name: string; repo: string }>;
 type Board = {
@@ -1002,7 +1028,7 @@ function ListPage({ subPath }: { subPath: string }) {
 function Panel({ subPath }: { subPath: string }) {
   return subPath.startsWith(STATS_PATH)
     ? <StatsPage projectId={decodeURIComponent(subPath.slice(STATS_PATH.length))} />
-    : <ListPage subPath={subPath} />;
+    : <CacheGuard><ListPage subPath={subPath} /></CacheGuard>;
 }
 
 export default definePluginApp((app) => {
