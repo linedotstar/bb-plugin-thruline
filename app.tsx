@@ -744,7 +744,7 @@ function ListPage({ subPath }: { subPath: string }) {
     refetch();
     const timer = setInterval(() => refetch(), POLL_MS);
     return () => clearInterval(timer);
-  }, [refetch]);
+  }, [refetch, selected]);
   useRealtime("changed", () => refetch());
 
   // Put the scroll position back once this project has something to scroll.
