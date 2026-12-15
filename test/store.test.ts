@@ -294,7 +294,7 @@ describe("when a pull request is read again", () => {
 
   it("is told of Refresh by the store", async () => {
     const calls: string[] = [];
-    const store = createStore(fakeTracker(async () => []), {
+    const store = createStore(() => fakeTracker(async () => []), {
       pullRequests: async () => { calls.push("read"); return new Map(); },
       refresh: () => { calls.push("refresh"); },
     }, database());
@@ -327,7 +327,7 @@ describe("failing syncs", () => {
       if (down) throw new Error("GitHub: rate limited");
       return [];
     };
-    const store = createStore(fakeTracker(list), { pullRequests: async () => new Map(), refresh: () => {} }, database());
+    const store = createStore(() => fakeTracker(list), { pullRequests: async () => new Map(), refresh: () => {} }, database());
     for (const wait of [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]) {
       await store.sync("me/app");
       const failed = Date.now();
@@ -361,7 +361,7 @@ describe("the stored snapshot", () => {
       refresh: () => {},
     };
     const codeHost = { pullRequests: async () => server.pulls as never, refresh: () => {} };
-    return { server, db, make: () => createStore(tracker, codeHost, db) };
+    return { server, db, make: () => createStore(() => tracker, codeHost, db) };
   }
   const changed = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 

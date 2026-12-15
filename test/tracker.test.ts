@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createReads } from "../lib/gh";
-import { githubTracker, issuesClosedBy, withClarification } from "../lib/tracker";
+import { githubDialect } from "../lib/dialect";
+import { githubTracker, withClarification } from "../lib/tracker";
 
 describe("the issues a pull request closes", () => {
   it.each([
@@ -9,7 +10,7 @@ describe("the issues a pull request closes", () => {
     "Some text.\n\nFixed me/app#15.",
     "Resolves https://github.com/me/app/issues/15",
   ])("reads %j", (body) => {
-    expect(issuesClosedBy("me/app", body)).toEqual(["15"]);
+    expect(githubDialect.issuesClosedBy("me/app", body)).toEqual(["15"]);
   });
 
   it.each([
@@ -20,7 +21,7 @@ describe("the issues a pull request closes", () => {
     "Closes https://github.com/me/other/issues/15",
     "A prefix #15",
   ])("ignores %j", (body) => {
-    expect(issuesClosedBy("me/app", body)).toEqual([]);
+    expect(githubDialect.issuesClosedBy("me/app", body)).toEqual([]);
   });
 });
 

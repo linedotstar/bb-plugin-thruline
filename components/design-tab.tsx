@@ -1,6 +1,7 @@
 // The design of a thread's issue in the side panel: its description and
 // subtasks, to read, approve or send back.
 import { useCallback, useEffect, useState } from "react";
+import { issueLabel } from "../lib/dialect";
 import type { ReactNode } from "react";
 import { Markdown, useBbNavigate, useComposer, useRpc, type ExperimentalThreadTabProps } from "@get-bb/plugin-sdk/app";
 import type { Design, ThreadCard, rpcContract } from "../server";
@@ -28,7 +29,7 @@ export function DesignTab({ threadId }: ExperimentalThreadTabProps) {
       <Page>
         {error ? <Problem>{error}</Problem> : (
           <p className="text-muted-foreground">
-            {!data ? "Loading…" : data.kind === "aside" ? `#${data.issue.id} is set aside.` : "This thread is not linked to an issue."}
+            {!data ? "Loading…" : data.kind === "aside" ? `${issueLabel(data.issue.id)} is set aside.` : "This thread is not linked to an issue."}
           </p>
         )}
       </Page>

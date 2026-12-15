@@ -7,7 +7,7 @@ import { repoFromRemote } from "./codehost";
 import type { RunGit } from "./git";
 import type { RunGh } from "./gh";
 import { OPEN_LIMIT, type Snapshot } from "./store";
-import type { githubTracker, IssueData } from "./tracker";
+import type { IssueData, TrackerFor } from "./tracker";
 
 /** How long after an issue is first seen closed it is cleaned up without being asked. */
 export const CLEANUP_DELAY_MS = 10 * 60_000;
@@ -59,7 +59,7 @@ export interface ArchiveResult {
 interface CleanupDeps {
   bb: BbPluginApi;
   db: ReturnType<BbPluginApi["storage"]["database"]>;
-  tracker: ReturnType<typeof githubTracker>;
+  trackerFor: TrackerFor;
   current(repo: string): Promise<Snapshot>;
   serial<T>(repo: string, id: string, work: () => Promise<T>): Promise<T>;
   changed(): void;
@@ -74,7 +74,7 @@ const UNKNOWN_COMMIT = /HTTP (404|410|422)/;
 export const busy = (thread: Thread) =>
   thread.status === "pending" || ["working", "waiting"].includes(threadState(thread));
 
-export function createCleanup({ bb, db, tracker, current, serial, changed, runGh, runGit }: CleanupDeps) {
+export function createCleanup({ bb, db, trackerFor, current, serial, changed, runGh, runGit }: CleanupDeps) {
   const recordOf = (repo: string, issue: string) =>
     db.prepare("SELECT * FROM cleanups WHERE repo = ? AND issue = ?").get(repo, issue) as CleanupRow | undefined;
   const forget = (repo: string, issue: string) =>
@@ -376,7 +376,7 @@ export function createCleanup({ bb, db, tracker, current, serial, changed, runGh
     // The open list is capped, so only a full one can miss a reopening.
     const finished = record && record.threads_done_at !== null && record.branches_done_at !== null;
     if (!listedOpen && finished && snapshot.open.length < OPEN_LIMIT) return;
-    const issue = await tracker.view(repo, id);
+    const issue = await trackerFor(repo).view(repo, id);
     if (issue.open) {
       forget(repo, id);
       return;
@@ -432,7 +432,7 @@ export function createCleanup({ bb, db, tracker, current, serial, changed, runGh
   /** The same cleanup for an issue just abandoned. Runs inside the issue's chain. */
   async function abandoned(repo: string, id: string): Promise<void> {
     ask(repo, id);
-    const [{ open }, issue] = await Promise.all([current(repo), tracker.view(repo, id)]);
+    const [{ open }, issue] = await Promise.all([current(repo), trackerFor(repo).view(repo, id)]);
     await run(recordOf(repo, id)!, unit(repo, issue, open));
     changed();
   }
@@ -440,7 +440,7 @@ export function createCleanup({ bb, db, tracker, current, serial, changed, runGh
   /** The Archive button: the same cleanup at once, for any reason the issue was closed. */
   function archive(repo: string, id: string, confirmed: string[] = []): Promise<ArchiveResult> {
     return serial(repo, id, async () => {
-      const [{ open }, issue] = await Promise.all([current(repo), tracker.view(repo, id)]);
+      const [{ open }, issue] = await Promise.all([current(repo), trackerFor(repo).view(repo, id)]);
       if (issue.open) throw new Error(`#${id} is not closed.`);
       if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
       ask(repo, id);

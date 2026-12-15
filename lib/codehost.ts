@@ -2,7 +2,7 @@
 // pull request closes is the tracker's to say.
 import { z } from "zod";
 import type { Reads, RunGh } from "./gh";
-import { issuesClosedBy, referencedIssue } from "./tracker";
+import { dialectFor } from "./dialect";
 
 export interface PullRequest {
   number: number;
@@ -464,7 +464,7 @@ export function githubCodeHost(
         updated.set(pr.number, pr.updated_at);
         const state = pr.merged_at ? "merged" : pr.draft ? "draft" : "open";
         const fork = (pr.head.repo?.full_name ?? repo).toLowerCase() !== repo.toLowerCase();
-        for (const issue of issuesClosedBy(repo, pr.body)) {
+        for (const issue of dialectFor(repo).issuesClosedBy(repo, pr.body)) {
           if (found.has(issue)) continue;
           found.set(issue, {
             number: pr.number,
@@ -513,7 +513,7 @@ export function githubCodeHost(
     const found = new Map<string, PullRequest>();
     for (const raw of ordered) {
       for (const reference of raw.closingIssuesReferences) {
-        const issue = referencedIssue(repo, reference);
+        const issue = dialectFor(repo).referencedIssue(repo, reference);
         if (issue === null || found.has(issue)) continue;
         found.set(issue, {
           number: raw.number,
@@ -539,7 +539,7 @@ export function githubCodeHost(
       const out = await run(["api", `repos/${repo}/pulls?state=closed&per_page=100&page=${page}`]);
       const raw = JSON.parse(out) as RestPullRequest[];
       for (const pr of raw) {
-        const issues = pr.merged_at ? issuesClosedBy(repo, pr.body) : [];
+        const issues = pr.merged_at ? dialectFor(repo).issuesClosedBy(repo, pr.body) : [];
         if (issues.length === 0) continue;
         found.push({ number: pr.number, issues, createdAt: Date.parse(pr.created_at), mergedAt: Date.parse(pr.merged_at!) });
       }

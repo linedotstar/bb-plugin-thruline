@@ -4,6 +4,7 @@
 // plugin treats an issue ID as opaque text.
 import { z } from "zod";
 import { OPEN_STAGES, SIZES, type OpenStage, type Size, type Stage } from "./board";
+import { kindFor, sameRepo, type TrackerKind } from "./dialect";
 import type { Reads, RunGh } from "./gh";
 
 export interface IssueData {
@@ -105,24 +106,6 @@ export type HistoryEvent =
   | { kind: "added" | "removed"; stage: OpenStage | null; at: number }
   | { kind: "closed" | "reopened"; at: number };
 
-export interface IssueRef {
-  repo: string;
-  id: string;
-}
-
-// Issue IDs.
-
-export const isIssueId = (value: string): boolean => /^[1-9]\d*$/.test(value);
-
-/** The ID a person or agent typed, such as "#12", or null. */
-export function parseIssueId(value: string): string | null {
-  const number = Number(value.replace(/^#/, ""));
-  return Number.isSafeInteger(number) && number > 0 ? String(number) : null;
-}
-
-/** Oldest first. */
-export const compareIds = (a: string, b: string): number => a.localeCompare(b, "en", { numeric: true });
-
 // What is written into issues, and what threads are told to do with them.
 
 const THREAD_NOTE_PREFIX = "bb thread:";
@@ -132,24 +115,6 @@ export const threadNote = (threadId: string): string =>
   `${THREAD_NOTE_PREFIX} ${threadId}\n<!-- thruline:thread ${threadId} -->`;
 
 export const keepThreadNotes = `Keep any "${THREAD_NOTE_PREFIX}" lines already in the issue.`;
-
-export const SUB_ISSUES = "GitHub sub-issues";
-
-/** What threads are told not to file an issue with, since it links no thread. */
-export const UNLINKED_CREATE_COMMAND = "gh issue create";
-
-/** The description. Outside a terminal, `--comments` prints only the comments. */
-export const viewCommand = ({ repo, id }: IssueRef): string => `gh issue view ${id} --repo ${repo}`;
-
-export const readCommand = (issue: IssueRef): string => `${viewCommand(issue)} --comments`;
-
-export const editCommand = ({ repo, id }: IssueRef): string => `gh issue edit ${id} --repo ${repo} --body-file -`;
-
-export const splitInstructions = ({ repo, id }: IssueRef): string =>
-  `If it needs more than one pull request, split it into ${SUB_ISSUES}, one per pull request, in the order they should be built. Create each with \`gh issue create --repo ${repo}\`, then add it with \`gh api repos/${repo}/issues/${id}/sub_issues -F sub_issue_id="$(gh api repos/${repo}/issues/<new number> --jq .id)"\`. An issue that needs only one has no sub-issues.`;
-
-/** The words that make a pull request close the issue. */
-export const closingKeyword = (id: string): string => `Closes #${id}`;
 
 // What Thruline writes into a design: clarifications, under one heading.
 
@@ -182,28 +147,6 @@ export function withClarification(body: string, { date, question, answer }: Clar
   const end = next ? from + next.index : body.length;
   const rest = body.slice(end);
   return `${body.slice(0, end).trimEnd()}\n\n${entry}${rest ? `\n\n${rest}` : ""}`;
-}
-
-// Which issues a pull request closes.
-
-// "Closes #1", "fixes: owner/repo#1" or "resolves https://github.com/owner/repo/issues/1".
-const CLOSING =
-  /\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+(?:([\w.-]+\/[\w.-]+)?#|https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/)(\d+)/gi;
-
-/** The issues of this repository that a pull request's description closes. */
-export function issuesClosedBy(repo: string, body: string | null): string[] {
-  const ids = new Set<string>();
-  for (const [, short, url, number] of (body ?? "").matchAll(CLOSING)) {
-    if (sameRepo(repo, short ?? url ?? repo)) ids.add(String(Number(number)));
-  }
-  return [...ids];
-}
-
-/** The ID behind one of GitHub's closing references, or null when it is another repository's. */
-export function referencedIssue(repo: string, reference: { number: number; url: string }): string | null {
-  return reference.url.toLowerCase().startsWith(`https://github.com/${repo}/issues/`.toLowerCase())
-    ? String(reference.number)
-    : null;
 }
 
 // Stages are labels.
@@ -357,8 +300,6 @@ interface RestBlocker {
 const REST_PAGE = 100;
 const UNREADABLE = "unreadable links";
 
-const sameRepo = (repo: string, other: string) => other.toLowerCase() === repo.toLowerCase();
-
 /** What GitHub shows for a deleted account. */
 const DELETED_AUTHOR = "ghost";
 
@@ -479,8 +420,36 @@ function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Om
   };
 }
 
+/** What the plugin needs of an issue tracker. Issue IDs are opaque text to the caller. */
+export interface Tracker {
+  /** When the issue was labelled, closed and reopened. */
+  history(repo: string, id: string): Promise<HistoryEvent[]>;
+  list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]>;
+  view(repo: string, id: string): Promise<IssueData>;
+  /** The description as the tracker has it now. */
+  body(repo: string, id: string): Promise<string>;
+  /** The projects of the newest open issues. A failure is returned, not thrown. */
+  projects(repo: string, limit: number): Promise<IssueProjects>;
+  /** The next read of the projects asks the tracker again. */
+  refresh(repo: string): void;
+  /** Creates an issue in the stage, or in none, which leaves it off the board. Returns its ID. */
+  create(repo: string, title: string, body: string, stage: OpenStage | null): Promise<string>;
+  setStage(repo: string, id: string, stage: OpenStage): Promise<void>;
+  setAside(repo: string, id: string): Promise<void>;
+  setSize(repo: string, id: string, size: Size): Promise<void>;
+  comment(repo: string, id: string, body: string): Promise<void>;
+  clarify(repo: string, id: string, clarification: Clarification): Promise<void>;
+  close(repo: string, id: string, reason?: "completed" | "not planned"): Promise<void>;
+}
+
+/** The tracker that holds a repository's issues. */
+export type TrackerFor = (repo: string) => Tracker;
+
+/** A registry of the trackers by kind: a repository gets the one it is bound to (`bindRepo`), GitHub by default. */
+export const createTrackers = (trackers: Record<TrackerKind, Tracker>): TrackerFor => (repo) => trackers[kindFor(repo)];
+
 /** `rest` chooses the REST reads, which the real `gh` uses. */
-export function githubTracker(run: RunGh, reads: Reads, rest: boolean) {
+export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker {
   const labelled = new Set<string>();
 
   async function ensureSizeLabels(repo: string): Promise<void> {

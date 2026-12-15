@@ -2,6 +2,7 @@
 // from subtask threads and closing a split issue. Messages go through an outbox
 // and every start is recorded, so restarts and repeated requests change nothing.
 import type { Stage } from "./board";
+import { issueLabel } from "./dialect";
 import type { PullRequest } from "./codehost";
 import type { IssueData, SubIssue } from "./tracker";
 import type { FlowContext, LiveThread } from "./flow";
@@ -62,7 +63,7 @@ export interface SubtaskState {
 }
 
 export function createLead(context: FlowContext) {
-  const { bb, tracker, db, changed, serial, allThreads } = context;
+  const { bb, trackerFor, db, changed, serial, allThreads } = context;
 
   const leadRow = (repo: string, id: string) =>
     db.prepare("SELECT * FROM leads WHERE repo = ? AND issue = ?").get(repo, id) as LeadRow | undefined;
@@ -77,7 +78,7 @@ export function createLead(context: FlowContext) {
 
   /** For commands that would start or message threads of a set-aside issue. */
   async function refuseAside(repo: string, id: string): Promise<void> {
-    if ((await tracker.view(repo, id)).aside) throw asideError(id);
+    if ((await trackerFor(repo).view(repo, id)).aside) throw asideError(id);
   }
 
   function saveLead(repo: string, id: string, lead: Omit<LeadRow, "repo" | "issue" | "since">): void {
@@ -210,27 +211,27 @@ export function createLead(context: FlowContext) {
   /** Why the Lead cannot start this subtask now, or null. */
   function refusal(repo: string, issue: IssueData, id: string): string | null {
     if (issue.subIssues.length === 0) {
-      return id === issue.id ? null : `#${id} is not a subtask of #${issue.id}.`;
+      return id === issue.id ? null : `${issueLabel(id)} is not a subtask of ${issueLabel(issue.id)}.`;
     }
     const sub = issue.subIssues.find((candidate) => candidate.id === id && candidate.local);
-    if (!sub) return `#${id} is not a subtask of #${issue.id}.`;
-    if (sub.state !== "open") return `#${id} is closed.`;
-    if (!isApproved(repo, id, issue.id)) return `#${id} waits for the user's approval.`;
-    if (sub.waitsOn.length > 0) return `#${id} waits on ${sub.waitsOn.join(", ")}.`;
+    if (!sub) return `${issueLabel(id)} is not a subtask of ${issueLabel(issue.id)}.`;
+    if (sub.state !== "open") return `${issueLabel(id)} is closed.`;
+    if (!isApproved(repo, id, issue.id)) return `${issueLabel(id)} waits for the user's approval.`;
+    if (sub.waitsOn.length > 0) return `${issueLabel(id)} waits on ${sub.waitsOn.join(", ")}.`;
     const { active, next } = pick(repo, issue);
-    if (active !== null && active !== id) return `#${active} is under way. Subtasks are worked one at a time.`;
-    if (active === null && next !== id) return `#${next} comes first.`;
+    if (active !== null && active !== id) return `${issueLabel(active)} is under way. Subtasks are worked one at a time.`;
+    if (active === null && next !== id) return `${issueLabel(String(next))} comes first.`;
     return null;
   }
 
   async function startDesign(repo: string, sub: SubIssue, parent: string, projectId: string): Promise<string> {
     const { id } = sub;
-    if (context.buildRow(repo, id)) throw new Error(`#${id} is already being built.`);
+    if (context.buildRow(repo, id)) throw new Error(`${issueLabel(id)} is already being built.`);
     const row = subtaskRow(repo, id);
-    if (row?.design_thread && (await alive(row.design_thread))) return `#${id} already has a Design thread.`;
+    if (row?.design_thread && (await alive(row.design_thread))) return `${issueLabel(id)} already has a Design thread.`;
     const threadId = await context.spawn(
       projectId,
-      `Design #${id}: ${sub.title}`,
+      `Design ${issueLabel(id)}: ${sub.title}`,
       subDesignRules({ repo, id, parent }),
       { role: "design", repo, issue: id },
       parent,
@@ -241,7 +242,7 @@ export function createLead(context: FlowContext) {
       saveDesign(repo, id, parent, "writing", threadId);
     })();
     changed();
-    return `Started the Design thread of #${id}. Its build follows once the design is checked.`;
+    return `Started the Design thread of ${issueLabel(id)}. Its build follows once the design is checked.`;
   }
 
   /** The Lead's request to start a subtask, or the issue itself when it has no sub-issues. */
@@ -250,14 +251,14 @@ export function createLead(context: FlowContext) {
     if (!lead) throw new Error("Only a Lead thread starts subtasks.");
     const { repo } = lead;
     return serial(repo, lead.issue, async () => {
-      const issue = await tracker.view(repo, lead.issue);
+      const issue = await trackerFor(repo).view(repo, lead.issue);
       const sub = issue.subIssues.find((candidate) => candidate.id === id);
       const split = issue.subIssues.length > 0;
       if (issue.aside) throw asideError(issue.id);
       const stage = issue.stage;
       // A repeated request for a finished build arrives when the card is already in Your review.
       if (!issue.open || (stage !== "building" && stage !== "review")) {
-        throw new Error(`#${issue.id} is not in Building.`);
+        throw new Error(`${issueLabel(issue.id)} is not in Building.`);
       }
       const refused = refusal(repo, issue, id);
       if (refused) throw new Error(refused);
@@ -267,10 +268,10 @@ export function createLead(context: FlowContext) {
       }
       const row = split ? subtaskRow(repo, id) : undefined;
       if (row?.design && row.design !== "approved" && row.design_thread && (await alive(row.design_thread))) {
-        throw new Error(`The design of #${id} is not approved yet.`);
+        throw new Error(`The design of ${issueLabel(id)} is not approved yet.`);
       }
       const started = await context.startBuild(repo, sub ?? issue, split ? issue.id : null, lead.project_id);
-      return started ? `Started the build of #${id}.` : `#${id} already has a Build thread.`;
+      return started ? `Started the build of ${issueLabel(id)}.` : `${issueLabel(id)} already has a Build thread.`;
     });
   }
 
@@ -282,7 +283,7 @@ export function createLead(context: FlowContext) {
     const reply = await serial(repo, parent, async () => {
       await refuseAside(repo, parent);
       const row = subtaskRow(repo, id)!;
-      if (row.design === "checking" || row.design === "approved") return `The design of #${id} is already in.`;
+      if (row.design === "checking" || row.design === "approved") return `The design of ${issueLabel(id)} is already in.`;
       const live = new Set((await allThreads()).map((thread) => thread.id));
       const checker = designers(repo, parent).find((designer) => live.has(designer));
       db.transaction(() => {
@@ -291,8 +292,8 @@ export function createLead(context: FlowContext) {
       })();
       changed();
       return checker
-        ? `The design of #${id} is being checked.`
-        : `#${parent} has no Design thread, so the user has to approve the design of #${id}.`;
+        ? `The design of ${issueLabel(id)} is being checked.`
+        : `${issueLabel(parent)} has no Design thread, so the user has to approve the design of ${issueLabel(id)}.`;
     });
     await flush();
     return reply;
@@ -315,14 +316,14 @@ export function createLead(context: FlowContext) {
          WHERE t.thread_id = ? AND t.role = 'design' AND s.issue = ?`,
       )
       .get(threadId, id) as { repo: string; parent: string } | undefined;
-    if (!found) throw new Error(`Only the issue's Design thread checks the design of #${id}.`);
+    if (!found) throw new Error(`Only the issue's Design thread checks the design of ${issueLabel(id)}.`);
     const { repo, parent } = found;
     const reply = await serial(repo, parent, async () => {
       await refuseAside(repo, parent);
       const row = subtaskRow(repo, id)!;
       if (row.design === "approved" && check.result === "pass") return "Already recorded.";
       if (row.design !== "checking" || !row.design_thread) {
-        throw new Error(`The design of #${id} is not waiting for a check.`);
+        throw new Error(`The design of ${issueLabel(id)} is not waiting for a check.`);
       }
       const design = ({ pass: "approved", revise: "writing", "changes-design": "ask" } as const)[check.result];
       db.transaction(() => {
@@ -336,7 +337,7 @@ export function createLead(context: FlowContext) {
         // The check retries a build that cannot start now.
         try {
           const lead = leadRow(repo, parent);
-          if (lead) await buildDesigned(repo, await tracker.view(repo, parent), lead.project_id);
+          if (lead) await buildDesigned(repo, await trackerFor(repo).view(repo, parent), lead.project_id);
         } catch (error) {
           bb.log.warn(`build of ${repo}#${id} not started yet: ${String(error)}`);
         }
@@ -356,10 +357,10 @@ export function createLead(context: FlowContext) {
     guard?: (issue: IssueData) => Promise<void>,
   ): Promise<void> {
     await serial(repo, parent, async () => {
-      const issue = await tracker.view(repo, parent);
+      const issue = await trackerFor(repo).view(repo, parent);
       await guard?.(issue);
       if (!issue.subIssues.some((sub) => sub.id === id && sub.local)) {
-        throw new Error(`#${id} is not a subtask of #${parent}.`);
+        throw new Error(`${issueLabel(id)} is not a subtask of ${issueLabel(parent)}.`);
       }
       db.transaction(() => {
         markApproved(repo, id, parent);
@@ -377,7 +378,7 @@ export function createLead(context: FlowContext) {
     const stage = issue.stage;
     if (!lead || !issue.open || (stage !== "building" && stage !== "review")) return;
     if (allCompleted(issue)) {
-      await tracker.close(repo, issue.id);
+      await trackerFor(repo).close(repo, issue.id);
       changed();
       return;
     }
@@ -402,12 +403,12 @@ export function createLead(context: FlowContext) {
 
   async function question(threadId: string, id: string, text: string): Promise<string> {
     const thread = unitThread(threadId, id);
-    if (!thread) throw new Error(`This thread does not work on #${id}.`);
+    if (!thread) throw new Error(`This thread does not work on ${issueLabel(id)}.`);
     const { repo, role } = thread;
     const parent = context.buildRow(repo, id)?.parent ?? subtaskRow(repo, id)?.parent ?? id;
     await refuseAside(repo, parent);
     const lead = await liveLead(repo, parent);
-    if (!lead) throw new Error(`#${id} has no Lead to ask. Ask the user here.`);
+    if (!lead) throw new Error(`${issueLabel(id)} has no Lead to ask. Ask the user here.`);
     const sent = questions(repo, id).some((row) =>
       row.thread_id === threadId && row.text === text && row.lead === lead.thread_id);
     if (!sent) {
@@ -430,7 +431,7 @@ export function createLead(context: FlowContext) {
     const rows = db
       .prepare("SELECT * FROM questions WHERE repo = ? AND issue = ? AND parent = ?")
       .all(lead.repo, id, lead.issue) as QuestionRow[];
-    if (rows.length === 0) throw new Error(`Nobody has asked about #${id}.`);
+    if (rows.length === 0) throw new Error(`Nobody has asked about ${issueLabel(id)}.`);
     return { lead, rows };
   }
 
@@ -440,7 +441,7 @@ export function createLead(context: FlowContext) {
     const consult = consults.consultRow(lead.repo, id);
     const reachable = consult !== undefined && (await alive(consult.thread_id));
     const mine = reachable ? rows.filter((row) => !row.consulted) : rows;
-    if (mine.length === 0) throw new Error(`#${id} is with the Design thread. Wait for it.`);
+    if (mine.length === 0) throw new Error(`${issueLabel(id)} is with the Design thread. Wait for it.`);
     return { lead, rows: mine, abandoned: !reachable && consult !== undefined && consult.findings === null };
   }
 
@@ -504,7 +505,7 @@ export function createLead(context: FlowContext) {
     const stage = issue.stage;
     if (!lead || (stage !== "building" && stage !== "review")) return null;
     const dropped = issue.subIssues.find((sub) => sub.state === "dropped");
-    if (dropped) return `#${dropped.id} closed as not planned`;
+    if (dropped) return `${issueLabel(dropped.id)} closed as not planned`;
     const thread = live.get(lead.thread_id);
     if (stage === "building") {
       if (!thread) return "Lead thread is gone";

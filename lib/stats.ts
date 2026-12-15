@@ -1,6 +1,7 @@
 // What the stats page shows, computed from what was read of GitHub and the
 // approval times. Pure: nothing here reads anything.
 import { SIZES, type OpenStage, type Size } from "./board";
+import { issueLabel } from "./dialect";
 import type { MergedPull } from "./codehost";
 import type { CostRole, IssueCost, RoleTokens, Tokens } from "./cost";
 import type { Category } from "./interruptions";
@@ -681,7 +682,7 @@ export function calloutsOf(stats: Stats, costs: CostStats | null): Callout[] {
   }
 
   const most = rework.mostRounds;
-  if (most && most.rounds >= 3) say(`#${most.unit} took ${most.rounds} review rounds.`, { id: most.unit, url: most.url });
+  if (most && most.rounds >= 3) say(`${issueLabel(most.unit)} took ${most.rounds} review rounds.`, { id: most.unit, url: most.url });
 
   const median = costs?.medianPerPoint ?? null;
   if (costs && median) {
@@ -690,7 +691,7 @@ export function calloutsOf(stats: Stats, costs: CostStats | null): Callout[] {
       .sort((a, b) => b.perPoint! - a.perPoint!)[0];
     if (dearest) {
       say(
-        `#${dearest.id} cost ${(dearest.perPoint! / median).toFixed(1)} times the median per point.`,
+        `${issueLabel(dearest.id)} cost ${(dearest.perPoint! / median).toFixed(1)} times the median per point.`,
         { id: dearest.id, url: dearest.url },
       );
     }

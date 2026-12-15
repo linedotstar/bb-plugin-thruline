@@ -3,6 +3,7 @@
 // written into the design. A unit of work has at most one open consultation,
 // recorded so that restarts and repeated commands send nothing twice.
 import { asideError } from "./aside";
+import { issueLabel } from "./dialect";
 import type { FlowContext, LiveThread } from "./flow";
 import { QUESTION, WAITING_ON_DESIGN } from "./labels";
 import {
@@ -53,7 +54,7 @@ export interface Unit {
 }
 
 export function createConsults(context: FlowContext, outbox: Outbox) {
-  const { db, tracker, changed, serial, allThreads } = context;
+  const { db, trackerFor, changed, serial, allThreads } = context;
 
   const consultRow = (repo: string, id: string) =>
     db.prepare("SELECT * FROM consults WHERE repo = ? AND issue = ?").get(repo, id) as ConsultRow | undefined;
@@ -77,10 +78,10 @@ export function createConsults(context: FlowContext, outbox: Outbox) {
     const live = new Set((await allThreads()).map((thread) => thread.id));
     const found = outbox.designers(repo, parent).find((threadId) => live.has(threadId));
     if (found) return found;
-    const { title } = await tracker.view(repo, parent);
+    const { title } = await trackerFor(repo).view(repo, parent);
     const threadId = await context.spawn(
       projectId,
-      `Design #${parent}: ${title}`,
+      `Design ${issueLabel(parent)}: ${title}`,
       consultRules({ repo, id: parent }),
       { role: "design", repo, issue: parent, consult: true },
       parent,
@@ -100,7 +101,7 @@ export function createConsults(context: FlowContext, outbox: Outbox) {
   ): Promise<string> {
     const before = consultRow(repo, id);
     const reachable = before !== undefined && (await alive(before.thread_id));
-    if (reachable && !fresh) return `#${id} is already with the Design thread. Wait for it.`;
+    if (reachable && !fresh) return `${issueLabel(id)} is already with the Design thread. Wait for it.`;
     const threadId = await designer(repo, parent, projectId);
     db.transaction(() => {
       const open = consultRow(repo, id);
@@ -174,7 +175,7 @@ export function createConsults(context: FlowContext, outbox: Outbox) {
       )
       .get(threadId, id) as ConsultRow | undefined;
     if (!row) {
-      throw new Error(`Only a Lead thread answers questions, and nothing about #${id} waits on this thread as the issue's Design thread.`);
+      throw new Error(`Only a Lead thread answers questions, and nothing about ${issueLabel(id)} waits on this thread as the issue's Design thread.`);
     }
     return row;
   }
@@ -186,9 +187,9 @@ export function createConsults(context: FlowContext, outbox: Outbox) {
     const write = async () => {
       const row = consulted(threadId, id);
       // Nothing is sent and it all stays open unless this succeeds.
-      await tracker.clarify(repo, target, {
+      await trackerFor(repo).clarify(repo, target, {
         date: new Date().toISOString().slice(0, 10),
-        question: row.question ?? row.escalated ?? `Do the blocking reviews of #${id} come from how the design reads?`,
+        question: row.question ?? row.escalated ?? `Do the blocking reviews of ${issueLabel(id)} come from how the design reads?`,
         answer: text,
       });
       db.transaction(() => {
@@ -213,7 +214,7 @@ export function createConsults(context: FlowContext, outbox: Outbox) {
         remove(repo, id);
       })();
       changed();
-      return `Written into #${target} and sent on.`;
+      return `Written into ${issueLabel(target)} and sent on.`;
     };
     // The unit's chain too, so no review check joins while this is being written.
     const reply = await serial(repo, parent, () => (id === parent ? write() : serial(repo, id, write)));
@@ -234,9 +235,9 @@ export function createConsults(context: FlowContext, outbox: Outbox) {
   async function stands(threadId: string, id: string): Promise<string> {
     const { repo, parent } = consulted(threadId, id);
     const reply = await serial(repo, parent, async () => {
-      if ((await tracker.view(repo, parent)).aside) throw asideError(parent);
+      if ((await trackerFor(repo).view(repo, parent)).aside) throw asideError(parent);
       const row = consulted(threadId, id);
-      if (!row.findings) throw new Error(`No reviews of #${id} are waiting to be checked. Use \`answer\`.`);
+      if (!row.findings) throw new Error(`No reviews of ${issueLabel(id)} are waiting to be checked. Use \`answer\`.`);
       const build = context.buildRow(repo, id);
       db.transaction(() => {
         endCheck(row);

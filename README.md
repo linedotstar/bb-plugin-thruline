@@ -417,8 +417,10 @@ Thruline starts use the Lead's.
 
 ## How it stores things
 
-Code that knows how issues are stored in GitHub is all in `lib/tracker.ts`; pull requests, checks,
-reviews and comments are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
+Code that knows how issues are stored in GitHub is all in `lib/tracker.ts`, behind the `Tracker` interface;
+`lib/dialect.ts` holds the matching words (ID format and display, the commands threads are told to use,
+closing keywords), and `trackerFor(repo)` picks a repository's tracker. Pull requests, checks, reviews and
+comments are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
 
 An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`; `thruline:aside`
 while set aside), a unit's size is its `size:S`, `size:M` or `size:L` label, and its subtasks are its GitHub

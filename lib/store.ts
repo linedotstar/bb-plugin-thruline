@@ -5,7 +5,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { pullRequestSchema, type githubCodeHost, type PullRequest } from "./codehost";
 import type { RunGh } from "./gh";
-import { issueDataSchema, issueProjectsSchema, type githubTracker, type IssueData, type IssueProjects } from "./tracker";
+import { issueDataSchema, issueProjectsSchema, type IssueData, type IssueProjects, type Tracker } from "./tracker";
 
 export const POLL_MS = 15_000;
 export const MAX_POLL_MS = 5 * 60_000;
@@ -112,7 +112,7 @@ function parse(body: string): Snapshot | null {
 }
 
 export function createStore(
-  tracker: Pick<ReturnType<typeof githubTracker>, "list" | "projects" | "refresh">,
+  trackerFor: (repo: string) => Pick<Tracker, "list" | "projects" | "refresh">,
   codeHost: Pick<ReturnType<typeof githubCodeHost>, "pullRequests" | "refresh">,
   db: Database,
 ) {
@@ -169,10 +169,10 @@ export function createStore(
       let failure: unknown;
       try {
         const [open, closed, pullRequests, projects] = await Promise.all([
-          tracker.list(repo, "open", OPEN_LIMIT),
-          tracker.list(repo, "closed", 30),
+          trackerFor(repo).list(repo, "open", OPEN_LIMIT),
+          trackerFor(repo).list(repo, "closed", 30),
           codeHost.pullRequests(repo),
-          tracker.projects(repo, OPEN_LIMIT),
+          trackerFor(repo).projects(repo, OPEN_LIMIT),
         ]);
         snapshot = { open, closed, pullRequests, projects };
       } catch (error) {
@@ -223,7 +223,7 @@ export function createStore(
     entry.viewedAt = Date.now();
     if (refresh) {
       codeHost.refresh(repo);
-      tracker.refresh(repo);
+      trackerFor(repo).refresh(repo);
       // One already running may have read before the user asked.
       await entry.running;
     }

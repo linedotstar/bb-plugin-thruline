@@ -1,6 +1,7 @@
 // Thruline frontend: the Track button on threads and the list page, and it
 // registers the banner above the composer and the design tab.
 import { Component, Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { issueLabel } from "./lib/dialect";
 import type { DragEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { AsideIssue, Card, ThreadRef, rpcContract } from "./server";
@@ -496,7 +497,7 @@ function IssueItem({
     const own = needs.filter((need) => need.of === id);
     return (
       <div className="flex items-start gap-3">
-        <Flow name={`#${id}`} steps={steps} />
+        <Flow name={`${issueLabel(id)}`} steps={steps} />
         {own.length > 0 ? (
           <Actions needs={own} steps={steps} row={row} projectId={projectId} repo={repo} act={act} />
         ) : null}
@@ -515,7 +516,7 @@ function IssueItem({
       draggable={Boolean(ordering)}
       onDragStart={(event: DragEvent) => {
         event.dataTransfer.effectAllowed = "move";
-        event.dataTransfer.setData("text/plain", `#${row.id} ${row.title}`);
+        event.dataTransfer.setData("text/plain", `${issueLabel(row.id)} ${row.title}`);
         ordering?.onDrag(row.id);
       }}
       onDragEnd={() => ordering?.onDrag(null)}
@@ -574,7 +575,7 @@ function IssueItem({
                 id={`thruline-${way}-${ordering.group}-${row.id}`}
                 size="sm"
                 variant="ghost"
-                aria-label={`Move #${row.id} ${way}`}
+                aria-label={`Move ${issueLabel(row.id)} ${way}`}
                 disabled={target === undefined}
                 onClick={() => ordering.reorder(row.id, target!)}
               >
