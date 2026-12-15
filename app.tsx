@@ -665,6 +665,8 @@ function ListPage({ subPath }: { subPath: string }) {
   const [spent, setSpent] = useState<Spent | null>(() => (projectId ? readCosts<Spent>(localStorage, projectId)?.value ?? null : null));
   // When the board on screen was read, and the project whose live read has come in.
   const [savedAt, setSavedAt] = useState<number | null>(() => (projectId ? readBoard<Board>(localStorage, projectId)?.savedAt ?? null : null));
+  // The project the board on screen belongs to.
+  const [shownFor, setShownFor] = useState<string | null>(() => (projectId && readBoard<Board>(localStorage, projectId) ? projectId : null));
   const [liveFor, setLiveFor] = useState<string | null>(null);
   // Numbers the costs calls, so a slow answer never replaces a newer one.
   const asked = useRef(0);
@@ -717,6 +719,7 @@ function ListPage({ subPath }: { subPath: string }) {
         writeBoard(localStorage, selected, result, Date.now());
         if (current.current !== selected) return;
         setBoard(result);
+        setShownFor(selected);
         setLiveFor(selected);
         setSavedAt(null);
         setError(null);
@@ -742,6 +745,7 @@ function ListPage({ subPath }: { subPath: string }) {
     // Until the live read comes in, show what this project showed last.
     setLiveFor(null);
     if (selected) {
+      setShownFor(selected);
       setBoard(readBoard<Board>(localStorage, selected)?.value ?? null);
       setSavedAt(readBoard<Board>(localStorage, selected)?.savedAt ?? null);
       setSpent(readCosts<Spent>(localStorage, selected)?.value ?? null);
@@ -755,11 +759,11 @@ function ListPage({ subPath }: { subPath: string }) {
 
   // Put the scroll position back once this project has something to scroll.
   useEffect(() => {
-    if (!board || !selected || restored.current === selected) return;
+    if (!board || !selected || shownFor !== selected || restored.current === selected) return;
     restored.current = selected;
     top.current = readScroll(localStorage, selected);
     if (page.current) page.current.scrollTop = top.current;
-  }, [board, selected]);
+  }, [board, selected, shownFor]);
   const onScroll = () => {
     if (!selected || restored.current !== selected || !page.current) return;
     top.current = page.current.scrollTop;
