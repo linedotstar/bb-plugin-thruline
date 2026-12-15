@@ -11,7 +11,7 @@ import {
 } from "./lib/board";
 import { createCleanup, type Archived } from "./lib/cleanup";
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
-import { COST_ROLES, issueCosts, type LinkedThread } from "./lib/cost";
+import { COST_ROLES, issueCosts, issueTokens, type LinkedThread, type UsageCache } from "./lib/cost";
 import { botName, createEvents } from "./lib/events";
 import { MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
 import { asideError } from "./lib/aside";
@@ -22,7 +22,8 @@ import { createReads, execGh, mapLimited, type RunGh } from "./lib/gh";
 import { execGit, type RunGit } from "./lib/git";
 import { FILING_NOTE, designRules } from "./lib/roles";
 import {
-  CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, isCompleted, periodOf, pullsOf, statsOf, type StatsWindow,
+  CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, costStatsOf, isCompleted, periodOf, pullsOf, statsOf,
+  type StatsWindow,
 } from "./lib/stats";
 import { POLL_MS, conditionalReads, createStore } from "./lib/store";
 import { blockedOf, githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
@@ -195,6 +196,7 @@ const rework = z.object({
   units: z.number(),
   unreviewed: z.number(),
   firstPass: z.number(),
+  mostRounds: z.object({ unit: z.string(), url: z.string(), rounds: z.number() }).nullable(),
   rounds: z.array(z.object({ group: z.enum(["all", ...SIZES]), count: z.number(), median: z.number().nullable() })),
   pulls: z.number(),
   conflicted: z.number(),
@@ -233,6 +235,7 @@ const statsResult = z.object({
     split: z.boolean(),
     points: z.number().nullable(),
     unsized: z.number(),
+    units: z.number(),
     completedAt: z.number(),
     cycle: z.number().nullable(),
     waiting: z.number().nullable(),
@@ -244,6 +247,32 @@ const statsResult = z.object({
   })),
 });
 export type StatsResult = z.infer<typeof statsResult>;
+const costFigures = z.object({
+  total: z.number().nullable(),
+  medianPerIssue: z.number().nullable(),
+  perPoint: z.number().nullable(),
+  estimated: z.boolean(),
+});
+const statsCostResult = z.object({
+  ...costFigures.shape,
+  previous: costFigures.nullable(),
+  completed: z.number(),
+  unpriced: z.number(),
+  pointed: z.number(),
+  medianPerPoint: z.number().nullable(),
+  bySize: z.array(z.object({ size, count: z.number(), median: z.number().nullable() })),
+  roles: z.array(z.object({ role: z.enum(COST_ROLES), total: z.number() })),
+  issues: z.array(z.object({
+    id: z.string(), url: z.string(), completedAt: z.number(), cost: z.number(), estimated: z.boolean(),
+    perPoint: z.number().nullable(),
+  })),
+  tokens: z.array(z.object({
+    role: z.enum(COST_ROLES), input: z.number(), output: z.number(), cacheRead: z.number(), cacheWrite: z.number(),
+    model: z.string().nullable(), units: z.number(),
+  })),
+  threads: z.number(),
+  unread: z.number(),
+});
 
 export const rpcContract = defineRpcContract({
   projects: {
@@ -299,6 +328,11 @@ export const rpcContract = defineRpcContract({
   stats: {
     input: z.object({ projectId: z.string(), window: z.enum(WINDOWS) }),
     output: statsResult,
+  },
+  // Apart from `stats`, so that a slow Burn never delays the page. Null without Burn, or with no thread to ask about.
+  statsCosts: {
+    input: z.object({ projectId: z.string(), window: z.enum(WINDOWS) }),
+    output: z.object({ costs: statsCostResult.nullable() }),
   },
   track: { input: z.object({ threadId: z.string() }), output: ok },
   dismiss: { input: z.object({ threadId: z.string() }), output: ok },
@@ -1000,6 +1034,13 @@ export function createThruline(
           if (designVersion(await tracker.body(repo, issue.id), issue) !== seen) throw new DesignChanged();
         };
 
+    /** The threads ever linked to an issue of the repository. */
+    const linkedThreads = (repo: string) => db.prepare(
+      "SELECT thread_id AS threadId, issue, role FROM threads WHERE repo = ? AND issue IS NOT NULL",
+    ).all(repo) as LinkedThread[];
+    /** A sub-issue elsewhere may share its number with an issue here. */
+    const localSubIssueIds = (issue: IssueData) => issue.subIssues.filter((sub) => sub.local).map((sub) => sub.id);
+
     /** Apart from `board`, so that a slow Burn never delays the list. */
     async function costs(projectId: string) {
       const repo = await repoFor(projectId);
@@ -1007,14 +1048,10 @@ export function createThruline(
       const { open, closed } = await store.read(repo, false);
       const issues = [...open, ...closed].filter((issue) => issue.parent === null).map((issue) => ({
         id: issue.id,
-        // A sub-issue elsewhere may share its number with an issue here.
-        subIssueIds: issue.subIssues.filter((sub) => sub.local).map((sub) => sub.id),
+        subIssueIds: localSubIssueIds(issue),
       }));
-      const linked = db.prepare(
-        "SELECT thread_id AS threadId, issue, role FROM threads WHERE repo = ? AND issue IS NOT NULL",
-      ).all(repo) as LinkedThread[];
       try {
-        return { repo, costs: await issueCosts(issues, linked, bb.sdk) };
+        return { repo, costs: await issueCosts(issues, linkedThreads(repo), bb.sdk) };
       } catch (error) {
         // Burn is not installed or is off, or its answer changed.
         bb.log.debug(`no costs: ${String(error)}`);
@@ -1058,7 +1095,47 @@ export function createThruline(
       return { repo, more: closed.length > CLOSED_LIMIT, ...found };
     }
 
+    /** Threads of completed issues, so each is asked about its tokens only once while the server runs. */
+    const usage: UsageCache = new Map();
+
+    async function statsCosts(projectId: string, window: StatsWindow) {
+      const repo = await repoFor(projectId);
+      if (!repo) throw new Error("That project has no GitHub repository.");
+      const now = Date.now();
+      // As `stats` reads them, so that the two share one read when they run together.
+      const closed = (await tracker.list(repo, "closed", CLOSED_LIMIT + 1)).slice(0, CLOSED_LIMIT);
+      const { start, previousStart } = periodOf(window, now);
+      const completed = closed.filter((issue) => isCompleted(issue) && closedSince(issue, previousStart));
+      const linked = linkedThreads(repo);
+      const entries = completed.flatMap((issue) => {
+        const subIssueIds = localSubIssueIds(issue);
+        // The sub-issues on their own too, for what each unit cost.
+        return [{ id: issue.id, subIssueIds }, ...subIssueIds.map((id) => ({ id, subIssueIds: [] }))];
+      });
+      // With no thread to ask Burn about, there is no telling that it is there.
+      const asked = new Set(entries.map((entry) => entry.id));
+      if (!linked.some((thread) => asked.has(thread.issue))) return { costs: null };
+      try {
+        const costs = await issueCosts(entries, linked, bb.sdk, { free: true });
+        const tokens = await issueTokens(
+          completed.filter((issue) => closedSince(issue, start))
+            .map((issue) => ({ id: issue.id, subIssueIds: localSubIssueIds(issue), done: issue.closedAt! })),
+          linked,
+          bb.sdk,
+          usage,
+        );
+        return { costs: costStatsOf(window, now, { issues: completed, costs, tokens }) };
+      } catch (error) {
+        // Burn is not installed or is off, or its answer changed.
+        bb.log.debug(`no costs: ${String(error)}`);
+        return { costs: null };
+      }
+    }
+
     bb.rpc.register(rpcContract, {
+      statsCosts({ projectId, window }) {
+        return statsCosts(projectId, window);
+      },
       stats({ projectId, window }) {
         return stats(projectId, window);
       },

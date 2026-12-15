@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { MergedPull } from "../lib/codehost";
 import { createReads, mapLimited } from "../lib/gh";
-import { duration, periodOf, statsOf, timesOf, type StatsInput } from "../lib/stats";
+import type { IssueCost, RoleTokens } from "../lib/cost";
+import {
+  calloutsOf, costPerBucket, costStatsOf, duration, hitRate, periodOf, statsOf, timesOf, type CostInput, type StatsInput,
+} from "../lib/stats";
 import { githubTracker, type HistoryEvent, type IssueData, type SubIssue } from "../lib/tracker";
 
 const HOUR = 3_600_000;
@@ -279,5 +282,128 @@ describe("reading for the stats", () => {
       throw new Error("rate limited");
     })).rejects.toThrow("rate limited");
     expect(started).toBe(8);
+  });
+});
+
+const cost = (id: number, total: number, estimated = false): IssueCost =>
+  ({ id: String(id), total, estimated, roles: [{ role: "build", total }] });
+const costInput = (issues: IssueData[], patch: Partial<CostInput> = {}): CostInput =>
+  ({ issues, costs: [], tokens: { roles: [], threads: 0, unread: 0 }, ...patch });
+const roleTokens = (patch: Partial<RoleTokens> = {}): RoleTokens =>
+  ({ role: "build", input: 60, output: 5, cacheRead: 30, cacheWrite: 10, model: "m", issues: [], ...patch });
+
+describe("cost figures", () => {
+  const now = at(20, 12);
+
+  it("sums the completed issues of each window, leaving out those with no cost", () => {
+    const issues = [
+      issue(1, at(19)), issue(2, at(18), { size: "L" }), issue(3, at(17), { size: null }), issue(4, at(16)),
+      issue(5, at(10)),
+    ];
+    const found = costStatsOf("7", now, costInput(issues, {
+      costs: [cost(1, 2), cost(2, 4, true), cost(3, 9), cost(5, 1)],
+    }));
+    expect(found).toMatchObject({
+      total: 15, estimated: true, completed: 4, unpriced: 1, medianPerIssue: null,
+      // The unsized one counts in the total but not per point.
+      pointed: 2, perPoint: 6 / 5, medianPerPoint: null,
+      previous: { total: 1, perPoint: 1, estimated: false },
+      roles: [{ role: "build", total: 15 }],
+    });
+    expect(found.issues.map(({ id, perPoint }) => [id, perPoint])).toEqual([["1", 2], ["2", 1], ["3", null]]);
+    expect(costStatsOf("all", now, costInput(issues)).previous).toBeNull();
+  });
+
+  it("takes medians per issue and per unit of each size from five", () => {
+    const split = issue(9, at(19), { size: null, subIssues: [sub(10), sub(11), sub(12, { state: "dropped" })] });
+    const issues = [1, 2, 3, 4].map((id) => issue(id, at(19), { size: "M" }));
+    const found = costStatsOf("7", now, costInput([...issues, split], {
+      costs: [cost(1, 1), cost(2, 2), cost(3, 3), cost(4, 4), cost(9, 20), cost(10, 5), cost(11, 6), cost(12, 100)],
+    }));
+    expect(found.medianPerIssue).toBe(3);
+    expect(found.medianPerPoint).toBe(1.5);
+    expect(found.bySize).toEqual([
+      { size: "S", count: 0, median: null }, { size: "M", count: 6, median: 3.5 }, { size: "L", count: 0, median: null },
+    ]);
+    // The split issue's two units make four points.
+    expect(found.issues.find((each) => each.id === "9")!.perPoint).toBe(5);
+  });
+
+  it("counts the units behind each role's tokens and puts cost in its bucket", () => {
+    const issues = [issue(1, at(19)), issue(9, at(18), { subIssues: [sub(10), sub(11)] })];
+    const found = costStatsOf("7", now, costInput(issues, {
+      costs: [cost(1, 2), cost(9, 3)],
+      tokens: { roles: [roleTokens({ issues: ["1", "9"] })], threads: 4, unread: 1 },
+    }));
+    expect(found).toMatchObject({ tokens: [{ role: "build", units: 3 }], threads: 4, unread: 1 });
+    const buckets = [17, 18, 19].map((day) => ({ start: at(day), issues: 0, pulls: 0, points: 0 }));
+    expect(costPerBucket(buckets, found.issues)).toEqual([0, 3, 2]);
+    expect(hitRate(roleTokens())).toBe(0.3);
+    expect(hitRate({ input: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+  });
+});
+
+describe("callouts", () => {
+  const now = at(20, 12);
+  const five = [1, 2, 3, 4, 5].map((id) => issue(id, at(19)));
+  const reviews = (verdicts: string[], earlierBlocking = 0) =>
+    verdicts.map((verdict, index) => ({ unit: String(index + 1), verdict, earlierBlocking }));
+  const texts = (found: ReturnType<typeof calloutsOf>) => found.map((callout) => callout.text);
+
+  it("says nothing with nothing to say", () => {
+    expect(calloutsOf(statsOf("7", now, input([])), null)).toEqual([]);
+    expect(calloutsOf(statsOf("7", now, input(five)), costStatsOf("7", now, costInput(five)))).toEqual([]);
+  });
+
+  it("names waiting, first reviews and many rounds, in that order, and no more than three", () => {
+    const stats = statsOf("7", now, input(five, {
+      histories: new Map(five.map((each) => [each.id, straight(at(18))])),
+      reviews: [
+        ...reviews(["blocking", "blocking", "blocking", "pass", "pass"]),
+        { unit: "1", verdict: "blocking", earlierBlocking: 0 },
+        { unit: "1", verdict: "pass", earlierBlocking: 0 },
+      ],
+      interruptions: [1, 2, 3].map((id) =>
+        ({ issue: String(id), parent: null, category: "stalled" as const, startedAt: 0, endedAt: 1 })),
+    }));
+    expect(calloutsOf(stats, null)).toEqual([
+      { text: "Waiting for approval and Your review took 50% of cycle time.", issue: null },
+      { text: "Only 40% of units passed their first review (2 of 5).", issue: null },
+      { text: "#1 took 3 review rounds.", issue: { id: "1", url: "u1" } },
+    ]);
+  });
+
+  it("withholds shares of fewer than five units, but not rounds or interruptions", () => {
+    const few = five.slice(0, 4);
+    const stats = statsOf("7", now, input(few, {
+      histories: new Map(few.map((each) => [each.id, straight(at(18))])),
+      reviews: [{ unit: "2", verdict: "pass", earlierBlocking: 3 }],
+      interruptions: [1, 2, 3].map((id) =>
+        ({ issue: String(id), parent: null, category: "question" as const, startedAt: 0, endedAt: 1 })),
+    }));
+    expect(texts(calloutsOf(stats, null))).toEqual([
+      "#2 took 4 review rounds.",
+      "The most common interruption was “A question for you”, 3 times.",
+    ]);
+  });
+
+  it("names a dear issue, a cold cache and merge conflicts", () => {
+    const stats = statsOf("7", now, input(five, {
+      pulls: five.map((each, index) => pull(index + 1, [Number(each.id)], at(19))),
+      events: [{ unit: "1", key: "conflict:a", pr: null }, { unit: "2", key: "conflict:b", pr: null }],
+    }));
+    const costs = costStatsOf("7", now, costInput(five, {
+      costs: [cost(1, 1), cost(2, 1), cost(3, 1), cost(4, 2.5), cost(5, 3)],
+      tokens: {
+        roles: [roleTokens({ issues: five.map((each) => each.id) }), roleTokens({ role: "lead", cacheRead: 0, issues: ["1"] })],
+        threads: 2,
+        unread: 0,
+      },
+    }));
+    expect(calloutsOf(stats, costs)).toEqual([
+      { text: "#5 cost 3.0 times the median per point.", issue: { id: "5", url: "u5" } },
+      { text: "The Build role's cache hit rate is 30%.", issue: null },
+      { text: "40% of pull requests had a merge conflict (2 of 5).", issue: null },
+    ]);
   });
 });

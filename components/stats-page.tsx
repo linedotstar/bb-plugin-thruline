@@ -1,11 +1,12 @@
 // The stats page of the Thruline panel: velocity, where the time goes, rework,
-// interruptions and each completed issue. It reads only while it is open.
+// interruptions, cost and each completed issue. It reads only while it is open.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { StatsResult, rpcContract } from "../server";
+import { costChip } from "../lib/list";
 import {
-  CATEGORY_TITLES, CLOSED_LIMIT, PHASE_TITLES, SAMPLE, WINDOWS, duration,
-  type StatsWindow,
+  CATEGORY_TITLES, CLOSED_LIMIT, PHASE_TITLES, ROLE_NAMES, SAMPLE, WINDOWS, calloutsOf, costPerBucket, duration,
+  hitRate, type CostStats, type StatsWindow,
 } from "../lib/stats";
 import { Button } from "@/components/ui/button";
 import { fieldClass, message } from "@/components/shared";
@@ -40,6 +41,9 @@ export function ViewSwitch({ view, projectId }: { view: "list" | "stats"; projec
 const WINDOW_TITLES: Record<StatsWindow, string> = { "7": "7 days", "30": "30 days", all: "All" };
 const day = (at: number) => new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 const time = (ms: number | null) => (ms === null ? "—" : duration(ms));
+const money = (total: number | null, estimated = false) =>
+  total === null ? "—" : costChip({ total, estimated, roles: [] }).amount;
+const tokens = (count: number) => new Intl.NumberFormat(undefined, { notation: "compact" }).format(count);
 
 function Total({ label, value, previous, note }: {
   label: string;
@@ -58,25 +62,28 @@ function Total({ label, value, previous, note }: {
   );
 }
 
-function Bars({ title, buckets, value, per }: {
+function Bars({ title, buckets, value, per, show = String }: {
   title: string;
   buckets: StatsResult["buckets"];
-  value: (bucket: StatsResult["buckets"][number]) => number;
+  value: (bucket: StatsResult["buckets"][number], index: number) => number;
   per: "day" | "week";
+  show?: (value: number) => string;
 }) {
-  const most = Math.max(1, ...buckets.map(value));
-  const label = (bucket: StatsResult["buckets"][number]) =>
-    `${per === "week" ? "Week of " : ""}${day(bucket.start)}: ${value(bucket)}`;
+  // Money can be all below 1, which must still fill the height.
+  const highest = Math.max(0, ...buckets.map(value));
+  const most = highest || 1;
+  const label = (bucket: StatsResult["buckets"][number], index: number) =>
+    `${per === "week" ? "Week of " : ""}${day(bucket.start)}: ${show(value(bucket, index))}`;
   return (
     <figure className="min-w-60 flex-1">
       <figcaption className="text-xs text-muted-foreground">
-        {title} per {per} · highest {Math.max(0, ...buckets.map(value))}
+        {title} per {per} · highest {show(highest)}
       </figcaption>
       <ol className="mt-1 flex h-20 items-end gap-0.5 border-b border-border">
-        {buckets.map((bucket) => (
+        {buckets.map((bucket, index) => (
           // The whole column takes the pointer, not just the bar.
-          <li key={bucket.start} title={label(bucket)} aria-label={label(bucket)} className="flex h-full min-w-0 flex-1 items-end">
-            <span className="w-full rounded-t bg-timeline-accent" style={{ height: `${(value(bucket) / most) * 100}%` }} />
+          <li key={bucket.start} title={label(bucket, index)} aria-label={label(bucket, index)} className="flex h-full min-w-0 flex-1 items-end">
+            <span className="w-full rounded-t bg-timeline-accent" style={{ height: `${(value(bucket, index) / most) * 100}%` }} />
           </li>
         ))}
       </ol>
@@ -90,9 +97,10 @@ function Bars({ title, buckets, value, per }: {
   );
 }
 
-function Velocity({ stats, range }: { stats: StatsResult; range: StatsWindow }) {
+function Velocity({ stats, costs, range }: { stats: StatsResult; costs: CostStats | null; range: StatsWindow }) {
   const { totals, previous, buckets } = stats;
   const per = range === "all" ? "week" : "day";
+  const spent = costs && costPerBucket(buckets, costs.issues);
   return (
     <section aria-label="Velocity" className="mt-6">
       <h2 className="mb-2 text-sm font-semibold">Velocity</h2>
@@ -116,12 +124,28 @@ function Velocity({ stats, range }: { stats: StatsResult; range: StatsWindow }) 
           previous={previous ? time(previous.medianCycle) : undefined}
           note={totals.medianCycle === null ? `Needs ${SAMPLE} issues` : null}
         />
+        {costs ? (
+          <Total
+            label="Cost of completed issues"
+            value={money(costs.total, costs.estimated)}
+            previous={costs.previous ? money(costs.previous.total, costs.previous.estimated) : undefined}
+            note={costs.unpriced > 0 ? `${costs.unpriced} with no cost` : null}
+          />
+        ) : null}
       </dl>
       <div className="mt-4 flex flex-wrap gap-4">
         <Bars title="Issues completed" buckets={buckets} value={(bucket) => bucket.issues} per={per} />
         <Bars title="Pull requests merged" buckets={buckets} value={(bucket) => bucket.pulls} per={per} />
         <Bars title="Points" buckets={buckets} value={(bucket) => bucket.points} per={per} />
+        {spent ? (
+          <Bars title="Cost of issues completed" buckets={buckets} value={(_, index) => spent[index]!} per={per} show={money} />
+        ) : null}
       </div>
+      {spent ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          Cost counts on the day an issue was completed, not the day it was spent.
+        </p>
+      ) : null}
     </section>
   );
 }
@@ -285,9 +309,128 @@ function InterruptionsSection({ found, previous, since }: {
   );
 }
 
-type Row = StatsResult["issues"][number];
+function Callouts({ stats, costs }: { stats: StatsResult; costs: CostStats | null }) {
+  const found = calloutsOf(stats, costs);
+  if (found.length === 0) return null;
+  return (
+    <ul aria-label="Worth a look" className="mt-4 space-y-1">
+      {found.map(({ text, issue }) => (
+        <li key={text} className="rounded-md border border-border px-3 py-2 text-sm">
+          {text}
+          {issue ? (
+            <a href={issue.url} target="_blank" rel="noreferrer" className="ml-2 text-muted-foreground hover:underline">
+              Open #{issue.id}
+            </a>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
 
-const COLUMNS: Array<{ id: string; title: string; hint?: string; value: (row: Row) => number | null; show: (row: Row) => string }> = [
+function CostSection({ costs }: { costs: CostStats }) {
+  const { previous } = costs;
+  const spent = costs.roles.reduce((total, role) => total + role.total, 0);
+  return (
+    <section aria-label="Cost" className="mt-6">
+      <h2 className="mb-1 text-sm font-semibold">Cost</h2>
+      <p className="mb-2 text-xs text-muted-foreground">
+        Of the issues completed in the window, with their sub-issues and every thread below, as Burn reports it. It is
+        best-effort, so this is not a bill, and a deleted thread's cost and tokens are gone. A ~ marks a list-price
+        estimate.
+        {costs.unpriced > 0
+          ? ` ${costs.unpriced} of ${costs.completed} completed issues ${costs.unpriced === 1 ? "has" : "have"} no cost and ${costs.unpriced === 1 ? "is" : "are"} left out.`
+          : ""}
+      </p>
+      <dl className="flex flex-wrap gap-2">
+        <Total
+          label="Median cost per issue"
+          value={money(costs.medianPerIssue, costs.estimated)}
+          previous={previous ? money(previous.medianPerIssue, previous.estimated) : undefined}
+          note={costs.medianPerIssue === null ? `Needs ${SAMPLE} issues` : null}
+        />
+        <Total
+          label="Cost per point"
+          value={money(costs.perPoint, costs.estimated)}
+          previous={previous ? money(previous.perPoint, previous.estimated) : undefined}
+          note={`${costs.pointed} fully sized ${costs.pointed === 1 ? "issue" : "issues"}`}
+        />
+        {costs.bySize.map(({ size, count, median }) => (
+          <Total
+            key={size}
+            label={`Median per size ${size} unit`}
+            value={money(median, costs.estimated)}
+            previous={undefined}
+            note={median === null ? `${count} of the ${SAMPLE} units needed` : `${count} units`}
+          />
+        ))}
+      </dl>
+      <p className="mt-3 text-xs">
+        <span className="text-muted-foreground">By role: </span>
+        {costs.roles
+          .map(({ role, total }) => `${ROLE_NAMES[role]} ${money(total, costs.estimated)} (${percent(total, spent)})`)
+          .join(" · ") || "—"}
+      </p>
+      {costs.tokens.length > 0 ? (
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="text-muted-foreground">
+              <tr className="border-b border-border">
+                {["Role", "Input", "Output", "Cache read", "Cache write", "Cache hit rate", "Costliest model"].map((title) => (
+                  <th key={title} scope="col" className={cell}>{title}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {costs.tokens.map((row) => {
+                const rate = hitRate(row);
+                return (
+                  <tr key={row.role} className="border-b border-border">
+                    <th scope="row" className={`${cell} font-normal`}>{ROLE_NAMES[row.role]}</th>
+                    <td className={cell}>{tokens(row.input)}</td>
+                    <td className={cell}>{tokens(row.output)}</td>
+                    <td className={cell}>{tokens(row.cacheRead)}</td>
+                    <td className={cell}>{tokens(row.cacheWrite)}</td>
+                    <td className={cell}>{rate === null ? "—" : `${Math.round(rate * 100)}%`}</td>
+                    <td className={cell}>{row.model ?? "—"}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+      {costs.threads > 0 ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          {costs.unread > 0
+            ? `No token figures for ${costs.unread} of ${costs.threads} threads.`
+            : `Token figures for all ${costs.threads} threads.`}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+type Row = StatsResult["issues"][number] & { cost: CostStats["issues"][number] | null };
+type Column = { id: string; title: string; hint?: string; value: (row: Row) => number | null; show: (row: Row) => string };
+
+const COST_COLUMNS: Column[] = [
+  {
+    id: "cost",
+    title: "Cost",
+    value: (row) => row.cost?.cost ?? null,
+    show: (row) => money(row.cost?.cost ?? null, row.cost?.estimated),
+  },
+  {
+    id: "perPoint",
+    title: "Cost per point",
+    hint: "Of issues with every unit sized",
+    value: (row) => row.cost?.perPoint ?? null,
+    show: (row) => money(row.cost?.perPoint ?? null, row.cost?.estimated),
+  },
+];
+
+const COLUMNS: Column[] = [
   {
     id: "size",
     title: "Size or points",
@@ -322,10 +465,15 @@ const COLUMNS: Array<{ id: string; title: string; hint?: string; value: (row: Ro
   { id: "removed", title: "Lines removed", value: (row) => row.removed, show: (row) => (row.removed === null ? "—" : `−${row.removed}`) },
 ];
 
-function Issues({ issues }: { issues: Row[] }) {
+function Issues({ issues, costs }: { issues: StatsResult["issues"]; costs: CostStats | null }) {
   const [sort, setSort] = useState({ by: "completed", down: true });
-  const value = sort.by === "issue" ? (row: Row) => Number(row.id) : COLUMNS.find((column) => column.id === sort.by)!.value;
-  const rows = [...issues].sort((a, b) => {
+  const columns = costs ? [...COLUMNS, ...COST_COLUMNS] : COLUMNS;
+  // The cost columns go while the costs of another window load, whatever they sorted by.
+  const value = sort.by === "issue"
+    ? (row: Row) => Number(row.id)
+    : columns.find((column) => column.id === sort.by)?.value ?? ((row: Row) => row.completedAt);
+  const spent = new Map(costs?.issues.map((each) => [each.id, each]));
+  const rows = issues.map((issue) => ({ ...issue, cost: spent.get(issue.id) ?? null })).sort((a, b) => {
     const [x, y] = [value(a), value(b)];
     // What is missing goes last either way.
     if (x === null || y === null) return Number(x === null) - Number(y === null);
@@ -357,7 +505,7 @@ function Issues({ issues }: { issues: Row[] }) {
             <thead className="text-muted-foreground">
               <tr className="border-b border-border">
                 {heading("issue", "Issue")}
-                {COLUMNS.map((column) => heading(column.id, column.title, column.hint))}
+                {columns.map((column) => heading(column.id, column.title, column.hint))}
               </tr>
             </thead>
             <tbody>
@@ -368,7 +516,7 @@ function Issues({ issues }: { issues: Row[] }) {
                       <span className="text-muted-foreground">#{row.id}</span> {row.title}
                     </a>
                   </td>
-                  {COLUMNS.map((column) => (
+                  {columns.map((column) => (
                     <td key={column.id} className={`${cell} whitespace-nowrap`}>{column.show(row)}</td>
                   ))}
                 </tr>
@@ -387,6 +535,7 @@ export function StatsPage({ projectId }: { projectId: string }) {
   const [projects, setProjects] = useState<Array<{ id: string; name: string }> | null>(null);
   const [range, setRange] = useState<StatsWindow>("30");
   const [stats, setStats] = useState<StatsResult | null>(null);
+  const [costs, setCosts] = useState<CostStats | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   // Numbers the calls, so a slow answer never replaces that of another window.
@@ -404,6 +553,15 @@ export function StatsPage({ projectId }: { projectId: string }) {
     const call = ++asked.current;
     setError(null);
     setLoading(true);
+    // Alongside, and shown when it comes: a slow or absent Burn holds nothing up.
+    rpc.call("statsCosts", { projectId, window: range }).then(
+      (result) => {
+        if (call === asked.current) setCosts(result.costs);
+      },
+      () => {
+        if (call === asked.current) setCosts(null);
+      },
+    );
     rpc.call("stats", { projectId, window: range }).then(
       (result) => {
         if (call !== asked.current) return;
@@ -422,6 +580,7 @@ export function StatsPage({ projectId }: { projectId: string }) {
 
   useEffect(() => {
     setStats(null);
+    setCosts(null);
     read();
   }, [read]);
 
@@ -470,7 +629,8 @@ export function StatsPage({ projectId }: { projectId: string }) {
               There are more than {CLOSED_LIMIT} closed issues. Only the {CLOSED_LIMIT} newest are counted.
             </p>
           ) : null}
-          <Velocity stats={stats} range={range} />
+          <Callouts stats={stats} costs={costs} />
+          <Velocity stats={stats} costs={costs} range={range} />
           <Phases groups={stats.phases} />
           <ReworkSection rework={stats.rework} previous={stats.previousRework} />
           <InterruptionsSection
@@ -478,7 +638,8 @@ export function StatsPage({ projectId }: { projectId: string }) {
             previous={stats.previousInterruptions}
             since={stats.recordedSince}
           />
-          <Issues issues={stats.issues} />
+          {costs ? <CostSection costs={costs} /> : null}
+          <Issues issues={stats.issues} costs={costs} />
         </>
       ) : null}
     </div>
