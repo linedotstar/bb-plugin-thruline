@@ -2,12 +2,13 @@
 // and set-aside are labels, as on GitHub; a sub-issue is a Jira sub-task; done is
 // the status category. The token stays in this module's client.
 import { OPEN_STAGES } from "./board";
-import { adfHash, adfToMarkdown } from "./adf";
+import { adfHash, adfToMarkdown, markdownToAdf } from "./adf";
 import type { Reads } from "./gh";
 import {
-  isAbandoned, isAside, isOnBoard, LABEL_PREFIX, sizeOf, stageLabel, stageOf,
-  type Blocked, type CloseReason, type HistoryEvent, type IssueData, type SubIssue, type Tracker,
+  ASIDE_LABEL, isAbandoned, isAside, isOnBoard, isSizeLabel, LABEL_PREFIX, sizeLabel, sizeOf, stageLabel, stageOf, withClarification,
+  type Blocked, type CloseReason, type Clarification, type HistoryEvent, type IssueData, type SubIssue, type Tracker,
 } from "./tracker";
+import type { OpenStage, Size } from "./board";
 
 export interface JiraConfig {
   site: string;
@@ -15,10 +16,29 @@ export interface JiraConfig {
   token: string;
 }
 
-/** What `Authorization` and the token never appear in: every message here is fixed text and a status. */
+/**
+ * What `Authorization` and the token never appear in: every message here is fixed
+ * text and a status, and for a 400 Jira's own words about the fields.
+ */
 export class JiraError extends Error {
-  constructor(message: string, readonly status: number) {
-    super(`Jira: ${message}`);
+  constructor(message: string, readonly status: number, readonly details = "") {
+    super(`Jira: ${message}${details ? `: ${details}` : ""}`);
+  }
+}
+
+const MAX_DETAILS = 300;
+
+/** Jira's `errorMessages` and `errors` of a 400, joined. */
+function detailsOf(text: string): string {
+  try {
+    const found = JSON.parse(text) as { errorMessages?: unknown; errors?: unknown };
+    const messages = [
+      ...(Array.isArray(found.errorMessages) ? found.errorMessages : []),
+      ...(found.errors && typeof found.errors === "object" ? Object.values(found.errors) : []),
+    ].filter((message): message is string => typeof message === "string" && message !== "");
+    return messages.join("; ").slice(0, MAX_DETAILS);
+  } catch {
+    return "";
   }
 }
 
@@ -111,7 +131,11 @@ export function createJiraClient(
         await sleep(seconds * 1000);
         continue;
       }
-      if (!response.ok) throw new JiraError(failure(response.status), response.status);
+      if (!response.ok) {
+        const write = method !== "GET" && !path.startsWith("/search");
+        const details = response.status === 400 ? detailsOf(await response.text().catch(() => "")) : "";
+        throw new JiraError(failure(response.status, write), response.status, details);
+      }
       const text = await response.text();
       try {
         return (text ? JSON.parse(text) : null) as T;
@@ -124,8 +148,9 @@ export function createJiraClient(
   return { request, site: async () => (await config()).site };
 }
 
-function failure(status: number): string {
+function failure(status: number, write: boolean): string {
   if (status === 401) return "Jira rejected the email or API token";
+  if (status === 403 && write) return "not allowed to change this";
   if (status === 403 || status === 404) return "not found or not visible to this user";
   return `request failed (HTTP ${status})`;
 }
@@ -134,7 +159,7 @@ function failure(status: number): string {
 
 const FIELDS = [
   "summary", "status", "resolution", "resolutiondate", "labels", "created", "creator", "reporter", "parent",
-  "subtasks", "issuelinks", "issuetype",
+  "subtasks", "issuelinks", "issuetype", "updated",
 ];
 
 interface Category {
@@ -150,10 +175,12 @@ interface RawJira {
     resolutiondate?: string | null;
     labels?: string[];
     created?: string;
+    updated?: string;
     creator?: { displayName?: string } | null;
     reporter?: { displayName?: string } | null;
     parent?: { key?: string } | null;
-    subtasks?: Array<{ key: string }>;
+    subtasks?: Array<{ key: string; fields?: { summary?: string; status?: { statusCategory?: Category } } }>;
+    issuetype?: { name?: string; subtask?: boolean };
     issuelinks?: Array<{
       type?: { name?: string };
       inwardIssue?: { key: string; fields?: { status?: { statusCategory?: Category } } };
@@ -241,6 +268,8 @@ function toIssue(site: string, raw: RawJira, lookup: (key: string) => RawJira | 
   };
 }
 
+const updatedAt = (raw: RawJira): number => Date.parse(iso(raw.fields.updated)) || 0;
+
 const keyNumber = (key: string) => Number(key.slice(key.lastIndexOf("-") + 1));
 
 interface Cache {
@@ -255,13 +284,45 @@ interface Cache {
 const batches = <T>(items: T[], size: number): T[][] =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, index) => items.slice(index * size, (index + 1) * size));
 
+export interface JiraComment {
+  author: string;
+  created: string;
+  body: string;
+}
+
+export interface JiraIssueSummary {
+  id: string;
+  title: string;
+  url: string;
+  status: string;
+  category: string;
+  labels: string[];
+  parent: string | null;
+  subtasks: Array<{ id: string; title: string; done: boolean }>;
+}
+
+/** What only Jira has: what `bb thruline issue` needs, which GitHub does through `gh`. */
+export type JiraTracker = Tracker & {
+  /** Creates a sub-task of `parent`, off the board, and returns its key. */
+  createSubtask(repo: string, parent: string, title: string, body: string): Promise<string>;
+  comments(repo: string, id: string): Promise<JiraComment[]>;
+  summary(repo: string, id: string): Promise<JiraIssueSummary>;
+  /** Replaces the description. */
+  setBody(repo: string, id: string, markdown: string): Promise<void>;
+};
+
+const NO_SUBTASK_TYPE = "This project has no sub-task type, so Thruline cannot split issues there.";
+const TYPES_MS = 60 * 60_000;
+/** Jira keeps an entity property to 32 KB. */
+const MAX_PROPERTY = 30_000;
+
 /** `projectKey` is the Jira project a repository is bound to, or null. */
 export function jiraTracker(
   client: JiraClient,
   projectKey: (repo: string) => string | null,
   reads: Reads,
   now: () => number = Date.now,
-): Tracker {
+): JiraTracker {
   const caches = new Map<string, Cache>();
 
   function keyOf(repo: string): string {
@@ -324,7 +385,11 @@ export function jiraTracker(
     const minutes = Math.ceil((startedAt - cache!.lastRead) / 60_000) + 2;
     const updated = await search(`project = ${key} AND updated >= -${minutes}m`);
     const raws = new Map(cache!.raws);
-    for (const raw of updated) raws.set(raw.key, raw);
+    // The search index lags a write by seconds: what Thruline wrote itself stays when the index still has the older.
+    for (const raw of updated) {
+      const have = raws.get(raw.key);
+      if (!have || updatedAt(have) <= updatedAt(raw)) raws.set(raw.key, raw);
+    }
     await related(raws, updated);
     cache!.raws = raws;
     cache!.lastRead = startedAt;
@@ -453,9 +518,222 @@ export function jiraTracker(
     return found.sort((a, b) => a.at - b.at);
   }
 
-  const readOnly = async (): Promise<never> => {
-    throw new Error("Thruline cannot change Jira issues yet");
-  };
+  // Writes.
+
+  const issuePath = (id: string) => `/issue/${encodeURIComponent(id)}`;
+
+  /** What the repository's cache and the next reads show after a write to these issues. */
+  async function written(repo: string, ...ids: string[]): Promise<void> {
+    reads.invalidate(repo);
+    for (const id of ids) {
+      const raw = await client.request<RawJira>("GET", issuePath(id), { query: { fields: FIELDS.join(",") } });
+      // Jira's search shows the write only after a few seconds; the board must show it at once.
+      caches.get(repo)?.raws.set(raw.key, raw);
+    }
+  }
+
+  const documentOf = (markdown: string) => (markdown.trim() === "" ? null : markdownToAdf(markdown));
+
+  /** Keeps the markdown with a hash of the description Jira has, so that `body` can give it back.
+   * Jira may add `localId`s and change attributes, so the hash is of what it returns, not of what was sent. */
+  async function store(id: string, markdown: string): Promise<void> {
+    const issue = await client.request<{ fields?: { description?: unknown } }>("GET", issuePath(id), { query: { fields: "description" } });
+    const value = { markdown, adfHash: adfHash(issue.fields?.description ?? null) };
+    if (Buffer.byteLength(JSON.stringify(value)) > MAX_PROPERTY) return;
+    await client.request("PUT", `${issuePath(id)}/properties/thruline.description`, { body: value });
+  }
+
+  async function setBody(repo: string, id: string, markdown: string): Promise<void> {
+    checkKey(repo, id);
+    await client.request("PUT", issuePath(id), { body: { fields: { description: documentOf(markdown) } } });
+    if (markdown.trim() !== "") await store(id, markdown);
+    await written(repo, id);
+  }
+
+  async function labelsOf(id: string): Promise<string[]> {
+    const issue = await client.request<{ fields?: { labels?: string[] } }>("GET", issuePath(id), { query: { fields: "labels" } });
+    return issue.fields?.labels ?? [];
+  }
+
+  /** Gives the issue the label in place of the others of its kind. */
+  async function relabel(repo: string, id: string, wanted: string, sameKind: (label: string) => boolean): Promise<void> {
+    checkKey(repo, id);
+    const labels = await labelsOf(id);
+    const has = labels.some((label) => label.toLowerCase() === wanted.toLowerCase());
+    const stale = labels.filter((label) => sameKind(label) && label.toLowerCase() !== wanted.toLowerCase());
+    if (has && stale.length === 0) return;
+    await client.request("PUT", issuePath(id), {
+      body: { update: { labels: [...(has ? [] : [{ add: wanted }]), ...stale.map((label) => ({ remove: label }))] } },
+    });
+    await written(repo, id);
+  }
+
+  const setStage = (repo: string, id: string, stage: OpenStage) =>
+    relabel(repo, id, stageLabel(stage), (label) => label.startsWith(LABEL_PREFIX));
+  const setAside = (repo: string, id: string) =>
+    relabel(repo, id, ASIDE_LABEL, (label) => label.startsWith(LABEL_PREFIX));
+  const setSize = (repo: string, id: string, size: Size) => relabel(repo, id, sizeLabel(size), isSizeLabel);
+
+  interface IssueType {
+    id: string;
+    name: string;
+    subtask: boolean;
+  }
+
+  const types = new Map<string, { at: number; list: IssueType[] }>();
+
+  async function typesOf(repo: string): Promise<IssueType[]> {
+    const key = keyOf(repo);
+    const known = types.get(key);
+    if (known && now() - known.at < TYPES_MS) return known.list;
+    const found = await client.request<{ issueTypes?: Array<{ id?: string; name?: string; subtask?: boolean }> }>(
+      "GET", `/project/${encodeURIComponent(key)}`);
+    const list = (found?.issueTypes ?? []).flatMap((type) =>
+      type.id && type.name ? [{ id: type.id, name: type.name, subtask: type.subtask === true }] : []);
+    types.set(key, { at: now(), list });
+    return list;
+  }
+
+  async function create(repo: string, title: string, body: string, stage: OpenStage | null): Promise<string> {
+    const key = keyOf(repo);
+    const plain = (await typesOf(repo)).filter((type) => !type.subtask);
+    const type = plain.find((candidate) => candidate.name.toLowerCase() === "task") ?? plain[0];
+    if (!type) throw new Error("This project has no issue type Thruline can create issues with.");
+    const description = documentOf(body);
+    const made = await client.request<{ key: string }>("POST", "/issue", {
+      body: {
+        fields: {
+          project: { key }, summary: title, issuetype: { id: type.id },
+          ...(description && { description }), ...(stage && { labels: [stageLabel(stage)] }),
+        },
+      },
+    });
+    if (description) await store(made.key, body);
+    await written(repo, made.key);
+    return made.key;
+  }
+
+  async function createSubtask(repo: string, parent: string, title: string, body: string): Promise<string> {
+    const key = checkKey(repo, parent);
+    const found = await client.request<{ fields?: { parent?: unknown; issuetype?: { subtask?: boolean } } }>(
+      "GET", issuePath(parent), { query: { fields: "parent,issuetype" } });
+    if (found.fields?.parent || found.fields?.issuetype?.subtask) {
+      throw new Error(`${parent} is itself a sub-task, and Jira has no sub-tasks of sub-tasks.`);
+    }
+    const subtasks = (await typesOf(repo)).filter((type) => type.subtask);
+    const type = subtasks.find((candidate) => candidate.name.toLowerCase() === "sub-task") ?? subtasks[0];
+    if (!type) throw new Error(NO_SUBTASK_TYPE);
+    const description = documentOf(body);
+    const made = await client.request<{ key: string }>("POST", "/issue", {
+      body: {
+        fields: {
+          project: { key }, summary: title, issuetype: { id: type.id }, parent: { key: parent },
+          ...(description && { description }),
+        },
+      },
+    });
+    if (description) await store(made.key, body);
+    await written(repo, made.key, parent);
+    return made.key;
+  }
+
+  async function comment(repo: string, id: string, text: string): Promise<void> {
+    checkKey(repo, id);
+    await client.request("POST", `${issuePath(id)}/comment`, { body: { body: markdownToAdf(text) } });
+    await written(repo, id);
+  }
+
+  async function comments(repo: string, id: string): Promise<JiraComment[]> {
+    checkKey(repo, id);
+    const found: JiraComment[] = [];
+    for (let startAt = 0; ;) {
+      const page = await client.request<{ comments?: Array<{ author?: { displayName?: string }; created?: string; body?: unknown }>; total?: number }>(
+        "GET", `${issuePath(id)}/comment`, { query: { startAt, maxResults: PAGE, orderBy: "created" } });
+      const values = page.comments ?? [];
+      for (const entry of values) {
+        found.push({ author: entry.author?.displayName ?? "unknown", created: iso(entry.created), body: adfToMarkdown(entry.body) });
+      }
+      startAt += values.length;
+      if (values.length === 0 || values.length < PAGE || (page.total !== undefined && startAt >= page.total)) return found;
+    }
+  }
+
+  async function summary(repo: string, id: string): Promise<JiraIssueSummary> {
+    checkKey(repo, id);
+    const raw = await client.request<RawJira>("GET", issuePath(id), { query: { fields: FIELDS.join(",") } })
+      .catch((error: unknown) => {
+        if (error instanceof JiraError && error.status === 404) throw new Error(`Jira: ${id} was not found.`);
+        throw error;
+      });
+    const site = await client.site();
+    return {
+      id: raw.key,
+      title: raw.fields.summary ?? "",
+      url: `${site}/browse/${raw.key}`,
+      status: raw.fields.status?.name ?? "",
+      category: raw.fields.status?.statusCategory?.key ?? "",
+      labels: raw.fields.labels ?? [],
+      parent: raw.fields.parent?.key ?? null,
+      subtasks: (raw.fields.subtasks ?? []).map((sub) => ({
+        id: sub.key, title: sub.fields?.summary ?? "", done: sub.fields?.status?.statusCategory?.key === "done",
+      })),
+    };
+  }
+
+  async function clarify(repo: string, id: string, clarification: Clarification): Promise<void> {
+    const changed = withClarification(await body(repo, id), clarification);
+    if (changed === null) return;
+    await setBody(repo, id, changed);
+  }
+
+  interface Transition {
+    id: string;
+    name: string;
+    to?: { statusCategory?: Category };
+    fields?: { resolution?: { allowedValues?: Array<{ name?: string }> } };
+  }
+
+  const COMPLETE_NAMES = /^(done|resolve|close|complete)/i;
+  const DROP_NAMES = /won'?t|declined|reject|cancel/i;
+  const COMPLETED_RESOLUTIONS = ["done", "fixed", "complete", "completed"];
+
+  const normalised = (name: string) => name.toLowerCase().replace(/’/g, "'");
+
+  async function close(repo: string, id: string, reason: "completed" | "not planned" = "completed"): Promise<void> {
+    checkKey(repo, id);
+    const current = await client.request<RawJira>("GET", issuePath(id), { query: { fields: "status,resolution" } });
+    if (isDone(current)) return;
+    const found = await client.request<{ transitions?: Transition[] }>("GET", `${issuePath(id)}/transitions`, {
+      query: { expand: "transitions.fields" },
+    });
+    const preferred = reason === "completed" ? COMPLETE_NAMES : DROP_NAMES;
+    const done = (found?.transitions ?? [])
+      .filter((transition) => transition.to?.statusCategory?.key === "done")
+      .sort((a, b) => Number(preferred.test(b.name)) - Number(preferred.test(a.name)));
+    if (done.length === 0) {
+      throw new Error(`Jira has no transition to a Done status for ${id} from its current status. Close it in Jira.`);
+    }
+    const allowed = (transition: Transition) => (transition.fields?.resolution?.allowedValues ?? []).flatMap((value) => value.name ? [value.name] : []);
+    let chosen: Transition | undefined = done[0];
+    let resolution: string | undefined;
+    if (reason === "completed") {
+      const names = allowed(chosen!);
+      resolution = COMPLETED_RESOLUTIONS.map((wanted) => names.find((name) => normalised(name) === wanted)).find(Boolean) ?? names[0];
+    } else {
+      chosen = undefined;
+      for (const transition of done) {
+        const found = allowed(transition).find((name) => NOT_PLANNED.has(normalised(name)));
+        if (found) { chosen = transition; resolution = found; break; }
+      }
+      if (!chosen) {
+        throw new Error(`Jira cannot close ${id} as not planned: no Done transition lets Thruline set a Won't Do resolution. Close it in Jira.`);
+      }
+    }
+    await client.request("POST", `${issuePath(id)}/transitions`, {
+      body: { transition: { id: chosen!.id }, ...(resolution && { fields: { resolution: { name: resolution } } }) },
+    });
+    await written(repo, id);
+  }
 
   // `blocked` is synchronous, so it uses the site seen by the last read.
   let lastSite: string | null = null;
@@ -473,7 +751,7 @@ export function jiraTracker(
   return {
     history, list, view, body, refresh: (repo) => { caches.delete(repo); },
     projects: async () => ({ byIssue: {}, error: null }),
-    create: readOnly, setStage: readOnly, setAside: readOnly, setSize: readOnly, comment: readOnly, clarify: readOnly, close: readOnly,
-    blocked,
+    create, setStage, setAside, setSize, comment, clarify, close,
+    blocked, createSubtask, comments, summary, setBody,
   };
 }

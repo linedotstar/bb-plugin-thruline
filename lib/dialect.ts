@@ -108,9 +108,9 @@ export const jiraDialect: Dialect = {
   unlinkedCreateCommand: "bb thruline issue create",
   viewCommand: ({ repo, id }) => `bb thruline issue show ${id} --repo ${repo}`,
   readCommand: ({ repo, id }) => `bb thruline issue show ${id} --repo ${repo} --comments`,
-  editCommand: ({ repo, id }) => `bb thruline issue edit ${id} --repo ${repo}`,
+  editCommand: ({ repo, id }) => `bb thruline issue edit ${id} --repo ${repo} --body-stdin`,
   splitInstructions: ({ repo, id }) =>
-    `If it needs more than one pull request, split it into Jira sub-tasks, one per pull request, in the order they should be built. Create each with \`bb thruline issue create --repo ${repo} --parent ${id}\` (or all at once with \`bb thruline issue split ${id} --repo ${repo}\`), with the description from standard input. An issue that needs only one has no sub-tasks.`,
+    `If it needs more than one pull request, split it into Jira sub-tasks, one per pull request, in the order they should be built. Create each with \`bb thruline issue create --repo ${repo} --parent ${id} --title "..." --body-stdin\` (or all at once with \`bb thruline issue split ${id} --repo ${repo} --tasks-stdin\`, which reads a JSON list of \`{"title": "...", "body": "..."}\`), with the description from standard input. An issue that needs only one has no sub-tasks.`,
   closingKeyword: (id) => `Resolves ${id}`,
   issuesClosedBy(_repo, body) {
     const ids = new Set<string>();
