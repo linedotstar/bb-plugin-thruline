@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { githubCodeHost } from "../lib/codehost";
 import { MIGRATIONS } from "../lib/flow";
 import { createReads } from "../lib/gh";
-import { conditionalReads, createStore } from "../lib/store";
+import { SNAPSHOTS_MIGRATION, conditionalReads, createStore } from "../lib/store";
 
 const RESPONSES = MIGRATIONS.find((migration) => migration.includes("CREATE TABLE responses"))!;
 
@@ -297,7 +297,7 @@ describe("when a pull request is read again", () => {
     const store = createStore(fakeTracker(async () => []), {
       pullRequests: async () => { calls.push("read"); return new Map(); },
       refresh: () => { calls.push("refresh"); },
-    });
+    }, database());
     await store.read("me/app", false);
     await store.read("me/app", false);
     // One already running is not enough for the user who asks.
@@ -307,6 +307,13 @@ describe("when a pull request is read again", () => {
     expect(calls).toEqual(["read", "read", "refresh", "read"]);
   });
 });
+
+function database() {
+  const { bb } = createFakePluginHost({ pluginId: "thruline" });
+  const db = bb.storage.database();
+  bb.storage.migrate(db, [SNAPSHOTS_MIGRATION]);
+  return db;
+}
 
 function fakeTracker(list: () => Promise<never[]>) {
   return { list, projects: async () => ({ byIssue: {}, error: null }), refresh: () => {} };
@@ -320,7 +327,7 @@ describe("failing syncs", () => {
       if (down) throw new Error("GitHub: rate limited");
       return [];
     };
-    const store = createStore(fakeTracker(list), { pullRequests: async () => new Map(), refresh: () => {} });
+    const store = createStore(fakeTracker(list), { pullRequests: async () => new Map(), refresh: () => {} }, database());
     for (const wait of [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]) {
       await store.sync("me/app");
       const failed = Date.now();
@@ -333,5 +340,110 @@ describe("failing syncs", () => {
     await store.sync("me/app");
     expect(store.due("me/app")).toBe(true);
     vi.useRealTimers();
+  });
+});
+
+describe("the stored snapshot", () => {
+  const issue = (number: number) => ({
+    id: `#${number}`, title: `Issue ${number}`, url: "", author: "me", createdAt: "2026-01-01T00:00:00Z",
+    closedAt: null, open: true, closeReason: null, stage: "ready", onBoard: true, aside: false,
+    abandoned: false, parent: null, waitsOn: [], subIssues: [], size: null,
+  }) as never;
+  function stores(db = database()) {
+    const server = { pulls: new Map<string, unknown>(), issues: [issue(1)] as never[], listed: 0, gate: null as Promise<void> | null };
+    const tracker = {
+      list: async (_repo: string, state: string) => {
+        server.listed++;
+        await server.gate;
+        return state === "open" ? server.issues : [];
+      },
+      projects: async () => ({ byIssue: {}, error: null }),
+      refresh: () => {},
+    };
+    const codeHost = { pullRequests: async () => server.pulls as never, refresh: () => {} };
+    return { server, db, make: () => createStore(tracker, codeHost, db) };
+  }
+  const changed = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+
+  it("is served by a second store before its first sync finishes, then replaced", async () => {
+    const { server, make } = stores();
+    const first = make();
+    await first.read("me/app", false);
+    server.issues = [issue(2)];
+    let release!: () => void;
+    server.gate = new Promise((resolve) => { release = resolve; });
+    const listed = server.listed;
+    const second = make();
+    const shown = await second.read("me/app", false);
+    expect(shown.open).toEqual([issue(1)]);
+    expect(server.listed).toBe(listed + 2);
+    expect(second.state("me/app").version).toBe(0);
+    release();
+    await changed();
+    expect(second.state("me/app").version).toBe(1);
+    expect((await second.read("me/app", false)).open).toEqual([issue(2)]);
+    expect((await make().read("me/app", false)).open).toEqual([issue(2)]);
+  });
+
+  it("does not raise a change when GitHub agrees with the stored one", async () => {
+    const { make } = stores();
+    await make().read("me/app", false);
+    const second = make();
+    await second.read("me/app", false);
+    await changed();
+    expect(second.state("me/app").version).toBe(0);
+  });
+
+  it("falls back to a live read when the row does not parse", async () => {
+    const { server, db, make } = stores();
+    await make().read("me/app", false);
+    db.prepare("UPDATE snapshots SET body = ? WHERE repo = ?").run("{nope", "me/app");
+    server.issues = [issue(3)];
+    expect((await make().read("me/app", false)).open).toEqual([issue(3)]);
+  });
+
+  it("falls back to a live read when the stored shape is wrong or of another version", async () => {
+    const { server, db, make } = stores();
+    const pull = {
+      number: 1, url: "", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b",
+      fork: false, mergeable: "clean", checkRuns: null,
+    };
+    server.pulls = new Map([["#1", pull]]);
+    await make().read("me/app", false);
+    const good = JSON.parse((db.prepare("SELECT body FROM snapshots").get() as { body: string }).body);
+    const without = (field: string) => ({
+      ...good,
+      open: good.open.map((entry: Record<string, unknown>) =>
+        Object.fromEntries(Object.entries(entry).filter(([key]) => key !== field))),
+    });
+    for (const bad of [
+      without("parent"), without("stage"), without("aside"),
+      { ...good, projects: { error: null } },
+      { ...good, pullRequests: [["#1"]] },
+      { ...good, pullRequests: [["#1", { number: 1 }]] },
+      { ...good, version: 0 },
+    ]) {
+      db.prepare("UPDATE snapshots SET body = ?").run(JSON.stringify(bad));
+      server.issues = [issue(9)];
+      expect((await make().read("me/app", false)).open).toEqual([issue(9)]);
+    }
+  });
+
+  it("waits for a live sync on refresh and after a write", async () => {
+    const { server, make } = stores();
+    await make().read("me/app", false);
+    server.issues = [issue(2)];
+    expect((await make().read("me/app", true)).open).toEqual([issue(2)]);
+    server.issues = [issue(3)];
+    const third = make();
+    third.outdate("me/app");
+    expect((await third.read("me/app", false)).open).toEqual([issue(3)]);
+  });
+
+  it("drops snapshots of repositories not read in 30 days when saving", async () => {
+    const { db, make } = stores();
+    db.prepare("INSERT INTO snapshots (repo, body, synced_at) VALUES (?, ?, ?)").run("old/repo", "[]", 1);
+    await make().read("me/app", false);
+    expect(db.prepare("SELECT repo FROM snapshots").all()).toEqual([{ repo: "me/app" }]);
   });
 });

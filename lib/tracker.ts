@@ -2,6 +2,7 @@
 // there, including stages (labels), sub-issues, "blocked by" links, and the
 // commands and closing keywords that threads are told to use. The rest of the
 // plugin treats an issue ID as opaque text.
+import { z } from "zod";
 import { OPEN_STAGES, SIZES, type OpenStage, type Size, type Stage } from "./board";
 import type { Reads, RunGh } from "./gh";
 
@@ -63,6 +64,25 @@ export interface Blocked {
   unread: boolean;
 }
 
+const sizeSchema = z.enum(SIZES);
+
+export const subIssueSchema = z.object({
+  id: z.string(), title: z.string(), url: z.string(),
+  state: z.enum(["open", "completed", "dropped"]),
+  local: z.boolean(), waitsOn: z.array(z.string()), size: sizeSchema.nullable(),
+}) satisfies z.ZodType<SubIssue>;
+
+/** The shape of a stored issue, to tell a usable one from one saved under other types. */
+export const issueDataSchema = z.object({
+  id: z.string(), title: z.string(), url: z.string(), author: z.string(), createdAt: z.string(),
+  closedAt: z.string().nullable(), open: z.boolean(),
+  closeReason: z.enum(["completed", "not_planned", "duplicate"]).nullable(),
+  stage: z.enum([...OPEN_STAGES, "done"]).nullable(),
+  onBoard: z.boolean(), aside: z.boolean(), abandoned: z.boolean(),
+  parent: z.string().nullable(), waitsOn: z.array(z.string()),
+  subIssues: z.array(subIssueSchema), size: sizeSchema.nullable(),
+}) satisfies z.ZodType<IssueData>;
+
 /** A GitHub project. Two can share a title, so it is known by its ID. */
 export interface GithubProject {
   id: string;
@@ -74,6 +94,11 @@ export interface IssueProjects {
   byIssue: Record<string, GithubProject[]>;
   error: string | null;
 }
+
+export const issueProjectsSchema = z.object({
+  byIssue: z.record(z.string(), z.array(z.object({ id: z.string(), title: z.string() }))),
+  error: z.string().nullable(),
+}) satisfies z.ZodType<IssueProjects>;
 
 /** A change to an issue that says which stage it was in. `stage` is null for Thruline's other labels. */
 export type HistoryEvent =
