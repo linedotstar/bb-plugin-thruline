@@ -8,6 +8,7 @@ import {
   CATEGORY_TITLES, CLOSED_LIMIT, PHASE_TITLES, ROLE_NAMES, SAMPLE, WINDOWS, calloutsOf, costPerBucket, duration,
   hitRate, type CostStats, type StatsWindow,
 } from "../lib/stats";
+import { readRange, readSort, writeRange, writeSort } from "../lib/page-cache";
 import { Button } from "@/components/ui/button";
 import { fieldClass, message } from "@/components/shared";
 
@@ -466,7 +467,7 @@ const COLUMNS: Column[] = [
 ];
 
 function Issues({ issues, costs }: { issues: StatsResult["issues"]; costs: CostStats | null }) {
-  const [sort, setSort] = useState({ by: "completed", down: true });
+  const [sort, setSort] = useState(() => readSort(localStorage, { by: "completed", down: true }));
   const columns = costs ? [...COLUMNS, ...COST_COLUMNS] : COLUMNS;
   // The cost columns go while the costs of another window load, whatever they sorted by.
   const value = sort.by === "issue"
@@ -485,7 +486,11 @@ function Issues({ issues, costs }: { issues: StatsResult["issues"]; costs: CostS
         type="button"
         title={hint}
         className="cursor-pointer font-medium hover:text-foreground"
-        onClick={() => setSort({ by: id, down: sort.by === id ? !sort.down : true })}
+        onClick={() => {
+          const next = { by: id, down: sort.by === id ? !sort.down : true };
+          writeSort(localStorage, next);
+          setSort(next);
+        }}
       >
         {title}
         {sort.by === id ? <span aria-hidden>{sort.down ? " ↓" : " ↑"}</span> : null}
@@ -533,7 +538,7 @@ export function StatsPage({ projectId }: { projectId: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const [projects, setProjects] = useState<Array<{ id: string; name: string }> | null>(null);
-  const [range, setRange] = useState<StatsWindow>("30");
+  const [range, setRange] = useState<StatsWindow>(() => readRange(localStorage, WINDOWS, "30"));
   const [stats, setStats] = useState<StatsResult | null>(null);
   const [costs, setCosts] = useState<CostStats | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -604,7 +609,10 @@ export function StatsPage({ projectId }: { projectId: string }) {
           className="rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground"
           aria-label="Window"
           value={range}
-          onChange={(e) => setRange(e.target.value as StatsWindow)}
+          onChange={(e) => {
+            writeRange(localStorage, e.target.value);
+            setRange(e.target.value as StatsWindow);
+          }}
         >
           {WINDOWS.map((each) => (
             <option key={each} value={each}>
