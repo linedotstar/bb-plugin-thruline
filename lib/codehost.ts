@@ -1,5 +1,6 @@
 // The code host: GitHub pull requests, their checks and reviews. Which issues a
 // pull request closes is the tracker's to say.
+import { z } from "zod";
 import type { Reads, RunGh } from "./gh";
 import { issuesClosedBy, referencedIssue } from "./tracker";
 
@@ -37,6 +38,25 @@ export interface PrComment {
   /** For an inline comment, the comment its conversation started with, which a reply goes under. */
   replyTo: string | null;
 }
+
+const checkSchema = z.object({
+  name: z.string(), url: z.string(), finished: z.boolean(), failed: z.boolean(),
+}) satisfies z.ZodType<Check>;
+
+const commentSchema = z.object({
+  id: z.string(), kind: z.enum(["review", "inline", "comment"]), author: z.string(), bot: z.boolean(),
+  body: z.string(), at: z.number(), changesRequested: z.boolean(),
+  file: z.string().nullable(), line: z.number().nullable(), replyTo: z.string().nullable(),
+}) satisfies z.ZodType<PrComment>;
+
+/** The shape of a stored pull request, to tell a usable one from one saved under other types. */
+export const pullRequestSchema = z.object({
+  number: z.number(), url: z.string(), state: z.enum(["draft", "open", "merged"]),
+  checks: z.enum(["failing", "pending", "ok"]), changesRequested: z.boolean(),
+  head: z.string(), baseSha: z.string(), fork: z.boolean(),
+  mergeable: z.enum(["clean", "conflicting", "unknown"]),
+  checkRuns: z.array(checkSchema).nullable(), comments: z.array(commentSchema).optional(),
+}) satisfies z.ZodType<PullRequest>;
 
 export interface MergedPull {
   number: number;

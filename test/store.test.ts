@@ -345,10 +345,12 @@ describe("failing syncs", () => {
 
 describe("the stored snapshot", () => {
   const issue = (number: number) => ({
-    id: `#${number}`, title: `Issue ${number}`, url: "", open: true, waitsOn: [], subIssues: [],
+    id: `#${number}`, title: `Issue ${number}`, url: "", author: "me", createdAt: "2026-01-01T00:00:00Z",
+    closedAt: null, open: true, closeReason: null, stage: "ready", onBoard: true, aside: false,
+    abandoned: false, parent: null, waitsOn: [], subIssues: [], size: null,
   }) as never;
   function stores(db = database()) {
-    const server = { issues: [issue(1)] as never[], listed: 0, gate: null as Promise<void> | null };
+    const server = { pulls: new Map<string, unknown>(), issues: [issue(1)] as never[], listed: 0, gate: null as Promise<void> | null };
     const tracker = {
       list: async (_repo: string, state: string) => {
         server.listed++;
@@ -358,7 +360,7 @@ describe("the stored snapshot", () => {
       projects: async () => ({ byIssue: {}, error: null }),
       refresh: () => {},
     };
-    const codeHost = { pullRequests: async () => new Map(), refresh: () => {} };
+    const codeHost = { pullRequests: async () => server.pulls as never, refresh: () => {} };
     return { server, db, make: () => createStore(tracker, codeHost, db) };
   }
   const changed = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
@@ -400,15 +402,26 @@ describe("the stored snapshot", () => {
     expect((await make().read("me/app", false)).open).toEqual([issue(3)]);
   });
 
-  it("falls back to a live read when the nested shape is wrong", async () => {
+  it("falls back to a live read when the stored shape is wrong or of another version", async () => {
     const { server, db, make } = stores();
+    const pull = {
+      number: 1, url: "", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b",
+      fork: false, mergeable: "clean", checkRuns: null,
+    };
+    server.pulls = new Map([["#1", pull]]);
     await make().read("me/app", false);
-    const good = (db.prepare("SELECT body FROM snapshots").get() as { body: string }).body;
-    const [open, closed, prs, projects] = JSON.parse(good) as unknown[][];
+    const good = JSON.parse((db.prepare("SELECT body FROM snapshots").get() as { body: string }).body);
+    const without = (field: string) => ({
+      ...good,
+      open: good.open.map((entry: Record<string, unknown>) =>
+        Object.fromEntries(Object.entries(entry).filter(([key]) => key !== field))),
+    });
     for (const bad of [
-      [open, closed, prs, {}],
-      [[{ title: "no id" }], closed, prs, projects],
-      [open, closed, [["1", { number: 1 }]], projects],
+      without("parent"), without("stage"), without("aside"),
+      { ...good, projects: { error: null } },
+      { ...good, pullRequests: [["#1"]] },
+      { ...good, pullRequests: [["#1", { number: 1 }]] },
+      { ...good, version: 0 },
     ]) {
       db.prepare("UPDATE snapshots SET body = ?").run(JSON.stringify(bad));
       server.issues = [issue(9)];

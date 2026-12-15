@@ -2,9 +2,10 @@
 // the plugin database, revalidated on every read, and a snapshot of each
 // repository in memory. GitHub stays authoritative and all writes go to it.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { githubCodeHost, PullRequest } from "./codehost";
+import { z } from "zod";
+import { pullRequestSchema, type githubCodeHost, type PullRequest } from "./codehost";
 import type { RunGh } from "./gh";
-import type { githubTracker, IssueData, IssueProjects } from "./tracker";
+import { issueDataSchema, issueProjectsSchema, type githubTracker, type IssueData, type IssueProjects } from "./tracker";
 
 export const POLL_MS = 15_000;
 export const MAX_POLL_MS = 5 * 60_000;
@@ -84,30 +85,27 @@ interface Repository {
 const serial = ({ open, closed, pullRequests, projects }: Snapshot) =>
   JSON.stringify([open, closed, [...pullRequests], projects]);
 
-/** The stored snapshot, or null when it is missing or does not parse. */
+/** Goes up whenever the types of a snapshot change, so that rows saved under others are not loaded. */
+export const SNAPSHOT_VERSION = 1;
+
+const storedSchema = z.object({
+  version: z.literal(SNAPSHOT_VERSION),
+  open: z.array(issueDataSchema),
+  closed: z.array(issueDataSchema),
+  pullRequests: z.array(z.tuple([z.string(), pullRequestSchema])),
+  projects: issueProjectsSchema,
+});
+
+const stored = ({ open, closed, pullRequests, projects }: Snapshot) =>
+  JSON.stringify({ version: SNAPSHOT_VERSION, open, closed, pullRequests: [...pullRequests], projects });
+
+/** The stored snapshot, or null when it is missing, of another version or not of the right shape. */
 function parse(body: string): Snapshot | null {
   try {
-    const [open, closed, pullRequests, projects] = JSON.parse(body) as unknown[];
-    const object = (value: unknown): value is Record<string, unknown> =>
-      typeof value === "object" && value !== null && !Array.isArray(value);
-    const issue = (value: unknown) =>
-      object(value) && typeof value.id === "string" && typeof value.title === "string" &&
-      typeof value.url === "string" && typeof value.open === "boolean" &&
-      Array.isArray(value.waitsOn) && Array.isArray(value.subIssues);
-    const pullRequest = (value: unknown) =>
-      Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && object(value[1]) &&
-      typeof value[1].number === "number" && typeof value[1].state === "string" &&
-      typeof value[1].checks === "string";
-    if (!Array.isArray(open) || !open.every(issue) || !Array.isArray(closed) || !closed.every(issue)) return null;
-    if (!Array.isArray(pullRequests) || !pullRequests.every(pullRequest)) return null;
-    if (!object(projects) || !object(projects.byIssue) || !Object.values(projects.byIssue).every(Array.isArray)) return null;
-    if (projects.error !== null && typeof projects.error !== "string") return null;
-    return {
-      open: open as IssueData[],
-      closed: closed as IssueData[],
-      pullRequests: new Map(pullRequests as Array<[string, PullRequest]>),
-      projects: projects as unknown as IssueProjects,
-    };
+    const found = storedSchema.safeParse(JSON.parse(body));
+    if (!found.success) return null;
+    const { open, closed, pullRequests, projects } = found.data;
+    return { open, closed, pullRequests: new Map(pullRequests), projects };
   } catch {
     return null;
   }
@@ -144,7 +142,7 @@ export function createStore(
     try {
       const now = Date.now();
       db.prepare("INSERT OR REPLACE INTO snapshots (repo, body, synced_at) VALUES (?, ?, ?)")
-        .run(repo, serial(snapshot), now);
+        .run(repo, stored(snapshot), now);
       db.prepare("DELETE FROM snapshots WHERE synced_at < ? AND repo != ?").run(now - KEPT_MS, repo);
     } catch {
       // Not keeping it costs only the next start.
