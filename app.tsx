@@ -35,6 +35,14 @@ import { DESIGN_TAB } from "@/components/thread-card";
 // board's repository polled.
 const POLL_MS = 90_000;
 
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+// A saved board must hold everything the page reads from it.
+const isBoard = (value: unknown) =>
+  isObject(value) &&
+  typeof value.repo === "string" &&
+  isObject(value.sync) && typeof value.sync.syncedAt === "number" && Number.isFinite(value.sync.syncedAt) &&
+  (["cards", "inbox", "aside", "issues", "offBoard", "recent", "elsewhere"] as const).every((key) => Array.isArray(value[key]));
+const isSpent = (value: unknown) => isObject(value) && typeof value.repo === "string" && Array.isArray(value.costs);
 type Spent = { repo: string; costs: IssueCost[] };
 type Projects = Array<{ id: string; name: string; repo: string }>;
 type Board = {
@@ -661,12 +669,12 @@ function ListPage({ subPath }: { subPath: string }) {
   const [projects, setProjects] = useState<Projects | null>(null);
   const [projectId, setProjectId] = useState(() => localStorage.getItem("thruline:project") ?? "");
   // The last board and costs read for the project, so the page paints at once.
-  const [board, setBoard] = useState<Board | null>(() => (projectId ? readBoard<Board>(localStorage, projectId)?.value ?? null : null));
-  const [spent, setSpent] = useState<Spent | null>(() => (projectId ? readCosts<Spent>(localStorage, projectId)?.value ?? null : null));
+  const [board, setBoard] = useState<Board | null>(() => (projectId ? readBoard<Board>(localStorage, projectId, isBoard)?.value ?? null : null));
+  const [spent, setSpent] = useState<Spent | null>(() => (projectId ? readCosts<Spent>(localStorage, projectId, isSpent)?.value ?? null : null));
   // When the board on screen was read, and the project whose live read has come in.
-  const [savedAt, setSavedAt] = useState<number | null>(() => (projectId ? readBoard<Board>(localStorage, projectId)?.savedAt ?? null : null));
+  const [savedAt, setSavedAt] = useState<number | null>(() => (projectId ? readBoard<Board>(localStorage, projectId, isBoard)?.savedAt ?? null : null));
   // The project the board on screen belongs to.
-  const [shownFor, setShownFor] = useState<string | null>(() => (projectId && readBoard<Board>(localStorage, projectId) ? projectId : null));
+  const [shownFor, setShownFor] = useState<string | null>(() => (projectId && readBoard<Board>(localStorage, projectId, isBoard) ? projectId : null));
   const [liveFor, setLiveFor] = useState<string | null>(null);
   // Numbers the costs calls, so a slow answer never replaces a newer one.
   const asked = useRef(0);
@@ -746,9 +754,9 @@ function ListPage({ subPath }: { subPath: string }) {
     setLiveFor(null);
     if (selected) {
       setShownFor(selected);
-      setBoard(readBoard<Board>(localStorage, selected)?.value ?? null);
-      setSavedAt(readBoard<Board>(localStorage, selected)?.savedAt ?? null);
-      setSpent(readCosts<Spent>(localStorage, selected)?.value ?? null);
+      setBoard(readBoard<Board>(localStorage, selected, isBoard)?.value ?? null);
+      setSavedAt(readBoard<Board>(localStorage, selected, isBoard)?.savedAt ?? null);
+      setSpent(readCosts<Spent>(localStorage, selected, isSpent)?.value ?? null);
       setCollapsed(readCollapsed(localStorage, selected));
     }
     refetch();

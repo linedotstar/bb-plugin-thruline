@@ -4,6 +4,8 @@ import {
   writeBoard, writeCollapsed, writeCosts, writeRange, writeScroll, writeSort, type Store,
 } from "../lib/page-cache";
 
+const any = () => true;
+
 function memory(): Store & { data: Map<string, string> } {
   const data = new Map<string, string>();
   return {
@@ -18,7 +20,7 @@ describe("board cache", () => {
   it("round trips with the time saved", () => {
     const store = memory();
     writeBoard(store, "p1", { repo: "a/b", cards: [1, 2] }, 1000);
-    expect(readBoard(store, "p1")).toEqual({ value: { repo: "a/b", cards: [1, 2] }, savedAt: 1000 });
+    expect(readBoard(store, "p1", any)).toEqual({ value: { repo: "a/b", cards: [1, 2] }, savedAt: 1000 });
   });
 
   it("keeps one entry per project, apart from costs", () => {
@@ -26,27 +28,40 @@ describe("board cache", () => {
     writeBoard(store, "p1", { n: 1 }, 1);
     writeBoard(store, "p2", { n: 2 }, 2);
     writeCosts(store, "p1", { costs: [] }, 3);
-    expect(readBoard<{ n: number }>(store, "p1")?.value.n).toBe(1);
-    expect(readBoard<{ n: number }>(store, "p2")?.value.n).toBe(2);
-    expect(readCosts(store, "p1")?.savedAt).toBe(3);
-    expect(readCosts(store, "p2")).toBeNull();
+    expect(readBoard<{ n: number }>(store, "p1", any)?.value.n).toBe(1);
+    expect(readBoard<{ n: number }>(store, "p2", any)?.value.n).toBe(2);
+    expect(readCosts(store, "p1", any)?.savedAt).toBe(3);
+    expect(readCosts(store, "p2", any)).toBeNull();
   });
 
   it("reads corrupt or misshapen entries as nothing", () => {
     const store = memory();
     store.setItem("thruline:board:p1", "{not json");
-    expect(readBoard(store, "p1")).toBeNull();
+    expect(readBoard(store, "p1", any)).toBeNull();
     store.setItem("thruline:board:p1", JSON.stringify({ value: 1 }));
-    expect(readBoard(store, "p1")).toBeNull();
+    expect(readBoard(store, "p1", any)).toBeNull();
     store.setItem("thruline:board:p1", "null");
-    expect(readBoard(store, "p1")).toBeNull();
+    expect(readBoard(store, "p1", any)).toBeNull();
+  });
+
+  it("reads an entry the page could not use, or with an unusable time, as nothing", () => {
+    const store = memory();
+    const hasCards = (value: unknown) => Array.isArray((value as { cards?: unknown }).cards);
+    writeBoard(store, "p1", {}, 1);
+    expect(readBoard(store, "p1", hasCards)).toBeNull();
+    writeBoard(store, "p1", { cards: [] }, 1);
+    expect(readBoard(store, "p1", hasCards)?.savedAt).toBe(1);
+    store.setItem("thruline:board:p1", JSON.stringify({ value: { cards: [] }, savedAt: 1e300 }));
+    expect(readBoard(store, "p1", hasCards)).toBeNull();
+    store.setItem("thruline:board:p1", JSON.stringify({ value: { cards: [] }, savedAt: -5 }));
+    expect(readBoard(store, "p1", hasCards)).toBeNull();
   });
 
   it("drops an entry over the size cap, including an older one", () => {
     const store = memory();
     writeBoard(store, "p1", { small: true }, 1);
     writeBoard(store, "p1", { big: "x".repeat(MAX_ENTRY) }, 2);
-    expect(readBoard(store, "p1")).toBeNull();
+    expect(readBoard(store, "p1", any)).toBeNull();
     expect(store.data.has("thruline:board:p1")).toBe(false);
   });
 
@@ -57,7 +72,7 @@ describe("board cache", () => {
       removeItem: () => { throw new Error("denied"); },
     };
     expect(() => writeBoard(broken, "p1", {}, 1)).not.toThrow();
-    expect(readBoard(broken, "p1")).toBeNull();
+    expect(readBoard(broken, "p1", any)).toBeNull();
     expect(readCollapsed(broken, "p1").size).toBe(0);
   });
 });

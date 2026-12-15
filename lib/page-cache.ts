@@ -36,19 +36,26 @@ function write(store: Store, key: string, value: unknown): void {
   }
 }
 
-function readSaved<T>(store: Store, key: string): Saved<T> | null {
+/** The latest time a Date can hold, so a saved time can always be shown. */
+const MAX_TIME = 8.64e15;
+
+/** What a reader must hold for the entry to be used; anything else reads as no cache. */
+export type Valid = (value: unknown) => boolean;
+
+function readSaved<T>(store: Store, key: string, valid: Valid): Saved<T> | null {
   const found = read(store, key);
   if (typeof found !== "object" || found === null) return null;
   const { value, savedAt } = found as { value?: unknown; savedAt?: unknown };
   if (value === undefined || value === null || typeof savedAt !== "number") return null;
+  if (!Number.isFinite(savedAt) || savedAt < 0 || savedAt > MAX_TIME || !valid(value)) return null;
   return { value: value as T, savedAt };
 }
 
-export const readBoard = <T>(store: Store, projectId: string) => readSaved<T>(store, boardKey(projectId));
+export const readBoard = <T>(store: Store, projectId: string, valid: Valid) => readSaved<T>(store, boardKey(projectId), valid);
 export const writeBoard = (store: Store, projectId: string, value: unknown, now: number) =>
   write(store, boardKey(projectId), { value, savedAt: now });
 
-export const readCosts = <T>(store: Store, projectId: string) => readSaved<T>(store, costsKey(projectId));
+export const readCosts = <T>(store: Store, projectId: string, valid: Valid) => readSaved<T>(store, costsKey(projectId), valid);
 export const writeCosts = (store: Store, projectId: string, value: unknown, now: number) =>
   write(store, costsKey(projectId), { value, savedAt: now });
 
