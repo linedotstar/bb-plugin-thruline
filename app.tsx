@@ -1,6 +1,6 @@
 // Thruline frontend: the Track button on threads and the list page, and it
 // registers the banner above the composer and the design tab.
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Component, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent, ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { AsideIssue, Card, ThreadRef, rpcContract } from "./server";
@@ -14,6 +14,9 @@ import {
   NO_PROJECT, age, costChip, inProject, needsYou, progress, projectGroups, projectsOf, rowOf, rowStatus, subtaskStatus,
   type IssueRow, type Need, type Subtask,
 } from "./lib/list";
+import {
+  clearCaches, readBoard, readCollapsed, readCosts, readScroll, writeBoard, writeCollapsed, writeCosts, writeScroll,
+} from "./lib/page-cache";
 import { detail, isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
 import type { Blocked } from "./lib/tracker";
 import { Button } from "@/components/ui/button";
@@ -32,6 +35,41 @@ import { DESIGN_TAB } from "@/components/thread-card";
 // board's repository polled.
 const POLL_MS = 90_000;
 
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+// A saved board must hold everything the page reads from it.
+const isBoard = (value: unknown) =>
+  isObject(value) &&
+  typeof value.repo === "string" &&
+  isObject(value.sync) && typeof value.sync.syncedAt === "number" && Number.isFinite(value.sync.syncedAt) &&
+  (["cards", "inbox", "aside", "issues", "offBoard", "recent", "elsewhere"] as const).every(
+    (key) => Array.isArray(value[key]) && value[key].every(isObject),
+  );
+const isSpent = (value: unknown) =>
+  isObject(value) && typeof value.repo === "string" && Array.isArray(value.costs) && value.costs.every(isObject);
+
+/**
+ * The shape check above cannot know every field the page reads. If something
+ * saved still breaks the page, forget the saved boards and start it again once.
+ */
+class CacheGuard extends Component<{ children: ReactNode }, { tries: number; failed: boolean }> {
+  state = { tries: 0, failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(cause: unknown) {
+    console.debug("thruline:", message(cause));
+    if (this.state.tries > 0) return;
+    clearCaches(localStorage);
+    this.setState({ tries: 1, failed: false });
+  }
+  render() {
+    if (this.state.failed) {
+      return <p role="alert" className="p-4 text-sm text-destructive">The Thruline page failed to draw. Reload to try again.</p>;
+    }
+    return <Fragment key={this.state.tries}>{this.props.children}</Fragment>;
+  }
+}
+type Spent = { repo: string; costs: IssueCost[] };
 type Projects = Array<{ id: string; name: string; repo: string }>;
 type Board = {
   repo: string;
@@ -656,16 +694,29 @@ function ListPage({ subPath }: { subPath: string }) {
   const navigate = useBbNavigate();
   const [projects, setProjects] = useState<Projects | null>(null);
   const [projectId, setProjectId] = useState(() => localStorage.getItem("thruline:project") ?? "");
-  const [board, setBoard] = useState<Board | null>(null);
-  const [spent, setSpent] = useState<{ repo: string; costs: IssueCost[] } | null>(null);
+  // The last board and costs read for the project, so the page paints at once.
+  const [board, setBoard] = useState<Board | null>(() => (projectId ? readBoard<Board>(localStorage, projectId, isBoard)?.value ?? null : null));
+  const [spent, setSpent] = useState<Spent | null>(() => (projectId ? readCosts<Spent>(localStorage, projectId, isSpent)?.value ?? null : null));
+  // When the board on screen was read, and the project whose live read has come in.
+  const [savedAt, setSavedAt] = useState<number | null>(() => (projectId ? readBoard<Board>(localStorage, projectId, isBoard)?.savedAt ?? null : null));
+  // The project the board on screen belongs to.
+  const [shownFor, setShownFor] = useState<string | null>(() => (projectId && readBoard<Board>(localStorage, projectId, isBoard) ? projectId : null));
+  const [liveFor, setLiveFor] = useState<string | null>(null);
   // Numbers the costs calls, so a slow answer never replaces a newer one.
   const asked = useRef(0);
+  // The project on screen, so an answer for one left behind is only cached.
+  const current = useRef<string | undefined>(undefined);
   const answered = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState<{ id: string; group: string } | null>(null);
   const [grouping, setGrouping] = useState(() => localStorage.getItem("thruline:group") !== "off");
   const [chosenFilter, setFilter] = useState(() => localStorage.getItem("thruline:github-project") ?? "");
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => (projectId ? readCollapsed(localStorage, projectId) : new Set()));
+  const page = useRef<HTMLDivElement>(null);
+  // The project whose scroll position has been put back, and where the page is now.
+  const restored = useRef<string | null>(null);
+  const top = useRef(0);
+  const scrollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // The move button to focus again once its row has moved.
   const refocus = useRef<string | null>(null);
   const selected = projects?.find((p) => p.id === projectId)?.id ?? projects?.[0]?.id;
@@ -694,11 +745,17 @@ function ListPage({ subPath }: { subPath: string }) {
     );
   }, [rpc]);
 
+  current.current = selected;
   const refetch = useCallback((refresh = false) => {
     if (!selected) return;
     rpc.call("board", { projectId: selected, refresh }).then(
       (result) => {
+        writeBoard(localStorage, selected, result, Date.now());
+        if (current.current !== selected) return;
         setBoard(result);
+        setShownFor(selected);
+        setLiveFor(selected);
+        setSavedAt(null);
         setError(null);
         // Asked once the board is in, and never waited for.
         const call = ++asked.current;
@@ -706,22 +763,55 @@ function ListPage({ subPath }: { subPath: string }) {
           (costs) => {
             if (call < answered.current) return;
             answered.current = call;
-            setSpent(costs);
+            writeCosts(localStorage, selected, costs, Date.now());
+            if (current.current === selected) setSpent(costs);
           },
           (cause) => console.debug("thruline:", message(cause)),
         );
       },
-      (cause) => setError(message(cause)),
+      (cause) => {
+        if (current.current === selected) setError(message(cause));
+      },
     );
   }, [rpc, selected]);
 
   useEffect(() => {
-    setBoard(null);
+    // Until the live read comes in, show what this project showed last.
+    setLiveFor(null);
+    if (selected) {
+      setShownFor(selected);
+      setBoard(readBoard<Board>(localStorage, selected, isBoard)?.value ?? null);
+      setSavedAt(readBoard<Board>(localStorage, selected, isBoard)?.savedAt ?? null);
+      setSpent(readCosts<Spent>(localStorage, selected, isSpent)?.value ?? null);
+      setCollapsed(readCollapsed(localStorage, selected));
+    }
     refetch();
     const timer = setInterval(() => refetch(), POLL_MS);
     return () => clearInterval(timer);
-  }, [refetch]);
+  }, [refetch, selected]);
   useRealtime("changed", () => refetch());
+
+  // Put the scroll position back once this project has something to scroll.
+  useEffect(() => {
+    if (!board || !selected || shownFor !== selected || restored.current === selected) return;
+    restored.current = selected;
+    top.current = readScroll(localStorage, selected);
+    if (page.current) page.current.scrollTop = top.current;
+  }, [board, selected, shownFor]);
+  const onScroll = () => {
+    if (!selected || restored.current !== selected || !page.current) return;
+    top.current = page.current.scrollTop;
+    clearTimeout(scrollTimer.current);
+    scrollTimer.current = setTimeout(() => writeScroll(localStorage, selected, top.current), 200);
+  };
+  // Leaving the project or the page saves where it was without waiting on the timer.
+  useEffect(
+    () => () => {
+      clearTimeout(scrollTimer.current);
+      if (selected && restored.current === selected) writeScroll(localStorage, selected, top.current);
+    },
+    [selected],
+  );
 
   const act: Act = async (work) => {
     try {
@@ -775,12 +865,12 @@ function ListPage({ subPath }: { subPath: string }) {
     localStorage.setItem("thruline:group", on ? "on" : "off");
     setGrouping(on);
   };
-  const toggleGroup = (id: string) =>
-    setCollapsed((current) => {
-      const next = new Set(current);
-      if (!next.delete(id)) next.add(id);
-      return next;
-    });
+  const toggleGroup = (id: string) => {
+    const next = new Set(collapsed);
+    if (!next.delete(id)) next.add(id);
+    if (selected) writeCollapsed(localStorage, selected, next);
+    setCollapsed(next);
+  };
 
   // Issue numbers repeat between repositories.
   const costs = new Map(spent && spent.repo === board?.repo ? spent.costs.map((cost) => [cost.id, cost]) : []);
@@ -811,7 +901,7 @@ function ListPage({ subPath }: { subPath: string }) {
   );
 
   return (
-    <div className="h-full min-h-0 flex-1 overflow-auto p-4">
+    <div ref={page} onScroll={onScroll} className="h-full min-h-0 flex-1 overflow-auto p-4">
       <div className="flex flex-wrap items-center gap-2">
         <select
           className={`${fieldClass} max-w-xs`}
@@ -857,6 +947,11 @@ function ListPage({ subPath }: { subPath: string }) {
       {error ? (
         <p role="alert" className="mt-3 text-sm text-destructive">
           {error}
+        </p>
+      ) : null}
+      {board && liveFor !== selected && savedAt !== null ? (
+        <p className="mt-3 text-xs text-muted-foreground">
+          Saved {age(new Date(savedAt).toISOString(), Date.now())} ago{error ? "" : ", updating…"}
         </p>
       ) : null}
       {board?.sync.error ? (
@@ -933,7 +1028,7 @@ function ListPage({ subPath }: { subPath: string }) {
 function Panel({ subPath }: { subPath: string }) {
   return subPath.startsWith(STATS_PATH)
     ? <StatsPage projectId={decodeURIComponent(subPath.slice(STATS_PATH.length))} />
-    : <ListPage subPath={subPath} />;
+    : <CacheGuard><ListPage subPath={subPath} /></CacheGuard>;
 }
 
 export default definePluginApp((app) => {
