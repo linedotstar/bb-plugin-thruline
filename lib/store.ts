@@ -47,6 +47,14 @@ export function conditionalReads(run: RunGh, db: ReturnType<BbPluginApi["storage
   };
 }
 
+/** The last snapshot of each repository, so that a restart does not start from nothing. */
+export const SNAPSHOTS_MIGRATION =
+  "CREATE TABLE snapshots (repo TEXT PRIMARY KEY, body TEXT NOT NULL, synced_at INTEGER NOT NULL)";
+/** How long a stored snapshot is kept without its repository being read. */
+export const KEPT_MS = 30 * 24 * 60 * 60_000;
+
+type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+
 export interface Snapshot {
   open: IssueData[];
   closed: IssueData[];
@@ -69,21 +77,78 @@ interface Repository {
   included: number;
   viewedAt: number;
   running: Promise<void> | null;
+  /** Loaded from the database and not yet read from GitHub in this run. */
+  stored: boolean;
+}
+
+const serial = ({ open, closed, pullRequests, projects }: Snapshot) =>
+  JSON.stringify([open, closed, [...pullRequests], projects]);
+
+/** The stored snapshot, or null when it is missing or does not parse. */
+function parse(body: string): Snapshot | null {
+  try {
+    const [open, closed, pullRequests, projects] = JSON.parse(body) as unknown[];
+    const list = (value: unknown) => Array.isArray(value);
+    const object = (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value);
+    if (!list(open) || !list(closed) || !list(pullRequests) || !object(projects)) return null;
+    if (!(pullRequests as unknown[]).every((entry) => list(entry) && (entry as unknown[]).length === 2)) return null;
+    return {
+      open: open as IssueData[],
+      closed: closed as IssueData[],
+      pullRequests: new Map(pullRequests as Array<[string, PullRequest]>),
+      projects: projects as IssueProjects,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function createStore(
   tracker: Pick<ReturnType<typeof githubTracker>, "list" | "projects" | "refresh">,
   codeHost: Pick<ReturnType<typeof githubCodeHost>, "pullRequests" | "refresh">,
+  db: Database,
 ) {
   const repositories = new Map<string, Repository>();
+
+  /** Starts the repository from its stored snapshot, if there is a usable one. */
+  function load(repo: string, entry: Repository): void {
+    try {
+      const row = db.prepare("SELECT body, synced_at AS syncedAt FROM snapshots WHERE repo = ?").get(repo) as
+        | { body: string; syncedAt: number }
+        | undefined;
+      if (!row) return;
+      const snapshot = parse(row.body);
+      if (!snapshot) {
+        db.prepare("DELETE FROM snapshots WHERE repo = ?").run(repo);
+        return;
+      }
+      Object.assign(entry, { snapshot, syncedAt: row.syncedAt, stored: true });
+      // Read now, so it is kept.
+      db.prepare("UPDATE snapshots SET synced_at = ? WHERE repo = ?").run(Date.now(), repo);
+    } catch {
+      // The database is only a starting point.
+    }
+  }
+
+  function save(repo: string, snapshot: Snapshot): void {
+    try {
+      const now = Date.now();
+      db.prepare("INSERT OR REPLACE INTO snapshots (repo, body, synced_at) VALUES (?, ?, ?)")
+        .run(repo, serial(snapshot), now);
+      db.prepare("DELETE FROM snapshots WHERE synced_at < ? AND repo != ?").run(now - KEPT_MS, repo);
+    } catch {
+      // Not keeping it costs only the next start.
+    }
+  }
 
   function of(repo: string): Repository {
     let found = repositories.get(repo);
     if (!found) {
       found = {
         snapshot: null, version: 0, syncedAt: 0, error: null, failures: 0, triedAt: 0,
-        writes: 0, included: 0, viewedAt: -Infinity, running: null,
+        writes: 0, included: 0, viewedAt: -Infinity, running: null, stored: false,
       };
+      load(repo, found);
       repositories.set(repo, found);
     }
     return found;
@@ -113,10 +178,13 @@ export function createStore(
         entry.error = (failure instanceof Error ? failure.message : String(failure)).split("\n")[0]!.slice(0, 200);
         return;
       }
-      const serial = ({ open, closed, pullRequests, projects }: Snapshot) =>
-        JSON.stringify([open, closed, [...pullRequests], projects]);
-      if (!entry.snapshot || serial(entry.snapshot) !== serial(snapshot)) entry.version++;
-      Object.assign(entry, { snapshot, syncedAt: entry.triedAt, included: writes, error: null, failures: 0 });
+      if (!entry.snapshot || serial(entry.snapshot) !== serial(snapshot)) {
+        entry.version++;
+        save(repo, snapshot);
+      }
+      Object.assign(entry, {
+        snapshot, syncedAt: entry.triedAt, included: writes, error: null, failures: 0, stored: false,
+      });
       return;
     }
   }
@@ -152,6 +220,11 @@ export function createStore(
       await entry.running;
     }
     if (refresh || !entry.snapshot || entry.included !== entry.writes) await sync(repo);
+    else if (entry.stored) {
+      // Shown at once; the poller raises `changed` if GitHub says otherwise.
+      entry.stored = false;
+      void sync(repo);
+    }
     const { snapshot, syncedAt, error } = entry;
     if (!snapshot) throw new Error(error!);
     return { ...snapshot, syncedAt, error };

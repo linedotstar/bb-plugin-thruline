@@ -25,7 +25,7 @@ import {
   CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, costStatsOf, isCompleted, periodOf, pullsOf, statsOf,
   type StatsWindow,
 } from "./lib/stats";
-import { POLL_MS, conditionalReads, createStore } from "./lib/store";
+import { POLL_MS, SNAPSHOTS_MIGRATION, conditionalReads, createStore } from "./lib/store";
 import { blockedOf, githubTracker, isIssueId, parseIssueId, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
@@ -433,7 +433,7 @@ export function createThruline(
       (db.prepare("SELECT issue FROM builds WHERE repo = ?").all(repo) as Array<{ issue: string }>)
         .map((row) => row.issue),
     ));
-    const store = createStore(tracker, codeHost);
+    const store = createStore(tracker, codeHost, db);
     bb.storage.migrate(db, [
       `CREATE TABLE threads (
         thread_id TEXT PRIMARY KEY,
@@ -445,6 +445,7 @@ export function createThruline(
       )`,
       `ALTER TABLE threads ADD COLUMN role TEXT NOT NULL DEFAULT 'design'`,
       ...MIGRATIONS,
+      SNAPSHOTS_MIGRATION,
     ]);
     const settings = bb.settings.define({
       buildProvider: {
