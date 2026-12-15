@@ -668,6 +668,8 @@ function ListPage({ subPath }: { subPath: string }) {
   const [liveFor, setLiveFor] = useState<string | null>(null);
   // Numbers the costs calls, so a slow answer never replaces a newer one.
   const asked = useRef(0);
+  // The project on screen, so an answer for one left behind is only cached.
+  const current = useRef<string | undefined>(undefined);
   const answered = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState<{ id: string; group: string } | null>(null);
@@ -707,14 +709,16 @@ function ListPage({ subPath }: { subPath: string }) {
     );
   }, [rpc]);
 
+  current.current = selected;
   const refetch = useCallback((refresh = false) => {
     if (!selected) return;
     rpc.call("board", { projectId: selected, refresh }).then(
       (result) => {
+        writeBoard(localStorage, selected, result, Date.now());
+        if (current.current !== selected) return;
         setBoard(result);
         setLiveFor(selected);
         setSavedAt(null);
-        writeBoard(localStorage, selected, result, Date.now());
         setError(null);
         // Asked once the board is in, and never waited for.
         const call = ++asked.current;
@@ -722,13 +726,15 @@ function ListPage({ subPath }: { subPath: string }) {
           (costs) => {
             if (call < answered.current) return;
             answered.current = call;
-            setSpent(costs);
             writeCosts(localStorage, selected, costs, Date.now());
+            if (current.current === selected) setSpent(costs);
           },
           (cause) => console.debug("thruline:", message(cause)),
         );
       },
-      (cause) => setError(message(cause)),
+      (cause) => {
+        if (current.current === selected) setError(message(cause));
+      },
     );
   }, [rpc, selected]);
 
