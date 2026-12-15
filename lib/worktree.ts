@@ -3,6 +3,7 @@
 // starts are recorded, so a hand-attached thread's environment, such as the main
 // checkout, is never taken over.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { issueLabel } from "./dialect";
 
 interface WorktreeRow {
   /** The thread that had it created. */
@@ -41,7 +42,7 @@ export function createWorktrees(bb: BbPluginApi, db: ReturnType<BbPluginApi["sto
   async function find(repo: string, issue: string, projectId: string): Promise<string | null> {
     const row = rowOf(repo, issue);
     if (!row) return null;
-    const notReady = () => new Error(`The worktree of #${issue} is not ready yet.`);
+    const notReady = () => new Error(`The worktree of ${issueLabel(issue)} is not ready yet.`);
     let environmentId = row.environment_id;
     if (!environmentId) {
       const creator = await found(bb.sdk.threads.get({ threadId: row.thread_id }));

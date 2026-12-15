@@ -2,12 +2,13 @@
 // an issue is set aside; the table only records the stage it was in and the
 // threads that were stopped, so that resuming can put both back.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { issueLabel } from "./dialect";
 import type { OpenStage } from "./board";
 import { busy, type UnitThread } from "./cleanup";
 import type { githubCodeHost } from "./codehost";
 import type { createQueue } from "./queue";
 import { resumedMessage, resumedReviewMessage } from "./roles";
-import type { githubTracker, IssueData } from "./tracker";
+import type { IssueData, TrackerFor } from "./tracker";
 
 interface AsideRow {
   repo: string;
@@ -22,7 +23,7 @@ interface AsideRow {
 interface AsideDeps {
   bb: BbPluginApi;
   db: ReturnType<BbPluginApi["storage"]["database"]>;
-  tracker: ReturnType<typeof githubTracker>;
+  trackerFor: TrackerFor;
   codeHost: ReturnType<typeof githubCodeHost>;
   /** Archives a closed issue's threads, as the Archive button does. Runs inside the card's chain. */
   cleanUp(repo: string, id: string): Promise<void>;
@@ -36,13 +37,13 @@ interface AsideDeps {
   forgetError(repo: string, id: string): void;
 }
 
-export const asideError = (id: string): Error => new Error(`#${id} is set aside.`);
+export const asideError = (id: string): Error => new Error(`${issueLabel(id)} is set aside.`);
 
 /** Approved work, which is resumed to Ready and starts again once it is approved. */
 const wasApproved = (row: AsideRow | undefined): boolean => row?.stage === "building" || row?.stage === "review";
 
 export function createAside({
-  bb, db, tracker, codeHost, cleanUp, queue, changed, serial, unitThreads, queueMessage, flush, forgetError,
+  bb, db, trackerFor, codeHost, cleanUp, queue, changed, serial, unitThreads, queueMessage, flush, forgetError,
 }: AsideDeps) {
   const rowOf = (repo: string, id: string) =>
     db.prepare("SELECT * FROM aside WHERE repo = ? AND issue = ?").get(repo, id) as AsideRow | undefined;
@@ -63,8 +64,8 @@ export function createAside({
 
   /** As `paused`, for the unit a thread works on. */
   async function holds(repo: string, id: string): Promise<boolean> {
-    const issue = await tracker.view(repo, id);
-    return paused(repo, issue.parent === null ? issue : await tracker.view(repo, issue.parent));
+    const issue = await trackerFor(repo).view(repo, id);
+    return paused(repo, issue.parent === null ? issue : await trackerFor(repo).view(repo, issue.parent));
   }
 
   /**
@@ -72,7 +73,7 @@ export function createAside({
    * asked about one that Thruline has set aside before.
    */
   async function setAsideSince(repo: string, issue: IssueData): Promise<boolean> {
-    return issue.aside || (rowOf(repo, issue.id) !== undefined && (await tracker.view(repo, issue.id)).aside);
+    return issue.aside || (rowOf(repo, issue.id) !== undefined && (await trackerFor(repo).view(repo, issue.id)).aside);
   }
 
   /** Nothing that waited through the pause counts as stalled because of it. */
@@ -173,12 +174,12 @@ export function createAside({
 
   /** `setAside`, inside the card's chain. */
   async function pause(repo: string, id: string): Promise<{ failed: string[] }> {
-    const issue = await tracker.view(repo, id);
-    if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}. Do that to #${issue.parent}.`);
-    if (!issue.open) throw new Error(`#${id} is closed.`);
+    const issue = await trackerFor(repo).view(repo, id);
+    if (issue.parent !== null) throw new Error(`${issueLabel(id)} is a sub-issue of ${issueLabel(issue.parent)}. Do that to ${issueLabel(issue.parent)}.`);
+    if (!issue.open) throw new Error(`${issueLabel(id)} is closed.`);
     if (issue.aside) return { failed: [] };
     const { stage } = issue;
-    if (stage === null || stage === "done") throw new Error(`#${id} is not in the list.`);
+    if (stage === null || stage === "done") throw new Error(`${issueLabel(id)} is not in the list.`);
     const { ids, threads } = await unitThreads(repo, issue);
     return alone(repo, ids.filter((other) => other !== id), async () => {
       const before = rowOf(repo, id);
@@ -187,7 +188,7 @@ export function createAside({
       const earlier = before ? (JSON.parse(before.stopped) as string[]) : [];
       save(repo, id, from, earlier);
       try {
-        await tracker.setAside(repo, id);
+        await trackerFor(repo).setAside(repo, id);
       } catch (error) {
         if (before) save(repo, id, before.stage, earlier);
         else remove(repo, id);
@@ -216,19 +217,19 @@ export function createAside({
     serial(repo, id, async () => {
       const { failed } = await pause(repo, id);
       try {
-        const subs = (await tracker.view(repo, id)).subIssues.filter((sub) => sub.local);
+        const subs = (await trackerFor(repo).view(repo, id)).subIssues.filter((sub) => sub.local);
         await codeHost.closeBranches(
           repo,
           [id, ...subs.map((sub) => sub.id)].map((unit) => `thruline/${unit}`),
-          `Closed because #${id} was abandoned.`,
+          `Closed because ${issueLabel(id)} was abandoned.`,
         );
         for (const sub of subs) {
-          if (sub.state === "open") await tracker.close(repo, sub.id, "not planned");
+          if (sub.state === "open") await trackerFor(repo).close(repo, sub.id, "not planned");
         }
-        await tracker.close(repo, id, "not planned");
+        await trackerFor(repo).close(repo, id, "not planned");
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(`#${id} is set aside, but was not abandoned: ${reason}`, { cause: error });
+        throw new Error(`${issueLabel(id)} is set aside, but was not abandoned: ${reason}`, { cause: error });
       }
       changed();
       // It is abandoned by now, and a later check finishes what this leaves.
@@ -238,13 +239,13 @@ export function createAside({
 
   async function resume(repo: string, id: string): Promise<void> {
     await serial(repo, id, async () => {
-      const issue = await tracker.view(repo, id);
-      if (!issue.aside) throw new Error(`#${id} is not set aside.`);
-      if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
+      const issue = await trackerFor(repo).view(repo, id);
+      if (!issue.aside) throw new Error(`${issueLabel(id)} is not set aside.`);
+      if (issue.parent !== null) throw new Error(`${issueLabel(id)} is a sub-issue of ${issueLabel(issue.parent)}.`);
       const row = rowOf(repo, id);
       const again = wasApproved(row);
       queue.unapprove(repo, id);
-      await tracker.setStage(repo, id, again ? "ready" : row?.stage ?? "talking");
+      await trackerFor(repo).setStage(repo, id, again ? "ready" : row?.stage ?? "talking");
       // Approved work keeps its record until it is approved, which finishes resuming it.
       if (row && !again) {
         db.transaction(() => {

@@ -1,5 +1,6 @@
 // Controls shared by the list page, the banner and the design tab.
 import { useState } from "react";
+import { issueLabel } from "../lib/dialect";
 import type { FormEvent, ReactNode } from "react";
 import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { ThreadRef, rpcContract } from "../server";
@@ -146,7 +147,7 @@ export function SizeControl({ unit: { id, size, sizable }, issue, repo, act }: {
   return (
     <select
       className="rounded-md border border-border bg-background px-1 py-0.5 text-xs text-foreground"
-      aria-label={`Size of #${id}`}
+      aria-label={`Size of ${issueLabel(id)}`}
       value={size ?? ""}
       disabled={pending}
       onChange={(e) => void choose(e.target.value as Size)}
@@ -187,7 +188,7 @@ export function ApproveButton({ id, projectId, act, repo, subtask, seen, disable
     });
     setApproving(false);
   };
-  const label = subtask === undefined ? "Approve design" : `Approve #${subtask}`;
+  const label = subtask === undefined ? "Approve design" : `Approve ${issueLabel(subtask)}`;
   return (
     <Button size="sm" disabled={approving || disabled} onClick={() => void approve()}>
       {approving ? "Approving…" : label}
@@ -237,7 +238,7 @@ export function SetAsideButton({ id, repo, act }: { id: string; repo: string; ac
     await act(async () => {
       const { failed } = await rpc.call("setAside", { repo, id });
       // The row and banner that asked are gone by now.
-      if (failed.length > 0) window.alert(`#${id} is set aside, but these threads could not be stopped: ${failed.join(", ")}`);
+      if (failed.length > 0) window.alert(`${issueLabel(id)} is set aside, but these threads could not be stopped: ${failed.join(", ")}`);
     });
     setPending(false);
   };
@@ -277,7 +278,7 @@ export function AbandonButton({ id, repo, act }: { id: string; repo: string; act
         window.alert(message(cause));
         throw cause;
       });
-      if (failed.length > 0) window.alert(`#${id} is abandoned, but these threads could not be stopped: ${failed.join(", ")}`);
+      if (failed.length > 0) window.alert(`${issueLabel(id)} is abandoned, but these threads could not be stopped: ${failed.join(", ")}`);
     });
     setPending(false);
   };

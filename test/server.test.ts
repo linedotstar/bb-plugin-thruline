@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardStatus } from "../lib/board";
 import { NO_PROJECT, projectGroups, rowOf } from "../lib/list";
 import { repoFromRemote, type PullRequest } from "../lib/codehost";
-import { isIssueId, parseIssueId, stageOf } from "../lib/tracker";
+import { githubDialect } from "../lib/dialect";
+import { stageOf } from "../lib/tracker";
 import { createThruline } from "../server";
 import { MIGRATIONS } from "../lib/flow";
 import { createInterruptions } from "../lib/interruptions";
@@ -111,9 +112,9 @@ describe("card logic", () => {
   });
 
   it("reads issue IDs as they are typed", () => {
-    expect(["12", "#12", "012"].map(parseIssueId)).toEqual(["12", "12", "12"]);
-    expect(["", "#", "0", "-1", "1.5", "abc"].map(parseIssueId)).toEqual([null, null, null, null, null, null]);
-    expect(["12", "012", "1/../2"].map(isIssueId)).toEqual([true, false, false]);
+    expect(["12", "#12", "012"].map(githubDialect.parseId)).toEqual(["12", "12", "12"]);
+    expect(["", "#", "0", "-1", "1.5", "abc"].map(githubDialect.parseId)).toEqual([null, null, null, null, null, null]);
+    expect(["12", "012", "1/../2"].map(githubDialect.isId)).toEqual([true, false, false]);
   });
 
   it("reads GitHub remotes only", () => {

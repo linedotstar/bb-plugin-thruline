@@ -1,6 +1,7 @@
 // The banner above the composer of every thread linked to an issue: what the
 // current stage needs, and what is waiting on the user.
 import { useEffect, useState } from "react";
+import { issueLabel } from "../lib/dialect";
 import { experimental_useAppPanel, useBbNavigate, useComposer } from "@get-bb/plugin-sdk/app";
 import type { ThreadCard } from "../server";
 import { ROLE_TITLES } from "../lib/board";
@@ -47,7 +48,7 @@ function Banner({ threadId }: { threadId: string }) {
   if (data.kind === "aside") {
     const { issue, repo } = data;
     return (
-      <div role="region" aria-label={`Thruline #${issue.id}, set aside`} className={bannerClass}>
+      <div role="region" aria-label={`Thruline ${issueLabel(issue.id)}, set aside`} className={bannerClass}>
         <div className={lineClass}>
           <p className="min-w-0 flex-1 text-xs">
             <span className="text-muted-foreground">#{issue.id}</span> Set aside
@@ -112,7 +113,7 @@ function Issue({ threadId, data, act, problem }: {
   const titled = needs.some((need) => need.action.kind === "approve");
   const number = <span className="text-muted-foreground">#{row.id}</span>;
   const viewDesign = (
-    <Button size="sm" variant="outline" onClick={() => panel.openTab({ tab: DESIGN_TAB, title: `#${row.id} Design` })}>
+    <Button size="sm" variant="outline" onClick={() => panel.openTab({ tab: DESIGN_TAB, title: `${issueLabel(row.id)} Design` })}>
       View design
     </Button>
   );
@@ -127,7 +128,7 @@ function Issue({ threadId, data, act, problem }: {
   return (
     <div
       role="region"
-      aria-label={`Thruline #${row.id}${needs.length > 0 ? ", waiting on you" : ""}`}
+      aria-label={`Thruline ${issueLabel(row.id)}${needs.length > 0 ? ", waiting on you" : ""}`}
       className={`${bannerClass} ${needs.length > 0 ? "border-l-4 border-l-primary" : ""}`}
     >
       {titled ? (

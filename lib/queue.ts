@@ -1,7 +1,7 @@
 // Priority order and approved issues whose work has not started. Both live only in the
 // plugin database: the tracker's issues have no order of their own.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { compareIds } from "./tracker";
+import { dialectFor } from "./dialect";
 
 export interface Approval {
   issue: string;
@@ -20,7 +20,7 @@ export function createQueue(db: ReturnType<BbPluginApi["storage"]["database"]>) 
        SELECT ?, ?, COALESCE(MAX(position), 0) + 1 FROM priorities WHERE repo = ?`,
     );
     db.transaction(() => {
-      for (const id of [...ids].sort(compareIds)) insert.run(repo, id, repo);
+      for (const id of [...ids].sort(dialectFor(repo).compareIds)) insert.run(repo, id, repo);
     })();
   }
 

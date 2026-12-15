@@ -1,6 +1,7 @@
 // What a thread's banner says about its issue. What is waiting on the user comes
 // from needsYou, as on the list page; this is the rest.
 import { ROLE_TITLES, STAGE_TITLES, type Role } from "./board";
+import { issueLabel } from "./dialect";
 import { progress, rowStatus, type IssueRow, type ListThread, type Need } from "./list";
 
 export interface Summary {
@@ -15,7 +16,7 @@ const BUSIEST: Role[] = ["review", "build", "design", "lead", "helper"];
 
 /** `here` is the thread the banner is on. */
 export function summary(row: IssueRow, here: string): Summary {
-  const on = (id: string) => (id === row.id ? "" : ` on #${id}`);
+  const on = (id: string) => (id === row.id ? "" : ` on ${issueLabel(id)}`);
   const link = (thread: ListThread) =>
     thread.threadId === here ? null : { threadId: thread.threadId, role: thread.role };
   const working = [
