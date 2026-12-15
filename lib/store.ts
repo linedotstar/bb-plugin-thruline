@@ -106,7 +106,7 @@ function parse(body: string): Snapshot | null {
       open: open as IssueData[],
       closed: closed as IssueData[],
       pullRequests: new Map(pullRequests as Array<[string, PullRequest]>),
-      projects: projects as IssueProjects,
+      projects: projects as unknown as IssueProjects,
     };
   } catch {
     return null;
