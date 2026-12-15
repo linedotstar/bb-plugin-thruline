@@ -151,12 +151,12 @@ export function withClarification(body: string, { date, question, answer }: Clar
 
 // Stages are labels.
 
-const LABEL_PREFIX = "thruline:";
-const stageLabel = (stage: OpenStage): string => `${LABEL_PREFIX}${stage}`;
+export const LABEL_PREFIX = "thruline:";
+export const stageLabel = (stage: OpenStage): string => `${LABEL_PREFIX}${stage}`;
 
-const ASIDE_LABEL = `${LABEL_PREFIX}aside`;
+export const ASIDE_LABEL = `${LABEL_PREFIX}aside`;
 
-const isOnBoard = (labels: string[]): boolean => labels.some((label) => label.startsWith(LABEL_PREFIX));
+export const isOnBoard = (labels: string[]): boolean => labels.some((label) => label.startsWith(LABEL_PREFIX));
 
 /** The stage an issue is in, or null when it is not shown. */
 export function stageOf(labels: string[], open: boolean, stateReason: string): Stage | null {
@@ -167,14 +167,14 @@ export function stageOf(labels: string[], open: boolean, stateReason: string): S
 }
 
 /** A stage label added by hand wins. */
-const isAside = (labels: string[], open: boolean): boolean =>
+export const isAside = (labels: string[], open: boolean): boolean =>
   open && labels.includes(ASIDE_LABEL) && stageOf(labels, open, "") === null;
 
-const isAbandoned = (labels: string[], open: boolean, stateReason: string): boolean =>
+export const isAbandoned = (labels: string[], open: boolean, stateReason: string): boolean =>
   !open && stateReason === "NOT_PLANNED" && labels.includes(ASIDE_LABEL);
 
 /** A close with no reason recorded counts as completed, as GitHub shows it. */
-const closeReasonOf = (open: boolean, stateReason: string): CloseReason | null =>
+export const closeReasonOf = (open: boolean, stateReason: string): CloseReason | null =>
   open ? null : stateReason === "NOT_PLANNED" ? "not_planned" : stateReason === "DUPLICATE" ? "duplicate" : "completed";
 
 const subState = (state: string, stateReason: string | null): SubIssue["state"] =>
@@ -183,12 +183,12 @@ const subState = (state: string, stateReason: string | null): SubIssue["state"] 
 // Sizes are labels too, without the prefix, which would put an issue on the board.
 
 const SIZE_PREFIX = "size:";
-const sizeLabel = (size: Size): string => `${SIZE_PREFIX}${size}`;
+export const sizeLabel = (size: Size): string => `${SIZE_PREFIX}${size}`;
 // GitHub does not tell labels apart by case.
-const isSizeLabel = (label: string): boolean => label.toLowerCase().startsWith(SIZE_PREFIX);
+export const isSizeLabel = (label: string): boolean => label.toLowerCase().startsWith(SIZE_PREFIX);
 
 /** With more than one size label, the largest wins. */
-const sizeOf = (labels: string[]): Size | null => {
+export const sizeOf = (labels: string[]): Size | null => {
   const found = new Set(labels.map((label) => label.toLowerCase()));
   return [...SIZES].reverse().find((size) => found.has(sizeLabel(size).toLowerCase())) ?? null;
 };
@@ -440,6 +440,8 @@ export interface Tracker {
   comment(repo: string, id: string, body: string): Promise<void>;
   clarify(repo: string, id: string, clarification: Clarification): Promise<void>;
   close(repo: string, id: string, reason?: "completed" | "not planned"): Promise<void>;
+  /** A `waitsOn` list as links, or null when nothing blocks. */
+  blocked(repo: string, waitsOn: string[]): Blocked | null;
 }
 
 /** The tracker that holds a repository's issues. */
@@ -764,5 +766,5 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
     }
   }
 
-  return { history, list, view, body, projects, refresh, create, setStage, setAside, setSize, comment, clarify, close };
+  return { history, list, view, body, projects, refresh, create, setStage, setAside, setSize, comment, clarify, close, blocked: blockedOf };
 }
