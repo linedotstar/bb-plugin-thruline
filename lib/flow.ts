@@ -5,6 +5,7 @@
 // has none, and each has its own Build thread, reviews and pull request. All
 // the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { issueLabel } from "./dialect";
 import { ROLE_TITLES, STAGE_TITLES, threadState, type Role, type Size, type ThreadState } from "./board";
 import type { githubCodeHost, PrComment, PullRequest } from "./codehost";
 import type { IssueData, TrackerFor } from "./tracker";
@@ -603,7 +604,7 @@ export function createFlow({
     if (!build) {
       const threadId = await spawn(
         projectId,
-        `Build #${id}: ${title}`,
+        `Build ${issueLabel(id)}: ${title}`,
         buildRules(ref),
         { role: "build", repo, issue: id },
         parent ?? id,
@@ -655,17 +656,17 @@ export function createFlow({
 
   /** Labels one unit of an issue with its size. Runs inside the card's chain. */
   async function resize(repo: string, issue: IssueData, id: string, size: Size): Promise<void> {
-    if (issue.parent !== null) throw new Error(`#${issue.id} is a sub-issue of #${issue.parent}.`);
+    if (issue.parent !== null) throw new Error(`${issueLabel(issue.id)} is a sub-issue of ${issueLabel(issue.parent)}.`);
     if (issue.aside) throw asideError(issue.id);
     const unit = units(repo, issue).find((found) => found.id === id);
     if (!unit) {
       throw new Error(
-        id === issue.id ? `#${id} is split: size its sub-issues.` : `#${id} is not a subtask of #${issue.id}.`,
+        id === issue.id ? `${issueLabel(id)} is split: size its sub-issues.` : `${issueLabel(id)} is not a subtask of ${issueLabel(issue.id)}.`,
       );
     }
-    if (!unit.local) throw new Error(`#${id} is in another repository.`);
-    if (!unit.open) throw new Error(`#${id} is closed.`);
-    if (!unit.sizable) throw new Error(`#${id} is already approved, so its size stays.`);
+    if (!unit.local) throw new Error(`${issueLabel(id)} is in another repository.`);
+    if (!unit.open) throw new Error(`${issueLabel(id)} is closed.`);
+    if (!unit.sizable) throw new Error(`${issueLabel(id)} is already approved, so its size stays.`);
     await trackerFor(repo).setSize(repo, id, size);
     changed();
   }
@@ -681,10 +682,10 @@ export function createFlow({
   async function ready(repo: string, id: string, { designer = false, value }: { designer?: boolean; value?: Size } = {}) {
     await serial(repo, id, async () => {
       let issue = await trackerFor(repo).view(repo, id);
-      if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
+      if (issue.parent !== null) throw new Error(`${issueLabel(id)} is a sub-issue of ${issueLabel(issue.parent)}.`);
       if (issue.aside) throw asideError(id);
       const stage = issue.stage;
-      if (stage !== "ready" && stage !== "talking") throw new Error(`#${id} is not in Talking.`);
+      if (stage !== "ready" && stage !== "talking") throw new Error(`${issueLabel(id)} is not in Talking.`);
       if (value) {
         await resize(repo, issue, id, value);
         issue = await trackerFor(repo).view(repo, id);
@@ -694,7 +695,7 @@ export function createFlow({
         if (unsized.length > 0) {
           const commands = unsized.map((unit) => `\`${sizeCommand(unit.id)}\``).join(", ");
           throw new Error(
-            `${unsized.map((unit) => `#${unit.id}`).join(", ")} ${unsized.length > 1 ? "have" : "has"} no size. Run ${commands}, then \`bb thruline ready ${id}\` again.`,
+            `${unsized.map((unit) => `${issueLabel(unit.id)}`).join(", ")} ${unsized.length > 1 ? "have" : "has"} no size. Run ${commands}, then \`bb thruline ready ${id}\` again.`,
           );
         }
       }
@@ -711,12 +712,12 @@ export function createFlow({
   /** The issue, if it can be added in this stage or already was. Runs inside the card's chain. */
   async function importable(repo: string, id: string, target: "talking" | "ready"): Promise<IssueData> {
     const issue = await trackerFor(repo).view(repo, id);
-    if (!issue.open) throw new Error(`#${id} is closed.`);
-    if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
+    if (!issue.open) throw new Error(`${issueLabel(id)} is closed.`);
+    if (issue.parent !== null) throw new Error(`${issueLabel(id)} is a sub-issue of ${issueLabel(issue.parent)}.`);
     // Resume is the only way back.
     if (issue.aside) throw asideError(id);
     const { stage } = issue;
-    if (stage !== null && stage !== target) throw new Error(`#${id} is already in ${STAGE_TITLES[stage]}.`);
+    if (stage !== null && stage !== target) throw new Error(`${issueLabel(id)} is already in ${STAGE_TITLES[stage]}.`);
     return issue;
   }
 
@@ -741,7 +742,7 @@ export function createFlow({
       if (!threadId) {
         threadId = await spawn(
           projectId,
-          `Design #${id}: ${issue.title}`,
+          `Design ${issueLabel(id)}: ${issue.title}`,
           importedDesignRules({ repo, id }),
           { role: "design", repo, issue: id },
           id,
@@ -785,7 +786,7 @@ export function createFlow({
     if (!current) {
       const threadId = await spawn(
         project_id,
-        `Lead #${id}: ${issue.title}`,
+        `Lead ${issueLabel(id)}: ${issue.title}`,
         leadRules(ref, next),
         { role: "lead", repo, issue: id },
         id,
@@ -859,8 +860,8 @@ export function createFlow({
       const stage = issue.stage;
       // A second click arrives after the first one has moved the card.
       if (stage === "building" && ((await lead.liveLead(repo, id)) || (await liveBuild(repo, id)))) return null;
-      if (stage !== "ready") throw new Error(`#${id} is not in Ready.`);
-      if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}. Approve that one.`);
+      if (stage !== "ready") throw new Error(`${issueLabel(id)} is not in Ready.`);
+      if (issue.parent !== null) throw new Error(`${issueLabel(id)} is a sub-issue of ${issueLabel(issue.parent)}. Approve that one.`);
       // The subtasks approved below are the ones checked here.
       await guard?.(issue);
       lead.approveSubtasks(repo, issue);
@@ -955,7 +956,7 @@ export function createFlow({
     const review = db.prepare("SELECT * FROM reviews WHERE thread_id = ? AND issue = ?").get(threadId, id) as
       | ReviewRow
       | undefined;
-    if (!review) throw new Error(`This thread is not a review thread for #${id}.`);
+    if (!review) throw new Error(`This thread is not a review thread for ${issueLabel(id)}.`);
     if (commit.length < 7 || !review.sha.startsWith(commit)) {
       throw new Error(`This thread reviews commit ${review.sha}.`);
     }
@@ -983,7 +984,7 @@ export function createFlow({
     const { repo, issue: id, parent } = build;
     const threadId = await spawn(
       build.project_id,
-      `Review #${id}: ${sha.slice(0, 7)}`,
+      `Review ${issueLabel(id)}: ${sha.slice(0, 7)}`,
       reviewRules({ repo, id, parent }, sha),
       { role: "review", repo, issue: id, sha },
       parent ?? id,
@@ -1003,7 +1004,7 @@ export function createFlow({
     const found = db.prepare("SELECT * FROM builds WHERE thread_id = ? AND issue = ?").get(threadId, id) as
       | BuildRow
       | undefined;
-    if (!found) throw new Error(`This thread is not the Build thread of #${id}.`);
+    if (!found) throw new Error(`This thread is not the Build thread of ${issueLabel(id)}.`);
     if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("Give the full commit id, from `git rev-parse HEAD`.");
     const { repo, parent } = found;
     return serial(repo, id, async () => {
@@ -1011,7 +1012,7 @@ export function createFlow({
       const top = parent === null ? issue : await trackerFor(repo).view(repo, parent);
       if (top.aside) throw asideError(top.id);
       const { stage } = top;
-      if (!issue.open || (stage !== "building" && stage !== "review")) throw new Error(`#${id} is not in Building.`);
+      if (!issue.open || (stage !== "building" && stage !== "review")) throw new Error(`${issueLabel(id)} is not in Building.`);
       db.prepare("UPDATE builds SET submitted = ? WHERE repo = ? AND issue = ?").run(commit, repo, id);
       changed();
       const short = commit.slice(0, 7);
@@ -1057,11 +1058,11 @@ export function createFlow({
     const found = db.prepare("SELECT * FROM builds WHERE thread_id = ? AND issue = ?").get(threadId, id) as
       | BuildRow
       | undefined;
-    if (!found) throw new Error(`This thread is not the Build thread of #${id}.`);
+    if (!found) throw new Error(`This thread is not the Build thread of ${issueLabel(id)}.`);
     const { repo } = found;
     return serial(repo, id, async () => {
       const comment = events.sentComment(repo, id, to);
-      if (!comment) throw new Error(`No comment or review "${to}" of #${id} was sent to this thread.`);
+      if (!comment) throw new Error(`No comment or review "${to}" of ${issueLabel(id)} was sent to this thread.`);
       events.answered(repo, id, to, await codeHost.reply(repo, comment.pr, comment.reply_to, text));
       changed();
       return "Reply posted.";
@@ -1092,7 +1093,7 @@ export function createFlow({
     const { repo, issue: id, parent, submitted } = build;
     return spawn(
       build.project_id,
-      `Build #${id}: ${title}`,
+      `Build ${issueLabel(id)}: ${title}`,
       replacementRules({ repo, id, parent }, pr.url, submitted),
       { role: "build", repo, issue: id },
       parent ?? id,

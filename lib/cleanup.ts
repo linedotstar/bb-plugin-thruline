@@ -2,6 +2,7 @@
 // worktrees, and its merged local branches are deleted. The unit is a top-level
 // issue with its sub-issues, which share one worktree. Nothing on GitHub changes.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { issueLabel } from "./dialect";
 import { threadState, type Role } from "./board";
 import { repoFromRemote } from "./codehost";
 import type { RunGit } from "./git";
@@ -441,8 +442,8 @@ export function createCleanup({ bb, db, trackerFor, current, serial, changed, ru
   function archive(repo: string, id: string, confirmed: string[] = []): Promise<ArchiveResult> {
     return serial(repo, id, async () => {
       const [{ open }, issue] = await Promise.all([current(repo), trackerFor(repo).view(repo, id)]);
-      if (issue.open) throw new Error(`#${id} is not closed.`);
-      if (issue.parent !== null) throw new Error(`#${id} is a sub-issue of #${issue.parent}.`);
+      if (issue.open) throw new Error(`${issueLabel(id)} is not closed.`);
+      if (issue.parent !== null) throw new Error(`${issueLabel(id)} is a sub-issue of ${issueLabel(issue.parent)}.`);
       ask(repo, id);
       const result = await run(recordOf(repo, id)!, unit(repo, issue, open), new Set(confirmed));
       changed();
