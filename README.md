@@ -483,3 +483,7 @@ npm run typecheck
 bb plugin install .
 bb plugin dev
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
