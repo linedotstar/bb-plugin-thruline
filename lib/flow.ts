@@ -991,7 +991,7 @@ export function createFlow({
         "UPDATE reviews SET verdict = ?, findings = COALESCE(findings, ?) WHERE repo = ? AND issue = ? AND sha = ?",
       ).run(result, findings, repo, id, sha);
       try {
-        await apply(current, (await codeHost.pullRequests(repo)).get(id));
+        await apply(current, (await codeHost.pullRequests(repo, [id])).get(id));
         return "Verdict recorded.";
       } catch (error) {
         bb.log.warn(`verdict for ${keyOf(repo, id)} not applied yet: ${String(error)}`);

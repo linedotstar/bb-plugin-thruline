@@ -437,7 +437,9 @@ stalled: idle for 10 minutes while something is due from it. Waiting for the Lea
 thread's answer is not stalling.
 
 GitHub is read every 15 seconds into a local copy, which the list and the background check use;
-unchanged answers do not count against the rate limit. Actions and agent commands ask GitHub first,
+unchanged answers do not count against the rate limit. Pull requests are looked up from the tracked
+items (by their `thruline/<id>` branch and closing references) and kept current from the repository's
+recently updated ones, never by listing them all. Actions and agent commands ask GitHub first,
 and Refresh reads it again. When GitHub cannot be read, the list shows the last copy and its age.
 
 The plugin cannot stop a push; it only tells the Build thread not to. A background check looks at

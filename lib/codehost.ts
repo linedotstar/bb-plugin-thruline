@@ -1,8 +1,8 @@
 // The code host: GitHub pull requests, their checks and reviews. Which issues a
 // pull request closes is the tracker's to say.
 import { z } from "zod";
-import type { Reads, RunGh } from "./gh";
-import { dialectFor, localDialect } from "./dialect";
+import { mapLimited, type Reads, type RunGh } from "./gh";
+import { dialectFor, githubDialect, isLocal, kindFor, type TrackerKind } from "./dialect";
 
 export interface PullRequest {
   number: number;
@@ -97,24 +97,6 @@ export const openCommand = (repo: string, branch: string): string =>
 export const EDIT_COMMAND = "gh pr edit";
 
 // Reading.
-
-const PR_FIELDS = "number,url,state,isDraft,reviewDecision,statusCheckRollup,closingIssuesReferences,body,headRefOid,baseRefOid,isCrossRepository,mergeable";
-
-interface RawPullRequest {
-  number: number;
-  url: string;
-  state: "OPEN" | "CLOSED" | "MERGED";
-  isDraft: boolean;
-  headRefOid: string;
-  baseRefOid: string;
-  isCrossRepository: boolean;
-  mergeable?: string;
-  reviewDecision: string | null;
-  // Check runs carry status and conclusion; commit statuses carry state.
-  statusCheckRollup: Array<{ status?: string; conclusion?: string; state?: string }> | null;
-  closingIssuesReferences: Array<{ number: number; url: string }>;
-  body?: string | null;
-}
 
 interface RestPullRequest {
   number: number;
@@ -286,13 +268,6 @@ function nextPages(node: CheckedPullRequest): Cursors | null {
 
 const FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
 
-function checksOf(raw: RawPullRequest): PullRequest["checks"] {
-  const checks = raw.statusCheckRollup ?? [];
-  if (checks.some((c) => FAILED.includes(c.conclusion || c.state || ""))) return "failing";
-  const running = checks.some((c) => (c.status ? c.status !== "COMPLETED" : c.state === "PENDING" || c.state === "EXPECTED"));
-  return running ? "pending" : "ok";
-}
-
 /** What GraphQL says about one pull request. */
 interface Answer {
   /** The first page, which the summary is on. */
@@ -336,18 +311,111 @@ const toCheck = (raw: RawCheck): Check => ({
   failed: FAILED.includes(raw.conclusion || raw.state || ""),
 });
 
+/** The PRs read from GitHub, whichever way, as the index keeps them. */
+interface Summary {
+  number: number;
+  url: string;
+  state: "open" | "draft" | "merged" | "closed";
+  head: string;
+  baseSha: string;
+  fork: boolean;
+  /** The head branch. */
+  ref: string;
+  body: string | null;
+  createdAt: string;
+  updatedAt: string;
+  mergedAt: string | null;
+}
+
+interface Indexed extends Omit<Summary, "body" | "state"> {
+  state: "open" | "draft" | "merged";
+  /** The issues it is the pull request of. */
+  issues: Set<string>;
+}
+
+/** What is known of a repository's pull requests: those of the issues asked about, and those updated since. */
+interface Index {
+  kind: TrackerKind;
+  prs: Map<number, Indexed>;
+  /** The issues looked up by branch and by closing reference. */
+  looked: Set<string>;
+  /** The newest `updated_at` seen, or null before the first read. */
+  watermark: string | null;
+  /** Reads of one repository do not overlap. */
+  chain: Promise<unknown>;
+}
+
+/** Issues per GraphQL query when looking pull requests up. */
+const SEED_BATCH = 25;
+/** The most pages the recently updated read goes on for: 300 pull requests. */
+const DELTA_PAGES = 3;
+const GRAPHQL_PULL = "number url state isDraft isCrossRepository headRefOid baseRefOid headRefName body createdAt updatedAt mergedAt";
+
+interface GraphqlPull {
+  number: number;
+  url: string;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  isDraft: boolean;
+  isCrossRepository: boolean;
+  headRefOid: string;
+  baseRefOid: string;
+  headRefName: string;
+  body: string | null;
+  createdAt: string;
+  updatedAt: string;
+  mergedAt: string | null;
+}
+
+const stateOf = (merged: boolean, open: boolean, draft: boolean): Summary["state"] =>
+  merged ? "merged" : !open ? "closed" : draft ? "draft" : "open";
+
+const fromRest = (repo: string, pr: RestPullRequest): Summary => ({
+  number: pr.number,
+  url: pr.html_url,
+  state: stateOf(Boolean(pr.merged_at), pr.state === "open", pr.draft),
+  head: pr.head.sha,
+  baseSha: pr.base.sha,
+  fork: (pr.head.repo?.full_name ?? repo).toLowerCase() !== repo.toLowerCase(),
+  ref: pr.head.ref,
+  body: pr.body,
+  createdAt: pr.created_at,
+  updatedAt: pr.updated_at,
+  mergedAt: pr.merged_at,
+});
+
+const fromGraphql = (pr: GraphqlPull): Summary => ({
+  number: pr.number,
+  url: pr.url,
+  state: stateOf(Boolean(pr.mergedAt) || pr.state === "MERGED", pr.state === "OPEN", pr.isDraft),
+  head: pr.headRefOid,
+  baseSha: pr.baseRefOid,
+  fork: pr.isCrossRepository,
+  ref: pr.headRefName,
+  body: pr.body,
+  createdAt: pr.createdAt,
+  updatedAt: pr.updatedAt,
+  mergedAt: pr.mergedAt,
+});
+
+/** The issue a `thruline/<id>` branch is for. */
+const branchIssue = (ref: string): string[] => {
+  const id = /^thruline\/([A-Za-z0-9][\w-]{0,63})$/.exec(ref)?.[1];
+  return id ? [id] : [];
+};
+
 /**
- * `rest` chooses the REST reads, which the real `gh` uses. `units` names the
- * issues with work under way, whose pull requests' checks and comments are read.
- * What was read is kept in memory, so everything is read again after a restart.
+ * `units` names the issues with work under way, whose pull requests' checks and
+ * comments are read. Pull requests are looked up from the issues asked about,
+ * never listed whole: see `Index`. What was read is kept in memory, so
+ * everything is read again after a restart.
  */
 export function githubCodeHost(
   run: RunGh,
   reads: Reads,
-  rest: boolean,
   units: (repo: string) => ReadonlySet<string> = () => new Set(),
 ) {
   const known = new Map<string, Map<number, Known>>();
+  const indexes = new Map<string, Index>();
   let refreshes = 0;
 
   async function ask(repo: string, wanted: ReadonlyMap<number, Cursors>): Promise<Map<number, Answer>> {
@@ -440,60 +508,151 @@ export function githubCodeHost(
     }
   }
 
-  /** For `gh pr list`, which has the summaries but not the details. */
-  async function addDetails(repo: string, found: Map<string, PullRequest>): Promise<void> {
-    const open = [...openPullRequests(repo, found)].filter(([, { detailed }]) => detailed);
-    const answers = await ask(repo, new Map(open.map(([number]) => [number, DETAILS])));
-    for (const [number, { head, entries }] of open) {
-      const details = detailsOf(answers.get(number), head);
-      for (const { pr, unit } of entries) if (unit) Object.assign(pr, details);
+  function indexOf(repo: string): Index {
+    let index = indexes.get(repo);
+    // What an issue closes depends on the tracker, so a rebound repository starts again.
+    if (!index || index.kind !== kindFor(repo)) {
+      index = { kind: kindFor(repo), prs: new Map(), looked: new Set(), watermark: null, chain: Promise.resolve() };
+      indexes.set(repo, index);
     }
+    return index;
   }
 
-  async function restPullRequests(repo: string): Promise<Map<string, PullRequest> | null> {
-    const found = new Map<string, PullRequest>();
-    const updated = new Map<number, string>();
-    let anyOpen = false;
-    for (let page = 1; ; page++) {
-      const out = await run(["api", `repos/${repo}/pulls?state=all&per_page=100&page=${page}`]);
-      let raw: RestPullRequest[];
-      try { raw = JSON.parse(out) as RestPullRequest[]; } catch { return null; }
-      if (!Array.isArray(raw)) return null;
+  /** Keeps a pull request, which is the pull request of the issues it names and of `also`. */
+  function record(repo: string, index: Index, found: Summary, also: string[] = []): void {
+    if (found.state === "closed") {
+      // Closed without merging: it is nobody's.
+      index.prs.delete(found.number);
+      return;
+    }
+    const { body, ...rest } = found;
+    const issues = new Set([
+      ...(index.prs.get(found.number)?.issues ?? []),
+      ...also,
+      ...dialectFor(repo).issuesClosedBy(repo, body),
+      // A fork's branch is not ours to name.
+      ...(found.fork ? [] : branchIssue(found.ref)),
+    ]);
+    index.prs.set(found.number, { ...rest, state: found.state, issues });
+  }
+
+  /**
+   * Reads the pull requests updated since the watermark, newest first, and
+   * applies them. Before the first read it takes the first page and sets the
+   * watermark. False when the cap was reached before the watermark was.
+   */
+  async function advance(repo: string, index: Index): Promise<boolean> {
+    const cold = index.watermark === null;
+    const mark = index.watermark ?? "";
+    let newest = mark;
+    for (let page = 1; page <= DELTA_PAGES; page++) {
+      const out = await run(["api", `repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100${page > 1 ? `&page=${page}` : ""}`]);
+      const raw = JSON.parse(out) as RestPullRequest[];
+      if (!Array.isArray(raw)) throw new Error(`GitHub: unexpected answer for the pull requests of ${repo}`);
+      // A pull request updated in the second of the watermark may not have been seen.
+      let reached = cold;
       for (const pr of raw) {
-        if (pr.state === "closed" && !pr.merged_at) continue;
-        anyOpen ||= pr.state === "open";
-        updated.set(pr.number, pr.updated_at);
-        const state = pr.merged_at ? "merged" : pr.draft ? "draft" : "open";
-        const fork = (pr.head.repo?.full_name ?? repo).toLowerCase() !== repo.toLowerCase();
-        for (const issue of dialectFor(repo).issuesClosedBy(repo, pr.body)) {
-          if (found.has(issue)) continue;
-          found.set(issue, {
-            number: pr.number,
-            url: pr.html_url,
-            state,
-            checks: "ok",
-            changesRequested: false,
-            head: pr.head.sha,
-            baseSha: pr.base.sha,
-            fork,
-            mergeable: "unknown",
-            checkRuns: null,
-          });
+        if (!cold && pr.updated_at < mark) {
+          reached = true;
+          break;
+        }
+        record(repo, index, fromRest(repo, pr));
+        if (pr.updated_at > newest) newest = pr.updated_at;
+      }
+      if (reached || raw.length < 100) {
+        index.watermark = newest;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Looks the issues' pull requests up by their branch and, for GitHub issues, by closing reference. */
+  async function seed(repo: string, index: Index, ids: string[]): Promise<void> {
+    const [owner, name] = repo.split("/") as [string, string];
+    const batches = Array.from({ length: Math.ceil(ids.length / SEED_BATCH) }, (_, i) => ids.slice(i * SEED_BATCH, (i + 1) * SEED_BATCH));
+    await mapLimited(batches, async (batch) => {
+      const lookups = batch.map((id, i) => {
+        const closing = kindFor(repo) === "github" && githubDialect.isId(id) && !isLocal(repo, id);
+        return `b${i}: pullRequests(headRefName: ${JSON.stringify(`thruline/${id}`)}, first: 10, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ${GRAPHQL_PULL} } }` +
+          (closing
+            ? `\n c${i}: issue(number: ${id}) { closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { ${GRAPHQL_PULL} } } }`
+            : "");
+      });
+      const out = await run([
+        "api", "graphql", "-f",
+        `query=query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {\n ${lookups.join("\n ")} } }`,
+        "-f", `owner=${owner}`, "-f", `name=${name}`,
+      ]);
+      const { data } = JSON.parse(out) as {
+        data: { repository: Record<string, { nodes?: GraphqlPull[]; closedByPullRequestsReferences?: { nodes: GraphqlPull[] } } | null> };
+      };
+      batch.forEach((id, i) => {
+        const byBranch = data.repository[`b${i}`]?.nodes ?? [];
+        const byReference = data.repository[`c${i}`]?.closedByPullRequestsReferences?.nodes ?? [];
+        for (const raw of byBranch) {
+          const found = fromGraphql(raw);
+          record(repo, index, found, found.fork ? [] : [id]);
+        }
+        for (const raw of byReference) record(repo, index, fromGraphql(raw), [id]);
+        index.looked.add(id);
+      });
+    });
+  }
+
+  /** Brings the index up to date, and looks up the issues it has not been asked about. */
+  function sync(repo: string, ids: string[]): Promise<Index> {
+    const index = indexOf(repo);
+    const work = async () => {
+      if (!(await advance(repo, index))) {
+        // More changed than a bounded read can see: start from the issues again.
+        index.prs.clear();
+        index.looked.clear();
+        index.watermark = null;
+        await advance(repo, index);
+      }
+      const unseen = ids.filter((id) => !index.looked.has(id));
+      if (unseen.length > 0) await seed(repo, index, unseen);
+      return index;
+    };
+    const next = index.chain.catch(() => {}).then(work);
+    index.chain = next;
+    return next;
+  }
+
+  /** The pull request to show for each of these issues of the repository. */
+  async function pullRequests(repo: string, ids: readonly string[]): Promise<Map<string, PullRequest>> {
+    const wanted = [...new Set(ids)].sort();
+    return reads.cached(`${repo}:pullRequests:${refreshes}:${wanted.join(",")}`, async () => {
+      const index = await sync(repo, wanted);
+      const asked = new Set(wanted);
+      // The newest number wins.
+      const best = new Map<string, Indexed>();
+      for (const pr of index.prs.values()) {
+        for (const issue of pr.issues) {
+          if (asked.has(issue) && pr.number > (best.get(issue)?.number ?? 0)) best.set(issue, pr);
         }
       }
-      if (raw.length < 100) break;
-    }
-    if (anyOpen) await addSummaries(repo, found, updated);
-    return found;
-  }
-
-  /** The pull request to show for each issue of this repository that one closes. */
-  async function pullRequests(repo: string): Promise<Map<string, PullRequest>> {
-    return reads.cached(`${repo}:pullRequests:${refreshes}`, async () => {
-      const fromRest = rest ? await restPullRequests(repo) : null;
-      if (fromRest) return fromRest;
-      const found = await listPullRequests(repo);
-      await addDetails(repo, found);
+      const found = new Map<string, PullRequest>();
+      const updated = new Map<number, string>();
+      let anyOpen = false;
+      for (const [issue, pr] of [...best].sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))) {
+        anyOpen ||= pr.state !== "merged";
+        updated.set(pr.number, pr.updatedAt);
+        found.set(issue, {
+          number: pr.number,
+          url: pr.url,
+          state: pr.state,
+          checks: "ok",
+          changesRequested: false,
+          head: pr.head,
+          baseSha: pr.baseSha,
+          fork: pr.fork,
+          mergeable: "unknown",
+          checkRuns: null,
+        });
+      }
+      if (anyOpen) await addSummaries(repo, found, updated);
       return found;
     });
   }
@@ -505,54 +664,17 @@ export function githubCodeHost(
     refreshes++;
   }
 
-  async function listPullRequests(repo: string): Promise<Map<string, PullRequest>> {
-    const out = await run(["pr", "list", "--repo", repo, "--state", "all", "--limit", "100", "--json", PR_FIELDS]);
-    // An open PR beats a merged one, then the newest wins. Abandoned PRs are left out.
-    const ordered = (JSON.parse(out) as RawPullRequest[])
-      .filter((raw) => raw.state !== "CLOSED")
-      .sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number);
-    const found = new Map<string, PullRequest>();
-    for (const raw of ordered) {
-      const dialect = dialectFor(repo);
-      // GitHub's own closing references never name a Jira issue, so its pull requests say which one in the body.
-      const issues = dialect.kind === "github"
-        ? [
-          ...raw.closingIssuesReferences.flatMap((reference) => dialect.referencedIssue(repo, reference) ?? []),
-          ...localDialect.issuesClosedBy(repo, raw.body ?? null),
-        ]
-        : dialect.issuesClosedBy(repo, raw.body ?? null);
-      for (const issue of issues) {
-        if (found.has(issue)) continue;
-        found.set(issue, {
-          number: raw.number,
-          url: raw.url,
-          state: raw.state === "MERGED" ? "merged" : raw.isDraft ? "draft" : "open",
-          checks: checksOf(raw),
-          changesRequested: raw.reviewDecision === "CHANGES_REQUESTED",
-          head: raw.headRefOid,
-          baseSha: raw.baseRefOid,
-          fork: raw.isCrossRepository,
-          mergeable: mergeability(raw.mergeable),
-          checkRuns: null,
-        });
-      }
-    }
-    return found;
-  }
-
-  /** Every merged pull request that closes an issue of the repository. */
-  async function mergedPulls(repo: string): Promise<MergedPull[]> {
-    const found: MergedPull[] = [];
-    for (let page = 1; ; page++) {
-      const out = await run(["api", `repos/${repo}/pulls?state=closed&per_page=100&page=${page}`]);
-      const raw = JSON.parse(out) as RestPullRequest[];
-      for (const pr of raw) {
-        const issues = pr.merged_at ? dialectFor(repo).issuesClosedBy(repo, pr.body) : [];
-        if (issues.length === 0) continue;
-        found.push({ number: pr.number, issues, createdAt: Date.parse(pr.created_at), mergedAt: Date.parse(pr.merged_at!) });
-      }
-      if (raw.length < 100) return found;
-    }
+  /** The merged pull requests of these issues. */
+  async function mergedPulls(repo: string, ids: readonly string[]): Promise<MergedPull[]> {
+    const wanted = [...new Set(ids)];
+    const index = await sync(repo, wanted);
+    const asked = new Set(wanted);
+    return [...index.prs.values()].flatMap((pr) => {
+      const issues = [...pr.issues].filter((issue) => asked.has(issue));
+      return pr.state === "merged" && issues.length > 0
+        ? [{ number: pr.number, issues, createdAt: Date.parse(pr.createdAt), mergedAt: Date.parse(pr.mergedAt!) }]
+        : [];
+    });
   }
 
   /** The lines a pull request adds and removes, which only reading it alone says. */

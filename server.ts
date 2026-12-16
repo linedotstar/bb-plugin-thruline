@@ -29,7 +29,7 @@ import {
   CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, costStatsOf, isCompleted, periodOf, pullsOf, statsOf,
   type StatsWindow,
 } from "./lib/stats";
-import { POLL_MS, SNAPSHOTS_MIGRATION, conditionalReads, createStore } from "./lib/store";
+import { POLL_MS, SNAPSHOTS_MIGRATION, conditionalReads, createStore, unitIds } from "./lib/store";
 import { PROJECT_KEY, bindRepo, dialectFor, isIssueId, isLocal, issueLabel, kindFor, localDialect, type TrackerKind } from "./lib/dialect";
 import {
   JiraError, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraConfig,
@@ -477,7 +477,7 @@ export function createThruline(
       github: githubTracker(run, reads, rest),
       jira: jiraIssues,
     });
-    const codeHost = githubCodeHost(run, reads, rest, (repo) => new Set(
+    const codeHost = githubCodeHost(run, reads, (repo) => new Set(
       (db.prepare("SELECT issue FROM builds WHERE repo = ?").all(repo) as Array<{ issue: string }>)
         .map((row) => row.issue),
     ));
@@ -1194,14 +1194,14 @@ export function createThruline(
       const repo = await repoFor(projectId);
       if (!repo) throw new Error("That project has no GitHub repository.");
       const now = Date.now();
-      const [open, closed, pulls] = await Promise.all([
+      const [open, closed] = await Promise.all([
         // All of them, however many the list shows: any may have a pull request that merged.
         trackerFor(repo).list(repo, "open", Infinity),
         // One more than is used, to tell whether there are more.
         trackerFor(repo).list(repo, "closed", CLOSED_LIMIT + 1),
-        codeHost.mergedPulls(repo),
       ]);
       const issues = [...open, ...closed.slice(0, CLOSED_LIMIT)];
+      const pulls = await codeHost.mergedPulls(repo, unitIds(issues));
       const { start, previousStart } = periodOf(window, now);
       const completed = issues.filter((issue) => isCompleted(issue) && closedSince(issue, previousStart));
       const histories = await mapLimited(completed, async (issue) =>
@@ -1481,7 +1481,8 @@ export function createThruline(
 
     /** The subtasks of an issue as the Lead sees them. */
     async function status(repo: string, id: string): Promise<string> {
-      const [issue, prs, threads] = await Promise.all([trackerFor(repo).view(repo, id), codeHost.pullRequests(repo), allThreads()]);
+      const [issue, threads] = await Promise.all([trackerFor(repo).view(repo, id), allThreads()]);
+      const prs = await codeHost.pullRequests(repo, [id, ...issue.subIssues.filter((sub) => sub.local).map((sub) => sub.id)]);
       const live = new Map(threads.map((t) => [t.id, { state: threadState(t), updatedAt: t.updatedAt }]));
       if (issue.subIssues.length === 0) return `${issueLabel(id)} has no sub-issues: it is built as one pull request.`;
       return issue.subIssues

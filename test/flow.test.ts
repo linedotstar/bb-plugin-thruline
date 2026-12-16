@@ -2,7 +2,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { categoryOf } from "../lib/interruptions";
 import { createThruline } from "../server";
-import { graphql, type GraphqlIssue } from "./graphql";
+import { graphql, restPull, restPulls, type FakeRestPull, type GraphqlIssue } from "./graphql";
 
 const SHA = (n: number) => `${n}`.repeat(40);
 const MINUTE = 60_000;
@@ -60,6 +60,26 @@ function world(stage = "ready", count = 1) {
   /** Replies posted on pull requests. */
   const posted: Array<{ path: string; id: string; body: string }> = [];
 
+  /** What a pull request said when it last changed, so that its last update moves when a test changes it. */
+  const versions = new Map<number, { said: string; tick: number }>();
+  let ticks = 0;
+  /** The pull requests as GitHub lists them. */
+  const restPullList = (): FakeRestPull[] =>
+    [...prs].filter(([, pull]) => pull.head).map(([number, pull]) => {
+      const said = JSON.stringify(pull);
+      const seen = versions.get(number);
+      const version = seen?.said === said ? seen : { said, tick: ++ticks };
+      versions.set(number, version);
+      return restPull(number + 6, {
+        state: pull.state === "OPEN" ? "open" : "closed",
+        merged_at: pull.state === "MERGED" ? "2026-01-02T00:00:00Z" : null,
+        body: `Closes #${number}`,
+        updated_at: new Date(Date.UTC(2026, 0, 1) + version.tick * 1000).toISOString(),
+        head: { ref: `thruline/${number}`, sha: pull.head, repo: pull.fork ? { full_name: "other/app" } : null },
+        base: { sha: "b".repeat(40) },
+      });
+    });
+
   const runGh = async (args: string[]): Promise<string> => {
     if (gh.down) throw new Error("GitHub: rate limited");
     const [area, verb] = args;
@@ -78,17 +98,11 @@ function world(stage = "ready", count = 1) {
       posted.push(reply);
       return JSON.stringify({ node_id: reply.id });
     }
+    if (verb === "repos/me/app/commits?per_page=1") return JSON.stringify([{ sha: "tip" }]);
+    if (verb?.startsWith("repos/me/app/pulls?")) return restPulls(verb, restPullList());
     // Each pull request's number is its issue's plus six.
-    if (area === "api") return graphql(args, issues, new Map([...prs].map(([number, pull]) => [number + 6, pull])));
-    if (area === "pr") {
-      return JSON.stringify(
-        [...prs].filter(([, pull]) => pull.head).map(([number, pull]) => ({
-          number: number + 6, url: `https://github.com/me/app/pull/${number + 6}`, state: pull.state, isDraft: false,
-          reviewDecision: "", mergeable: pull.mergeable, statusCheckRollup: pull.checks, headRefOid: pull.head, baseRefOid: "b".repeat(40),
-          baseRefName: "main;touch${IFS}pwned", isCrossRepository: pull.fork,
-          closingIssuesReferences: [{ number, url: `https://github.com/me/app/issues/${number}` }],
-        })),
-      );
+    if (area === "api") {
+      return graphql(args, issues, new Map([...prs].map(([number, pull]) => [number + 6, pull])), restPullList());
     }
     if (verb === "view") return JSON.stringify({ body: found.body ?? "" });
     if (verb === "edit") {

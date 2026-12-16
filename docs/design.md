@@ -84,7 +84,7 @@ A **Track** button on a thread puts it in Talking. From there you can promote it
 
 - On startup, the plugin compares its records with GitHub and bb, and repairs or flags any mismatch.
 - A repeated event cannot start a second build, or a second review of the same commit.
-- When GitHub or a provider limits requests, the plugin waits and retries. It finds new issue and PR changes by reading GitHub every 15 seconds into a local copy, which the list and the background check use. Actions and agent commands ask GitHub first. Unchanged answers do not count against the rate limit.
+- When GitHub or a provider limits requests, the plugin waits and retries. It finds new issue and PR changes by reading GitHub every 15 seconds into a local copy, which the list and the background check use. Actions and agent commands ask GitHub first. Unchanged answers do not count against the rate limit. Pull requests are looked up from the tracked items, by their `thruline/<id>` branch and closing references, and kept current by a bounded read of the recently updated ones; the repository's pull requests are never all listed.
 
 Nothing merges without you.
 
