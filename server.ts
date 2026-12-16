@@ -14,6 +14,7 @@ import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { COST_ROLES, issueCosts, issueTokens, type LinkedThread, type UsageCache } from "./lib/cost";
 import { botName, createEvents } from "./lib/events";
 import { MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
+import { LINE_ITEM_MIGRATIONS } from "./lib/line-items";
 import { asideError } from "./lib/aside";
 import { createInterruptions } from "./lib/interruptions";
 import { createQueue } from "./lib/queue";
@@ -480,6 +481,7 @@ export function createThruline(
       ...MIGRATIONS,
       SNAPSHOTS_MIGRATION,
       REPO_TRACKERS_MIGRATION,
+      ...LINE_ITEM_MIGRATIONS,
     ]);
     try {
       for (const { repo, kind } of db.prepare("SELECT repo, kind FROM repo_trackers").all() as Array<{ repo: string; kind: TrackerKind }>) {
