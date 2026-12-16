@@ -110,7 +110,7 @@ describe("line items", () => {
 
   it("keeps the content of a local item", () => {
     const items = createLineItems(database());
-    const local = items.createLocal("Title", "Body");
+    const local = items.createLocal("me/app", "Title", "Body");
     expect(items.get(local.id)).toMatchObject({ source: "local", ref: null, stage: "talking", title: "Title", body: "Body" });
   });
 });

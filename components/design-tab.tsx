@@ -105,9 +105,11 @@ function IssueDesign({ threadId, data, act, error }: {
         <Button size="sm" variant="ghost" onClick={load}>
           Reread
         </Button>
-        <a href={card.url} target="_blank" rel="noreferrer" className="text-xs underline underline-offset-2">
-          GitHub ↗
-        </a>
+        {card.url === "" ? null : (
+          <a href={card.url} target="_blank" rel="noreferrer" className="text-xs underline underline-offset-2">
+            GitHub ↗
+          </a>
+        )}
       </div>
       {failed ? <Problem>{failed}</Problem> : null}
       {design ? (

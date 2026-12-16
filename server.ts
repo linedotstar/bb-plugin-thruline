@@ -15,7 +15,9 @@ import { COST_ROLES, issueCosts, issueTokens, type LinkedThread, type UsageCache
 import { botName, createEvents } from "./lib/events";
 import { MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
 import { LINE_ITEM_MIGRATIONS, createLineItems } from "./lib/line-items";
+import { localTracker } from "./lib/local-tracker";
 import { ownedTrackers } from "./lib/owned";
+import { publish } from "./lib/publish";
 import { asideError } from "./lib/aside";
 import { createInterruptions } from "./lib/interruptions";
 import { createQueue } from "./lib/queue";
@@ -28,7 +30,7 @@ import {
   type StatsWindow,
 } from "./lib/stats";
 import { POLL_MS, SNAPSHOTS_MIGRATION, conditionalReads, createStore } from "./lib/store";
-import { PROJECT_KEY, bindRepo, dialectFor, isIssueId, issueLabel, kindFor, type TrackerKind } from "./lib/dialect";
+import { PROJECT_KEY, bindRepo, dialectFor, isIssueId, isLocal, issueLabel, kindFor, localDialect, type TrackerKind } from "./lib/dialect";
 import {
   JiraError, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraConfig,
 } from "./lib/jira";
@@ -486,13 +488,14 @@ export function createThruline(
     // Thruline owns the stage of every issue; the trackers only mirror it.
     const items = createLineItems(db);
     const trackerFor = ownedTrackers({
-      trackerFor: rawTrackerFor, items, log: bb.log, outdate: (repo) => store.outdate(repo),
+      trackerFor: rawTrackerFor, local: localTracker(items), items, log: bb.log, outdate: (repo) => store.outdate(repo),
     });
     const store = createStore(trackerFor, codeHost, db);
     try {
       for (const { repo, kind } of db.prepare("SELECT repo, kind FROM repo_trackers").all() as Array<{ repo: string; kind: TrackerKind }>) {
         bindRepo(repo, kind);
       }
+      items.loadLocals();
     } catch {
       // A database migrated only part way, as the upgrade tests leave one, has no bindings.
     }
@@ -1449,7 +1452,9 @@ export function createThruline(
       return repo;
     }
     const issueArgument = async (value: string, ctx: { threadId?: string; projectId?: string }): Promise<string> => {
-      const id = dialectFor(await callerRepo(ctx)).parseId(value);
+      const repo = await callerRepo(ctx);
+      const local = localDialect.parseId(value);
+      const id = local !== null && isLocal(repo, local) ? local : dialectFor(repo).parseId(value);
       if (id === null) throw new PluginCliError(`"${value}" is not an issue ID.`);
       return id;
     };
@@ -1532,7 +1537,7 @@ export function createThruline(
             },
             async run(input, ctx) {
               return reply(runIssue(
-                { jira: jiraIssues, kindFor, callerRepo: () => callerRepo(ctx) },
+                { jira: jiraIssues, kindFor, items, callerRepo: () => callerRepo(ctx) },
                 { action: input.positionals.action, issue: input.positionals.issue, ...input.options },
               ));
             },
@@ -1544,6 +1549,21 @@ export function createThruline(
               const threadId = thread(ctx);
               const id = await issueArgument(input.positionals.issue, ctx);
               return reply(attachFromThread(threadId, await callerRepo(ctx), id));
+            },
+          }),
+          publish: cliCommand({
+            summary: "Publish a local item to this repository's tracker, which makes its issue",
+            positionals,
+            async run(input, ctx) {
+              const id = await issueArgument(input.positionals.issue, ctx);
+              const repo = await callerRepo(ctx);
+              return reply((async () => {
+                const created = await publish(
+                  { items, tracker: rawTrackerFor(repo), kind: kindFor(repo), log: bb.log, outdate: (name) => store.outdate(name) },
+                  repo, id,
+                );
+                return `${issueLabel(id)} is published as ${dialectFor(repo).qualified(repo, created)}.`;
+              })());
             },
           }),
           size: cliCommand({

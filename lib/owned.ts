@@ -11,6 +11,8 @@ type Items = ReturnType<typeof createLineItems>;
 
 export interface OwnedDeps {
   trackerFor: RawTrackerFor;
+  /** The tracker of local items. */
+  local: Tracker;
   items: Items;
   log: { warn(message: string): void };
   /** A write changed what a repository's snapshot shows, whether or not the tracker took it. */
@@ -27,10 +29,39 @@ export function overlay(issue: TrackedIssue, item: LineItem | null): IssueData {
   return { ...(rest as Omit<TrackedIssue, "seed">), stage, aside, abandoned, onBoard: stage !== null || aside || abandoned };
 }
 
-export function ownedTrackers({ trackerFor, items, log, outdate }: OwnedDeps): TrackerFor {
+export function ownedTrackers({ trackerFor, local, items, log, outdate }: OwnedDeps): TrackerFor {
   const owned = new Map<Tracker, OwnedTracker>();
 
-  function wrap(inner: Tracker): OwnedTracker {
+  function wrap(repoTracker: Tracker): OwnedTracker {
+    /** Where an issue is kept: its item's source says, whatever the repository's tracker is. A local item never reaches a tracker. */
+    const keeper = (repo: string, id: string): Tracker => (items.byRef({ repo, id })?.source === "local" ? local : repoTracker);
+    // What is read or written for one issue goes to its keeper; the rest is the repository's tracker's.
+    const inner: Tracker = {
+      ...repoTracker,
+      history: (repo, id) => keeper(repo, id).history(repo, id),
+      view: (repo, id) => keeper(repo, id).view(repo, id),
+      body: (repo, id) => keeper(repo, id).body(repo, id),
+      setStage: (repo, id, stage) => keeper(repo, id).setStage(repo, id, stage),
+      setAside: (repo, id) => keeper(repo, id).setAside(repo, id),
+      close: (repo, id, reason) => keeper(repo, id).close(repo, id, reason),
+      async setSize(repo, id, size) {
+        const kept = keeper(repo, id);
+        await kept.setSize(repo, id, size);
+        if (kept === local) outdate?.(repo);
+      },
+      async comment(repo, id, body) {
+        const kept = keeper(repo, id);
+        await kept.comment(repo, id, body);
+        if (kept === local) outdate?.(repo);
+      },
+      async clarify(repo, id, clarification) {
+        const kept = keeper(repo, id);
+        await kept.clarify(repo, id, clarification);
+        if (kept === local) outdate?.(repo);
+      },
+      list: async (repo, state, limit) => [...(await repoTracker.list(repo, state, limit)), ...(await local.list(repo, state, limit))],
+    };
+
     /**
      * The item of an issue, taken from the tracker's labels or status the first time it is seen
      * on the board. An issue that is not on the board gets none.

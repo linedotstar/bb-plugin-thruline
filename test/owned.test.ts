@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Stage } from "../lib/board";
 import { MIGRATIONS } from "../lib/flow";
 import { LINE_ITEM_MIGRATIONS, createLineItems } from "../lib/line-items";
+import { localTracker } from "../lib/local-tracker";
 import { ownedTrackers } from "../lib/owned";
 import { SNAPSHOTS_MIGRATION } from "../lib/store";
 import type { IssueSeed, Tracker, TrackedIssue } from "../lib/tracker";
@@ -46,7 +47,7 @@ function setup(issues: TrackedIssue[]) {
   } as unknown as Tracker;
   const log = { warn: vi.fn() };
   const outdate = vi.fn();
-  const owned = ownedTrackers({ trackerFor: () => inner, items, log, outdate })(REPO);
+  const owned = ownedTrackers({ trackerFor: () => inner, local: localTracker(items), items, log, outdate })(REPO);
   return { owned, items, calls, failing, log, outdate };
 }
 

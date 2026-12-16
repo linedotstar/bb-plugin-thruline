@@ -5,6 +5,7 @@ import { PluginCliError } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { jiraDialect, sameRepo, type TrackerKind } from "./dialect";
 import type { JiraTracker } from "./jira";
+import type { createLineItems } from "./line-items";
 
 export const MAX_TITLE = 200;
 export const MAX_BODY = 60_000;
@@ -24,6 +25,8 @@ export interface IssueCliInput {
 export interface IssueCliDeps {
   jira: JiraTracker;
   kindFor(repo: string): TrackerKind;
+  /** The items, whose local ones are read and written here and not in a tracker. */
+  items?: ReturnType<typeof createLineItems>;
   /** The repository the caller's thread or project is about; throws a `PluginCliError` when there is none. */
   callerRepo(): Promise<string>;
 }
@@ -47,13 +50,37 @@ export async function runIssue(deps: IssueCliDeps, input: IssueCliInput): Promis
   }
 }
 
-async function run({ jira, kindFor, callerRepo }: IssueCliDeps, input: IssueCliInput): Promise<string> {
+/** show and edit of a local item, which Thruline keeps itself. */
+function runLocal(items: NonNullable<IssueCliDeps["items"]>, repo: string, key: string, input: IssueCliInput): string {
+  const item = items.byRef({ repo, id: key })!;
+  if (input.action === "show") {
+    if (input.comments) {
+      const comments = items.comments(item.id);
+      if (comments.length === 0) return "No comments.";
+      return comments.map((comment) => `${new Date(comment.createdAt).toISOString()}\n${comment.body}`).join("\n\n---\n\n");
+    }
+    const header = [`${key}  ${item.title ?? ""}`, `Local item of ${repo}, not in a tracker.`, ...(item.size ? [`Size: ${item.size}`] : [])];
+    return [...header, "", "---", "", item.body || "(no description)"].join("\n");
+  }
+  if (input.action === "edit") {
+    const body = input.body ?? "";
+    if (body.length > MAX_BODY) throw new PluginCliError(`Keep the description under ${MAX_BODY} characters.`);
+    if (body.trim() === "") throw new PluginCliError("Give the new description with --body-stdin: an empty one would blank the issue.");
+    items.setBody(item.id, body);
+    return `${key} updated.`;
+  }
+  throw new PluginCliError("A local item has no sub-issues: it is built as one pull request.");
+}
+
+async function run({ jira, kindFor, callerRepo, items }: IssueCliDeps, input: IssueCliInput): Promise<string> {
   const action = input.action;
   if (!["show", "edit", "create", "split"].includes(action)) throw new PluginCliError("Give show, edit, create or split.");
   const repo = await callerRepo();
   if (input.repo !== undefined && !sameRepo(repo, input.repo.trim())) {
     throw new PluginCliError(`This thread works on ${repo}: run this without --repo, or with --repo ${repo}.`);
   }
+  const local = items && input.issue !== undefined ? items.byRef({ repo, id: input.issue.trim().toUpperCase() }) : null;
+  if (items && local?.source === "local") return runLocal(items, repo, local.key!.id, input);
   if (kindFor(repo) !== "jira") throw new PluginCliError("This repository's issues are on GitHub: use `gh issue ...`.");
 
   const key = (value: string | undefined, what = "an issue key"): string => {

@@ -22,6 +22,21 @@ export const fieldClass = "w-full rounded-md border border-border bg-background 
 export const chipClass =
   "inline-flex max-w-full items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs hover:bg-muted";
 
+/** An issue's id and title, linked to the issue when it has a page. A local item has none. */
+export function IssueTitle({ url, id, title, draggable }: { url: string; id: string; title: string; draggable?: boolean }) {
+  const text = (
+    <>
+      <span className="text-muted-foreground">{issueLabel(id)}</span> {title}
+    </>
+  );
+  if (url === "") return <span>{text}</span>;
+  return (
+    <a href={url} target="_blank" rel="noreferrer" draggable={draggable} className="hover:underline">
+      {text}
+    </a>
+  );
+}
+
 export function LinkChip({ href, children }: { href: string; children: ReactNode }) {
   return (
     <a href={href} target="_blank" rel="noreferrer" draggable={false} className={chipClass}>
@@ -332,8 +347,10 @@ export function NeedAction({ need, issueUrl, projectId, repo, act, here }: {
       </Button>
     );
   }
+  const href = action.kind === "pr" ? action.url : issueUrl;
+  if (href === "") return null;
   return (
-    <LinkChip href={action.kind === "pr" ? action.url : issueUrl}>
+    <LinkChip href={href}>
       {action.kind === "pr" ? "Open PR" : "Open issue"}
     </LinkChip>
   );
