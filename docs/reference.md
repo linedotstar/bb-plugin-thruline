@@ -227,6 +227,11 @@ the projects Thruline works in. Atlassian accepts a scoped token only at its gat
 **Jira cloud ID** (the `cloudId` at `https://acme.atlassian.net/_edge/tenant_info`); requests then go to
 `https://api.atlassian.com/ex/jira/<cloudId>`. With the cloud ID empty they go to the site URL, which
 an unscoped token needs; that keeps working but is not least privilege.
+By default Thruline reads only your own work, so a large backlog is not read in full. For GitHub it lists
+the issues assigned to the `gh` user (**GitHub issues to read**); for Jira it adds `assignee = currentUser()`
+(**Jira issues to read**). Issues that Thruline already works on are always read, assigned or not. Set either
+setting to `all` to read every issue, as before. **Jira extra JQL** is an optional condition ANDed into the
+Jira reads, such as `sprint in openSprints()`; leave out `ORDER BY`.
 Then, on the list page, **Issue tracker** binds the selected repository to a Jira project key, after
 **Check connection** has shown that the site, account and project work. Without a binding a repository
 uses GitHub. A repository with Thruline work on its board cannot change tracker: finish or dismiss that

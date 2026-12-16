@@ -483,8 +483,16 @@ export type TrackerFor = (repo: string) => OwnedTracker;
 /** A registry of the trackers by kind: a repository gets the one it is bound to (`bindRepo`), GitHub by default. */
 export const createTrackers = (trackers: Record<TrackerKind, Tracker>): RawTrackerFor => (repo) => trackers[kindFor(repo)];
 
+/** Which issues a list covers. Without one, all of a repository's. */
+export interface GithubScope {
+  /** `mine` lists the issues assigned to the signed-in user; `all` every issue. */
+  mode(): Promise<"mine" | "all"> | "mine" | "all";
+  /** The issue numbers Thruline tracks in the repository: always read, assigned or not. */
+  tracked(repo: string): string[];
+}
+
 /** `rest` chooses the REST reads, which the real `gh` uses. */
-export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker {
+export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: GithubScope): Tracker {
   const labelled = new Set<string>();
 
   async function ensureSizeLabels(repo: string): Promise<void> {
@@ -501,6 +509,32 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
       await run(["label", "create", label, "--repo", repo, "--color", "5319e7", "--force"]);
     }
     labelled.add(repo);
+  }
+
+  let login: Promise<string> | null = null;
+
+  /** The signed-in user, asked once. */
+  function whoAmI(): Promise<string> {
+    login ??= run(["api", "user"]).then((out) => {
+      const found = (JSON.parse(out) as { login?: unknown }).login;
+      if (typeof found !== "string" || !found) throw new Error("GitHub did not say who is signed in.");
+      return found;
+    });
+    login.catch(() => { login = null; });
+    return login;
+  }
+
+  /** The login to list for, or null to list everything. */
+  async function assignee(): Promise<string | null> {
+    return scope && (await scope.mode()) === "mine" ? whoAmI() : null;
+  }
+
+  /** The tracked issues the list did not already have, in the state asked for. */
+  async function trackedIssues(repo: string, state: "open" | "closed", have: TrackedIssue[]): Promise<TrackedIssue[]> {
+    const known = new Set(have.map((issue) => issue.id));
+    const numbers = [...new Set(scope!.tracked(repo).filter((id) => /^\d+$/.test(id) && !known.has(id)))];
+    const loaded = await Promise.all(numbers.map((id) => view(repo, id).catch(() => null)));
+    return loaded.filter((issue): issue is TrackedIssue => issue !== null && issue.open === (state === "open"));
   }
 
   async function query<T>(repo: string, document: string, variables: string[]): Promise<T> {
@@ -532,12 +566,12 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
   }
 
   /** REST avoids the expensive GraphQL connection-cost calculation. */
-  async function restList(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[] | null> {
+  async function restList(repo: string, state: "open" | "closed", limit: number, who: string | null): Promise<TrackedIssue[] | null> {
     const found: Array<Omit<TrackedIssue, "parent">> = [];
     const listed: RestIssue[] = [];
     // Pages of one size: REST mixes pull requests in, so a smaller later page would overlap the one before.
     for (let page = 1; found.length < limit; page++) {
-      const out = await run(["api", `repos/${repo}/issues?state=${state}&per_page=${REST_PAGE}&page=${page}`]);
+      const out = await run(["api", `repos/${repo}/issues?state=${state}${who ? `&assignee=${encodeURIComponent(who)}` : ""}&per_page=${REST_PAGE}&page=${page}`]);
       let raw: RestIssue[];
       try { raw = JSON.parse(out) as RestIssue[]; } catch { return null; }
       if (!Array.isArray(raw)) return null;
@@ -609,26 +643,44 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
   /** Newest first. */
   async function list(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
     return reads.cached(`${repo}:list:${state}:${limit}`, async () => {
-      const fromRest = rest ? await restList(repo, state, limit) : null;
-      if (fromRest) return fromRest;
-      const found: TrackedIssue[] = [];
-      let cursor: string | null = null;
-      do {
-        const size = Math.min(100, limit - found.length);
-        const page: { issues: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawIssue[] } } = await query(
-          repo,
-          `query($owner: String!, $name: String!, $size: Int!, $cursor: String) { repository(owner: $owner, name: $name) {
-            issues(first: $size, after: $cursor, states: [${state.toUpperCase()}], orderBy: { field: CREATED_AT, direction: DESC }) {
-              pageInfo { hasNextPage endCursor }
-              nodes { ${ISSUE_FIELDS} }
-            } } }`,
-          ["-F", `size=${size}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])],
-        );
-        found.push(...page.issues.nodes.map((raw) => toIssue(repo, raw)));
-        cursor = page.issues.pageInfo.hasNextPage ? page.issues.pageInfo.endCursor : null;
-      } while (cursor && found.length < limit);
-      return found;
+      const found = await listAssigned(repo, state, limit);
+      if (!scope) return found;
+      const mine = (await scope.mode()) === "mine";
+      if (!mine) return found;
+      const extra = await trackedIssues(repo, state, found);
+
+      if (extra.length === 0) return found;
+      // Tracked issues take their places first; the newest of the others fill what is left.
+      const tracked = new Set(scope.tracked(repo));
+      const kept = [...found.filter((issue) => tracked.has(issue.id)), ...extra];
+      const rest = found.filter((issue) => !tracked.has(issue.id)).slice(0, Math.max(0, limit - kept.length));
+      return [...kept, ...rest].sort(byNewest);
     });
+  }
+
+  const byNewest = (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || Number(b.id) - Number(a.id);
+
+  async function listAssigned(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
+    const who = await assignee();
+    const fromRest = rest ? await restList(repo, state, limit, who) : null;
+    if (fromRest) return fromRest;
+    const found: TrackedIssue[] = [];
+    let cursor: string | null = null;
+    do {
+      const size = Math.min(100, limit - found.length);
+      const page: { issues: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawIssue[] } } = await query(
+        repo,
+        `query($owner: String!, $name: String!, $size: Int!, $cursor: String${who ? ", $assignee: String" : ""}) { repository(owner: $owner, name: $name) {
+          issues(first: $size, after: $cursor, states: [${state.toUpperCase()}],${who ? " filterBy: { assignee: $assignee }," : ""} orderBy: { field: CREATED_AT, direction: DESC }) {
+            pageInfo { hasNextPage endCursor }
+            nodes { ${ISSUE_FIELDS} }
+          } } }`,
+        ["-F", `size=${size}`, ...(cursor ? ["-f", `cursor=${cursor}`] : []), ...(who ? ["-f", `assignee=${who}`] : [])],
+      );
+      found.push(...page.issues.nodes.map((raw) => toIssue(repo, raw)));
+      cursor = page.issues.pageInfo.hasNextPage ? page.issues.pageInfo.endCursor : null;
+    } while (cursor && found.length < limit);
+    return found;
   }
 
   async function load(repo: string, id: string): Promise<Loaded> {

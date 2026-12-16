@@ -1,5 +1,5 @@
 import { createReads } from "../lib/gh";
-import { createJiraClient, jiraTracker } from "../lib/jira";
+import { createJiraClient, jiraTracker, type JiraScope } from "../lib/jira";
 
 export const SITE = "https://acme.atlassian.net";
 export const TOKEN = "s3cret-token";
@@ -25,6 +25,8 @@ export interface Fake {
   /** What the search index still has of the issue after a write. */
   indexed?: ReturnType<typeof raw>;
   touched?: boolean;
+  /** False when the issue is assigned to somebody else: `assignee = currentUser()` leaves it out. */
+  mine?: boolean;
 }
 
 export interface FakeTransition {
@@ -110,11 +112,12 @@ export function fakeJira(issues: Fake[]) {
       else if (/statusCategory = Done/.test(jql)) {
         found = found.filter((i) => i.category === "done").sort((a, b) => (b.resolved ?? "").localeCompare(a.resolved ?? ""));
       }
-      else if (/updated >=/.test(jql)) found = found.filter((i) => i.labels?.includes("touched") || i.touched);
-      else if (/key in \(/.test(jql)) {
+      if (/updated >=/.test(jql)) found = found.filter((i) => i.labels?.includes("touched") || i.touched);
+      if (/key in \(/.test(jql)) {
         const keys = [...jql.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
         found = found.filter((i) => keys.includes(i.key));
       }
+      if (/assignee = currentUser\(\)/.test(jql)) found = found.filter((i) => i.mine !== false);
       const from = Number(body.nextPageToken ?? 0);
       const size = Math.min(body.maxResults, pageSize);
       const page = found.slice(from, from + size);
@@ -210,13 +213,17 @@ export function fakeJira(issues: Fake[]) {
   };
 }
 
-export function setup(issues: Fake[], config: { site: string; email: string; token: string; cloudId?: string } | null = { site: SITE, email: "a@b.c", token: TOKEN }) {
+export function setup(
+  issues: Fake[],
+  config: { site: string; email: string; token: string; cloudId?: string } | null = { site: SITE, email: "a@b.c", token: TOKEN },
+  scope?: JiraScope,
+) {
   const fake = fakeJira(issues);
   const sleeps: number[] = [];
   const client = createJiraClient(() => config, fake.fetchImpl, async (ms) => { sleeps.push(ms); });
   let time = Date.parse("2026-06-01T12:00:00Z");
   const reads = createReads();
-  const tracker = jiraTracker(client, () => "PROJ", reads, () => time);
+  const tracker = jiraTracker(client, () => "PROJ", reads, () => time, scope);
   return { fake, tracker, client, sleeps, advance: (ms: number) => { time += ms; }, reads };
 }
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { adfHash } from "../lib/adf";
 import { createReads } from "../lib/gh";
 import {
-  FULL_READ_MS, JiraError, JiraRateLimited, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite,
+  FULL_READ_MS, JiraError, JiraRateLimited, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraScope,
 } from "../lib/jira";
 import { SITE, TOKEN, fakeJira, setup } from "./fake-jira";
 
@@ -288,5 +288,52 @@ describe("history", () => {
     advance(61 * 60_000);
     await tracker.history("me/app", "PROJ-1");
     expect(statuses()).toBe(2);
+  });
+});
+
+describe("scope", () => {
+  const mine = (tracked: string[] = [], extra = "", mode: "mine" | "all" = "mine"): JiraScope =>
+    ({ mode: () => mode, extra: () => extra, tracked: () => tracked });
+  const issues = () => [{ key: "PROJ-1" }, { key: "PROJ-2", mine: false }, { key: "PROJ-3", mine: false }];
+
+  it("reads only the user's issues, and a tracked unassigned one too", async () => {
+    const { tracker, fake } = setup(issues(), undefined, mine(["PROJ-3"]));
+    expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-3", "PROJ-1"]);
+    expect(fake.searches[0]).toBe("project = PROJ AND assignee = currentUser() AND statusCategory != Done ORDER BY created DESC");
+    expect(fake.searches[1]).toBe('key in ("PROJ-3")');
+  });
+
+  it("keeps a tracked issue fresh and finds a newly tracked one on the incremental read", async () => {
+    const tracked = ["PROJ-3"];
+    const { tracker, fake, advance } = setup(issues(), undefined, { mode: () => "mine", tracked: () => tracked });
+    await tracker.list("me/app", "open", 50);
+    fake.issues[2] = { key: "PROJ-3", mine: false, category: "done", resolution: "Done", resolved: "2026-06-01T12:01:00.000+0000", touched: true };
+    tracked.push("PROJ-2");
+    advance(15_000);
+    expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-2", "PROJ-1"]);
+    expect(fake.searches.slice(-3)).toEqual([
+      "project = PROJ AND assignee = currentUser() AND updated >= -3m",
+      'key in ("PROJ-3") AND updated >= -3m',
+      'key in ("PROJ-2")',
+    ]);
+  });
+
+  it("ANDs in the extra JQL before the ordering", async () => {
+    const { tracker, fake } = setup(issues(), undefined, mine([], "sprint in openSprints()"));
+    await tracker.list("me/app", "open", 50);
+    expect(fake.searches[0]).toBe(
+      "project = PROJ AND assignee = currentUser() AND (sprint in openSprints()) AND statusCategory != Done ORDER BY created DESC",
+    );
+  });
+
+  it("reads everything with scope all", async () => {
+    const { tracker, fake } = setup(issues(), undefined, mine(["PROJ-3"], "", "all"));
+    expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-3", "PROJ-2", "PROJ-1"]);
+    expect(fake.searches).toEqual(["project = PROJ AND statusCategory != Done ORDER BY created DESC"]);
+  });
+
+  it("keeps a tracked issue in a full list", async () => {
+    const { tracker } = setup([{ key: "PROJ-1" }, { key: "PROJ-2" }, { key: "PROJ-3", mine: false }], undefined, mine(["PROJ-3"]));
+    expect((await tracker.list("me/app", "open", 2)).map((i) => i.id)).toEqual(["PROJ-3", "PROJ-2"]);
   });
 });

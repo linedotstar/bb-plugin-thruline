@@ -27,6 +27,8 @@ export function graphql(
   issues: GraphqlIssue[],
   pulls: ReadonlyMap<number, GraphqlPull> = new Map(),
 ): string {
+  // Whoever is signed in, whom every issue of the fixtures is assigned to.
+  if (args[1] === "user") return JSON.stringify({ login: "tester" });
   const value = (name: string) =>
     args.find((arg, i) => (args[i - 1] === "-f" || args[i - 1] === "-F") && arg.startsWith(`${name}=`))
       ?.slice(name.length + 1);

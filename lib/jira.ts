@@ -281,6 +281,18 @@ interface Cache {
   /** How many issues each read covers. */
   limits: { open: number; closed: number };
   wanted: { open: number; closed: number };
+  /** The scope the cache was read with: a change reads everything again. */
+  scope: string;
+}
+
+/** Which issues a read covers. Without one, all of a project's. */
+export interface JiraScope {
+  /** `mine` reads the issues assigned to the user; `all` every issue of the project. */
+  mode(): Promise<"mine" | "all"> | "mine" | "all";
+  /** An extra JQL clause, ANDed in. */
+  extra?(): Promise<string> | string;
+  /** The issue keys Thruline tracks in the project: always read, assigned or not. */
+  tracked(repo: string): string[];
 }
 
 const batches = <T>(items: T[], size: number): T[][] =>
@@ -324,6 +336,7 @@ export function jiraTracker(
   projectKey: (repo: string) => string | null,
   reads: Reads,
   now: () => number = Date.now,
+  scope?: JiraScope,
 ): JiraTracker {
   const caches = new Map<string, Cache>();
 
@@ -361,31 +374,60 @@ export function jiraTracker(
       }
     }
     for (const keys of batches([...missing], PAGE)) {
-      for (const raw of await search(`key in (${keys.map((key) => `"${key}"`).join(", ")})`)) raws.set(raw.key, raw);
+      for (const raw of await search(keysIn(keys))) raws.set(raw.key, raw);
     }
   }
+
+  /** The JQL conditions that narrow a read to the user's own work, and the tracked keys to read besides. */
+  async function scoped(repo: string, key: string): Promise<{ clause: string; tracked: string[]; signature: string }> {
+    const mine = scope ? (await scope.mode()) === "mine" : false;
+    const extra = ((await scope?.extra?.()) ?? "").trim();
+    const clause = `project = ${key}${mine ? " AND assignee = currentUser()" : ""}${extra ? ` AND (${extra})` : ""}`;
+    const prefix = `${key}-`.toUpperCase();
+    const tracked = mine || extra
+      ? [...new Set(scope!.tracked(repo).map((id) => id.toUpperCase()).filter((id) => id.startsWith(prefix)))]
+      : [];
+    return { clause, tracked, signature: clause };
+  }
+
+  const keysIn = (keys: string[]) => `key in (${keys.map((key) => `"${key}"`).join(", ")})`;
 
   async function read(repo: string): Promise<void> {
     const key = keyOf(repo);
     let cache = caches.get(repo);
     const { open: wantOpen, closed: wantClosed } = cache?.wanted ?? { open: 0, closed: 0 };
-    const full = !cache || now() - cache.lastFull > FULL_READ_MS ||
+    const { clause, tracked, signature } = await scoped(repo, key);
+    const full = !cache || now() - cache.lastFull > FULL_READ_MS || cache.scope !== signature ||
       wantOpen > cache.limits.open || wantClosed > cache.limits.closed;
     const startedAt = now();
     if (full) {
-      const open = wantOpen > 0 ? await search(`project = ${key} AND statusCategory != Done ORDER BY created DESC`, wantOpen) : [];
+      const open = wantOpen > 0 ? await search(`${clause} AND statusCategory != Done ORDER BY created DESC`, wantOpen) : [];
       const closed = wantClosed > 0
-        ? await search(`project = ${key} AND statusCategory = Done ORDER BY resolutiondate DESC`, wantClosed)
+        ? await search(`${clause} AND statusCategory = Done ORDER BY resolutiondate DESC`, wantClosed)
         : [];
       const raws = new Map([...open, ...closed].map((raw) => [raw.key, raw]));
+      // What Thruline tracks shows, assigned or not.
+      for (const keys of batches(tracked.filter((id) => !raws.has(id)), PAGE)) {
+        for (const raw of await search(keysIn(keys))) raws.set(raw.key, raw);
+      }
       await related(raws, [...raws.values()]);
-      cache = { raws, lastFull: startedAt, lastRead: startedAt, limits: { open: wantOpen, closed: wantClosed }, wanted: { open: wantOpen, closed: wantClosed } };
+      cache = {
+        raws, lastFull: startedAt, lastRead: startedAt, limits: { open: wantOpen, closed: wantClosed },
+        wanted: { open: wantOpen, closed: wantClosed }, scope: signature,
+      };
       caches.set(repo, cache);
       return;
     }
     // A relative literal, so no time zone is involved; two minutes of overlap.
     const minutes = Math.ceil((startedAt - cache!.lastRead) / 60_000) + 2;
-    const updated = await search(`project = ${key} AND updated >= -${minutes}m`);
+    const updated = await search(`${clause} AND updated >= -${minutes}m`);
+    // Tracked issues change whoever they are assigned to; one that is new to the cache is read whole.
+    for (const keys of batches(tracked, PAGE)) {
+      const fresh = keys.filter((id) => !cache!.raws.has(id));
+      const known = keys.filter((id) => cache!.raws.has(id));
+      if (known.length > 0) updated.push(...await search(`${keysIn(known)} AND updated >= -${minutes}m`));
+      if (fresh.length > 0) updated.push(...await search(keysIn(fresh)));
+    }
     const raws = new Map(cache!.raws);
     // The search index lags a write by seconds: what Thruline wrote itself stays when the index still has the older.
     for (const raw of updated) {
@@ -408,6 +450,7 @@ export function jiraTracker(
         caches.set(repo, {
           raws: new Map(), lastFull: -Infinity, lastRead: -Infinity,
           limits: { open: 0, closed: 0 }, wanted: { open: state === "open" ? limit : 0, closed: state === "closed" ? limit : 0 },
+          scope: "",
         });
       }
       await reads.cached(`${repo}:jira:read`, () => read(repo));
@@ -421,7 +464,15 @@ export function jiraTracker(
     const byTime = state === "open"
       ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
       : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
-    return issues.sort(byTime).slice(0, limit);
+    issues.sort(byTime);
+    // Tracked issues take their places first; the newest of the others fill what is left.
+    const { tracked } = await scoped(repo, keyOf(repo));
+    if (tracked.length === 0) return issues.slice(0, limit);
+    const pinned = new Set(tracked);
+    const kept = issues.filter((issue) => pinned.has(issue.id.toUpperCase()));
+    if (kept.every((issue) => issues.indexOf(issue) < limit)) return issues.slice(0, limit);
+    const rest = issues.filter((issue) => !pinned.has(issue.id.toUpperCase())).slice(0, Math.max(0, limit - kept.length));
+    return [...kept, ...rest].sort(byTime);
   }
 
   async function view(repo: string, id: string): Promise<TrackedIssue> {
