@@ -34,7 +34,7 @@ to the source. To work on Thruline from a checkout instead, see [CONTRIBUTING.md
 2. **New issue.** Turn the tracked thread into a new GitHub issue, or attach it to an open one. Pick the
    thread's role when you attach it (Design, Build and so on).
 3. **Approve the design.** A Design thread writes the design into the issue. Read it, answer any
-   clarifying questions, then press **Approve**.
+   clarifying questions, then press **Approve design**.
 4. **Reviewed PR.** A Lead thread drives the approved issue. A Build thread commits, a Review thread
    reviews each commit, and only a commit that passes is pushed and opened as a pull request. Reviews,
    failing checks and merge conflicts on the pull request go back to Build. Merging the pull request
