@@ -6,7 +6,7 @@ One person can take a feature from a loose conversation to a reviewed pull reque
 
 It is a bb plugin for solo work. It should feel lighter than a ticket system.
 
-Not included: team ownership and permissions, sprints or estimates, auto-merge and auto-deploy, and trackers other than GitHub.
+Not included: team ownership and permissions, sprints or estimates, auto-merge and auto-deploy, and issue trackers other than GitHub Issues and Jira Cloud (Jira Data Center, Asana and the like).
 
 ## Lanes
 
@@ -30,7 +30,7 @@ Code moves the cards. Agents do the work and report results.
 | --- | --- | --- |
 | Design | The conversation you were already having; writes the design into the issue | You start talking |
 | Lead | Drives the issue to done, however many pull requests; writes no code | You approve the design |
-| Build | Implements one subtask (or the whole issue) on its own branch in the issue's worktree; once its commit passes review, pushes it and opens a PR with `Closes #123` | The Lead asks for it |
+| Build | Implements one subtask (or the whole issue) on its own branch in the issue's worktree; once its commit passes review, pushes it and opens a PR with `Closes #123` (`Resolves PROJ-123` on a Jira board) | The Lead asks for it |
 | Review | A fresh thread that checks one commit against the design, before it is pushed | Build submits a commit |
 | Helpers | Research or side tasks, linked to the same card | A thread needs one |
 

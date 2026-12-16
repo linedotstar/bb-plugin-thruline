@@ -251,6 +251,14 @@ planned needs a transition that can set a Won't Do resolution. Jira has no chang
 second check searches for the issues updated in the last minutes and reads everything again every ten
 minutes; a rate limit makes it wait as Jira asks.
 
+Jira has no closing keyword, so a pull request names its issue three ways: the branch `thruline/PROJ-12`,
+a title that starts with the key, and a `Resolves PROJ-12` line in the description, which is the one
+Thruline reads. When such a pull request merges, Thruline moves the issue to a Done status itself, for
+issues it built. If Jira offers no such transition, the card says "Merged, but not closed" with the
+reason and is not retried until a new pull request merges; closing the issue in Jira clears it. Set aside
+and Abandon work as on GitHub: Set aside swaps the stage label for `thruline:aside`, and Abandon closes
+the branches' pull requests and moves the issue to Done with a Won't Do resolution.
+
 ## Issues written outside Thruline
 
 The Inbox lists open issues that have no stage, with their author and age. Sub-issues of an issue that
