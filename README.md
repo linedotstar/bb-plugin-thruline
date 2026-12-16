@@ -5,7 +5,7 @@ Thruline takes work from a loose conversation to a reviewed pull request. It is 
 issue through design, build, review and a pull request. Every commit is reviewed before it is pushed, and
 you step in only to approve a design, clear a real blocker and review the pull request.
 
-<!-- Screenshots are added to docs/screenshots/ and shown here once captured. -->
+<!-- PLACEHOLDER: screenshots. Add docs/screenshots/queue-and-inbox.png and docs/screenshots/flow-graph.png (see docs/screenshots/README.md), then show them here. -->
 
 ## Requirements
 
