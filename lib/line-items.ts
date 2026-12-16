@@ -126,6 +126,9 @@ export const LINE_ITEM_MIGRATIONS: string[] = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE TABLE local_keys (repo TEXT PRIMARY KEY, last INTEGER NOT NULL)`,
+  // The source a project's new items get unless the one creating them chooses. A project with no row
+  // uses its tracker, as it did before.
+  `CREATE TABLE repo_sources (repo TEXT PRIMARY KEY, source TEXT NOT NULL)`,
 ];
 
 interface Row {
@@ -331,8 +334,19 @@ export function createLineItems(db: Database, now: () => number = Date.now) {
     return byRef(ref) ?? importIssue(source, ref.repo, ref.id, { stage: null, aside: false, abandoned: false });
   }
 
+  /** The source new items of the project get: `local` when it says so, else the project's tracker. */
+  function defaultSource(repo: string, tracker: Exclude<LineItemSource, "local">): LineItemSource {
+    const row = db.prepare("SELECT source FROM repo_sources WHERE repo = ?").get(repo.toLowerCase()) as { source: string } | undefined;
+    return row?.source === "local" ? "local" : tracker;
+  }
+
+  function setDefaultSource(repo: string, source: LineItemSource): void {
+    if (source === "local") db.prepare("INSERT OR REPLACE INTO repo_sources (repo, source) VALUES (?, 'local')").run(repo.toLowerCase());
+    else db.prepare("DELETE FROM repo_sources WHERE repo = ?").run(repo.toLowerCase());
+  }
+
   return {
-    get, byRef, importIssue, createLocal, locals, loadLocals, setBody, setTitle, setSize, addComment, comments, closeLocal,
+    defaultSource, setDefaultSource, get, byRef, importIssue, createLocal, locals, loadLocals, setBody, setTitle, setSize, addComment, comments, closeLocal,
     recordPublished, relink, setStage, setAside, resume, abandon, ensure,
   };
 }

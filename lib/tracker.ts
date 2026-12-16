@@ -468,7 +468,9 @@ export type RawTrackerFor = (repo: string) => Tracker;
  * A tracker as the rest of the plugin sees it: the issues carry the stage, aside
  * and abandoned state of their LineItem, and writes of that state are mirrors.
  */
-export interface OwnedTracker extends Omit<Tracker, "list" | "view"> {
+export interface OwnedTracker extends Omit<Tracker, "list" | "view" | "create"> {
+  /** `source` chooses where the item lives: `local` keeps it in Thruline, anything else is the repository's tracker. */
+  create(repo: string, title: string, body: string, stage: OpenStage | null, source?: "local" | "github" | "jira"): Promise<string>;
   list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]>;
   view(repo: string, id: string): Promise<IssueData>;
   /** As `close`, but says why the tracker could not be written, which `close` only logs. Null when it was. */

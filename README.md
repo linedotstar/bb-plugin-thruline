@@ -31,6 +31,9 @@ in the repository of the thread or else of its project:
   queue and links the thread as its Design thread, tracking it first if needed. From a thread already
   linked to an issue, or a child of one, the new issue gets no stage or link and shows in the Inbox,
   and the thread stays as it was.
+  `--source local|github|jira` chooses where the item lives: local (kept in Thruline, no ticket) or the
+  project's tracker. Without it the project's default decides, which **Issue tracker** sets under
+  **New items**; a project with no default uses its tracker. **New issue** in the Inbox has the same choice.
 - `bb thruline attach <issue>` links the thread as the Design thread of an existing issue, with the
   same checks as **Attach**. It refuses an issue in Building or Your review; use **Attach** there.
 

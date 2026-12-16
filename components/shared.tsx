@@ -1,5 +1,5 @@
 // Controls shared by the list page, the banner and the design tab.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { issueLabel } from "../lib/dialect";
 import type { FormEvent, ReactNode } from "react";
 import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
@@ -45,6 +45,8 @@ export function LinkChip({ href, children }: { href: string; children: ReactNode
   );
 }
 
+type Source = "local" | "github" | "jira";
+
 /** New issue, Attach and Dismiss, for a tracked thread with no issue. */
 export function InboxActions({ thread, projectId, attachable, act }: {
   thread: ThreadRef;
@@ -58,6 +60,15 @@ export function InboxActions({ thread, projectId, attachable, act }: {
   const [body, setBody] = useState("");
   const [pending, setPending] = useState(false);
   const [role, setRole] = useState<LinkRole>("design");
+  const [sources, setSources] = useState<{ default: Source; tracker: "github" | "jira" } | null>(null);
+  const [source, setSource] = useState<Source>("local");
+  useEffect(() => {
+    if (mode !== "promote" || projectId === "") return;
+    void rpc.call("creationSources", { projectId }).then((found) => {
+      setSources(found);
+      setSource(found.default);
+    }, () => setSources(null));
+  }, [mode, projectId, rpc]);
   const run = async (work: () => Promise<unknown>) => {
     setPending(true);
     await act(work);
@@ -65,7 +76,7 @@ export function InboxActions({ thread, projectId, attachable, act }: {
   };
   const promote = (event: FormEvent) => {
     event.preventDefault();
-    void run(() => rpc.call("promote", { threadId: thread.threadId, projectId, title, body }));
+    void run(() => rpc.call("promote", { threadId: thread.threadId, projectId, title, body, ...(sources && { source }) }));
   };
   return mode === "promote" ? (
     <form className="space-y-2" onSubmit={promote}>
@@ -78,6 +89,17 @@ export function InboxActions({ thread, projectId, attachable, act }: {
         placeholder="What was decided (optional)"
         aria-label="Issue description"
       />
+      {sources ? (
+        <select
+          className={fieldClass}
+          aria-label="Where the issue lives"
+          value={source}
+          onChange={(e) => setSource(e.target.value as Source)}
+        >
+          <option value="local">Local (Thruline only)</option>
+          <option value={sources.tracker}>{sources.tracker === "jira" ? "Jira" : "GitHub Issues"}</option>
+        </select>
+      ) : null}
       <div className="flex gap-2">
         <Button size="sm" type="submit" disabled={pending || title.trim() === ""}>
           {pending ? "Creating…" : "Create issue"}
