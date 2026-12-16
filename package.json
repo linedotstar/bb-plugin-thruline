@@ -4,7 +4,15 @@
   "license": "MIT",
   "type": "module",
   "keywords": [
-    "bb-plugin"
+    "bb-plugin",
+    "github",
+    "issues",
+    "pull-requests",
+    "code-review",
+    "workflow",
+    "agents",
+    "kanban",
+    "jira"
   ],
   "engines": {
     "bb": ">=0.52",
@@ -12,12 +20,15 @@
   },
   "bb": {
     "name": "Thruline",
-    "description": "Track conversations, turn them into GitHub issues and follow them in a priority list.",
+    "description": "Take work from a conversation to a pull request, with every commit reviewed before it is pushed.",
     "branding": {
       "icon": "./assets/icon.svg"
     },
     "server": "./server.ts",
     "app": "./app.tsx"
+  },
+  "bbMarketplace": {
+    "category": "tasks-and-workflows"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.1",
