@@ -33,11 +33,13 @@ export function TrackerBinding({ projectId }: { projectId: string }) {
   const [check, setCheck] = useState<Check | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [local, setLocal] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
     setCheck(null);
+    rpc.call("creationSources", { projectId }).then((found) => setLocal(found.default === "local"), () => {});
     rpc.call("trackerBinding", { projectId }).then(
       (found) => {
         setBinding(found);
@@ -66,6 +68,8 @@ export function TrackerBinding({ projectId }: { projectId: string }) {
 
   const save = () => run(async () => {
     await rpc.call("setTrackerBinding", { projectId, kind, ...(kind === "jira" && { projectKey: key.trim() }) });
+    // The tracker may have changed, so its own source is the one that is not local.
+    await rpc.call("setDefaultSource", { projectId, source: local ? "local" : kind });
     setOpen(false);
   });
 
@@ -127,6 +131,20 @@ export function TrackerBinding({ projectId }: { projectId: string }) {
                 ) : null}
               </>
             ) : null}
+            <label className="flex flex-col gap-1">
+              New items
+              <select
+                className={fieldClass}
+                value={local ? "local" : "tracker"}
+                onChange={(e) => setLocal(e.target.value === "local")}
+              >
+                <option value="tracker">{kind === "jira" ? "In Jira" : "In GitHub Issues"}</option>
+                <option value="local">Local, in Thruline only</option>
+              </select>
+              <span className="text-muted-foreground">
+                The default when an item is created. The one creating it can choose the other.
+              </span>
+            </label>
             {error ? <p className="text-destructive">{error}</p> : null}
           </div>
           <DialogFooter>

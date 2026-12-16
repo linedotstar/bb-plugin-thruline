@@ -192,6 +192,9 @@ class DesignChanged extends Error {}
 const repoName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
 const issueId = z.string().refine(isIssueId, "Not an issue ID");
 const ok = z.object({ ok: z.literal(true) });
+const itemSource = z.enum(["local", "github", "jira"]);
+type ItemSource = z.infer<typeof itemSource>;
+const isItemSource = (value: string): value is ItemSource => itemSource.safeParse(value).success;
 
 const totals = z.object({
   issues: z.number(),
@@ -352,9 +355,16 @@ export const rpcContract = defineRpcContract({
       projectId: z.string(),
       title: z.string().trim().min(1).max(MAX_TITLE),
       body: z.string().max(20_000),
+      source: itemSource.optional(),
     }),
     output: z.object({ id: z.string() }),
   },
+  // Where new items of a project go, and what it can choose between: local, and its tracker.
+  creationSources: {
+    input: z.object({ projectId: z.string() }),
+    output: z.object({ default: itemSource, tracker: z.enum(["github", "jira"]) }),
+  },
+  setDefaultSource: { input: z.object({ projectId: z.string(), source: itemSource }), output: ok },
   attach: {
     input: z.object({ threadId: z.string(), projectId: z.string(), id: issueId, role: z.enum(LINK_ROLES) }),
     output: ok,
@@ -639,12 +649,23 @@ export function createThruline(
     }
 
     /**
+     * Where a new item of the repository goes: the one chosen, else the project's default. An item is
+     * local, or in the project's own tracker; it is not made in another one.
+     */
+    function sourceFor(repo: string, chosen?: ItemSource): ItemSource {
+      const tracker = kindFor(repo);
+      const source = chosen ?? items.defaultSource(repo, tracker);
+      if (source !== "local" && source !== tracker) throw new Error(`This project's tracker is ${tracker}, so its items are local or ${tracker}.`);
+      return source;
+    }
+
+    /**
      * Files a new issue in Talking with the thread as its Design thread, for New
      * issue and `new`. The thread has a row and no issue.
      */
-    async function fileDesigned(threadId: string, repo: string, title: string, body: string): Promise<string> {
+    async function fileDesigned(threadId: string, repo: string, title: string, body: string, source?: ItemSource): Promise<string> {
       const text = [body.trim(), threadNote(threadId)].filter(Boolean).join("\n\n");
-      const id = await trackerFor(repo).create(repo, title, text, "talking");
+      const id = await trackerFor(repo).create(repo, title, text, "talking", sourceFor(repo, source));
       queue.rank(repo, [id]);
       link(threadId, repo, id, "design");
       return id;
@@ -690,16 +711,16 @@ export function createThruline(
     }
 
     /** `bb thruline new`: what it says to the thread that ran it. */
-    function fileFromThread(threadId: string, repo: string, title: string, body: string): Promise<string> {
+    function fileFromThread(threadId: string, repo: string, title: string, body: string, source?: ItemSource): Promise<string> {
       return once(threadId, async () => {
         const owner = await ownerIssue(threadId);
         if (owner !== null) {
-          const id = await trackerFor(repo).create(repo, title, body.trim(), null);
+          const id = await trackerFor(repo).create(repo, title, body.trim(), null, sourceFor(repo, source));
           changed();
           return `Created ${issueLabel(id)} in ${repo}. It was left unlinked because this thread already belongs to ${issueLabel(owner)}.`;
         }
         await track(threadId);
-        const id = await fileDesigned(threadId, repo, title, body);
+        const id = await fileDesigned(threadId, repo, title, body, source);
         return `Created ${issueLabel(id)} in ${repo}, and linked this thread as its Design thread.\n${designRules({ repo, id })}`;
       });
     }
@@ -1342,11 +1363,23 @@ export function createThruline(
         changed();
         return { ok: true as const };
       },
-      promote({ threadId, projectId, title, body }) {
+      async creationSources({ projectId }) {
+        const repo = await repoFor(projectId);
+        if (!repo) throw new Error("That project has no GitHub repository.");
+        return { default: sourceFor(repo), tracker: kindFor(repo) };
+      },
+      async setDefaultSource({ projectId, source }) {
+        const repo = await repoFor(projectId);
+        if (!repo) throw new Error("That project has no GitHub repository.");
+        items.setDefaultSource(repo, sourceFor(repo, source));
+        changed();
+        return { ok: true as const };
+      },
+      promote({ threadId, projectId, title, body, source }) {
         return once(threadId, async () => {
           const row = await inboxRow(threadId, projectId);
           if (row.issue !== null) return { id: row.issue };
-          const id = await fileDesigned(threadId, row.repo, title, body);
+          const id = await fileDesigned(threadId, row.repo, title, body, source);
           await flow.sendRole(threadId, "design", { repo: row.repo, id });
           return { id };
         });
@@ -1510,15 +1543,19 @@ export function createThruline(
             options: {
               title: { type: "string", description: "The issue's title" },
               body: { type: "string", description: "The issue's description" },
+              source: { type: "string", description: "Where the item lives: local, or the project's tracker (github or jira). The project's default" },
             },
             async run(input, ctx) {
               const threadId = thread(ctx);
+              const given = input.options.source?.trim();
+              if (given && !isItemSource(given)) throw new PluginCliError("--source is local, github or jira.");
+              const source = given ? (given as ItemSource) : undefined;
               const title = input.options.title?.trim();
               const body = input.options.body ?? "";
               if (!title) throw new PluginCliError("Give --title.");
               if (title.length > MAX_TITLE) throw new PluginCliError(`Keep the title under ${MAX_TITLE} characters.`);
               if (body.length > MAX_BODY) throw new PluginCliError(`Keep the body under ${MAX_BODY} characters.`);
-              return reply(fileFromThread(threadId, await callerRepo(ctx), title, body));
+              return reply(fileFromThread(threadId, await callerRepo(ctx), title, body, source));
             },
           }),
           issue: cliCommand({

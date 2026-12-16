@@ -176,3 +176,33 @@ describe("publishing a local item", () => {
     await expect(publish(deps, REPO, "L1")).rejects.toThrow("is closed");
   });
 });
+
+describe("the source of new items", () => {
+  it("is the project's tracker until the project says local", () => {
+    const { items } = setup();
+    expect(items.defaultSource(REPO, "github")).toBe("github");
+    expect(items.defaultSource(REPO, "jira")).toBe("jira");
+    items.setDefaultSource(REPO, "local");
+    expect(items.defaultSource(REPO, "github")).toBe("local");
+    expect(items.defaultSource("other/repo", "github")).toBe("github");
+    items.setDefaultSource(REPO.toUpperCase(), "github");
+    expect(items.defaultSource(REPO, "github")).toBe("github");
+  });
+
+  it("makes an item in Thruline when the source is local, and in the tracker otherwise", async () => {
+    const { items, owned, remote } = setup();
+    const local = await owned.create(REPO, "Mine", "Body", "talking", "local");
+    expect(local).toBe("L1");
+    expect(items.byRef({ repo: REPO, id: local })).toMatchObject({ source: "local", stage: "talking", title: "Mine" });
+    expect(remote.create).not.toHaveBeenCalled();
+    expect(await owned.create(REPO, "Theirs", "Body", "talking", "github")).toBe("42");
+    expect(await owned.create(REPO, "Default", "Body", "talking")).toBe("42");
+    expect(items.byRef({ repo: REPO, id: "42" })).toMatchObject({ source: "github", stage: "talking" });
+  });
+
+  it("makes a local item with no stage, for the Inbox", async () => {
+    const { items, owned } = setup();
+    const id = await owned.create(REPO, "Loose", "", null, "local");
+    expect(items.byRef({ repo: REPO, id })!.stage).toBeNull();
+  });
+});

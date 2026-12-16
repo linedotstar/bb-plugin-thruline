@@ -121,7 +121,14 @@ export function ownedTrackers({ trackerFor, local, items, log, outdate }: OwnedD
       await mirrorClose(repo, id, reason);
     }
 
-    async function create(repo: string, title: string, body: string, stage: Parameters<Tracker["create"]>[3]) {
+    async function create(
+      repo: string, title: string, body: string, stage: Parameters<Tracker["create"]>[3], source?: "local" | "github" | "jira",
+    ) {
+      if (source === "local") {
+        const id = await local.create(repo, title, body, stage);
+        outdate?.(repo);
+        return id;
+      }
       const id = await inner.create(repo, title, body, stage);
       if (stage !== null) items.importIssue(kindFor(repo), repo, id, { stage, aside: false, abandoned: false });
       return id;

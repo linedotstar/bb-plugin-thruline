@@ -215,6 +215,30 @@ describe("filing and attaching from a thread", () => {
     expect((await call("tracked")).threads).toEqual([{ threadId: "thr_1", boardId: "proj_1" }]);
   });
 
+  it("files a local item when --source says so or the project's default does", async () => {
+    const { gh, cli, call, board } = await setup();
+    expect(await call("creationSources", { projectId: "proj_1" })).toEqual({ default: "github", tracker: "github" });
+    const result = await cli("thr_1", "new", "--title", "Private", "--source", "local");
+    expect(result.stdout).toContain("Created L1 in me/app, and linked");
+    expect(gh.issues).toHaveLength(0);
+    expect((await board()).cards).toMatchObject([{ id: "L1", stage: "talking" }]);
+
+    await call("setDefaultSource", { projectId: "proj_1", source: "local" });
+    expect(await call("creationSources", { projectId: "proj_1" })).toEqual({ default: "local", tracker: "github" });
+    await cli("thr_1", "new", "--title", "Follow-up");
+    expect(gh.issues).toHaveLength(0);
+    await cli("thr_1", "new", "--title", "On GitHub", "--source", "github");
+    expect(gh.issues).toMatchObject([{ title: "On GitHub" }]);
+  });
+
+  it("refuses a source the project cannot make items in", async () => {
+    const { gh, cli, call } = await setup();
+    expect((await cli("thr_1", "new", "--title", "x", "--source", "jira")).stderr).toContain("tracker is github");
+    expect((await cli("thr_1", "new", "--title", "x", "--source", "nope")).stderr).toContain("local, github or jira");
+    await expect(call("setDefaultSource", { projectId: "proj_1", source: "jira" })).rejects.toThrow("tracker is github");
+    expect(gh.issues).toHaveLength(0);
+  });
+
   it("files an issue from a tracked thread, which leaves the Inbox", async () => {
     const { cli, call, board } = await setup();
     await call("track", { threadId: "thr_1" });
