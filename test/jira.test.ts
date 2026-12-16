@@ -25,20 +25,26 @@ describe("the Jira client", () => {
     expect(request!.headers.get("Content-Type")).toBe("application/json");
   });
 
+  it("sends every request to the API gateway when a cloud ID is set", async () => {
+    const { client, fake } = setup([], { site: SITE, email: "a@b.c", token: TOKEN, cloudId: "abc-123" });
+    await client.request("GET", "/status");
+    expect(fake.requests[0]!.url.href).toBe("https://api.atlassian.com/ex/jira/abc-123/rest/api/3/status");
+  });
+
   it("says Jira is not set up", async () => {
     const { client } = setup([], null);
-    await expect(client.request("GET", "/myself")).rejects.toThrow(NOT_SET_UP);
+    await expect(client.request("GET", "/status")).rejects.toThrow(NOT_SET_UP);
   });
 
   it("waits for Retry-After and retries, then gives up", async () => {
     const { client, fake, sleeps } = setup([]);
     fake.limit(new Response("", { status: 429, headers: { "Retry-After": "7" } }), new Response("", { status: 503, headers: { "Retry-After": "2" } }));
-    await expect(client.request("GET", "/myself")).resolves.toEqual({ displayName: "Ann" });
+    await expect(client.request("GET", "/status")).resolves.toHaveLength(3);
     expect(sleeps).toEqual([7000, 2000]);
 
     const again = setup([]);
     again.fake.limit(...Array.from({ length: 4 }, () => new Response("", { status: 429, headers: { "Retry-After": "99" } })));
-    const failed = await again.client.request("GET", "/myself").catch((error: unknown) => error);
+    const failed = await again.client.request("GET", "/status").catch((error: unknown) => error);
     expect(failed).toBeInstanceOf(JiraRateLimited);
     expect((failed as JiraRateLimited).waitSeconds).toBe(30);
     expect(again.sleeps).toEqual([30_000, 30_000, 30_000]);
@@ -47,7 +53,7 @@ describe("the Jira client", () => {
   it("never puts the token or the header in an error", async () => {
     for (const status of [401, 403, 404, 500]) {
       const failing = createJiraClient(() => ({ site: SITE, email: "a@b.c", token: TOKEN }), async () => new Response("", { status }));
-      const error = await failing.request("GET", "/myself").catch((e: unknown) => e as JiraError);
+      const error = await failing.request("GET", "/status").catch((e: unknown) => e as JiraError);
       expect(error).toBeInstanceOf(JiraError);
       expect((error as JiraError).status).toBe(status);
       expect(String((error as Error).message + (error as Error).stack)).not.toMatch(new RegExp(`${TOKEN}|Basic|Authorization`));

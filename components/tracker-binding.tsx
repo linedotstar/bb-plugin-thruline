@@ -18,7 +18,6 @@ interface Binding {
 
 interface Check {
   ok: boolean;
-  user?: string;
   project?: string;
   problems: string[];
 }
@@ -125,7 +124,7 @@ export function TrackerBinding({ projectId }: { projectId: string }) {
                 </div>
                 {check ? (
                   <div className={check.ok ? "text-foreground" : "text-destructive"}>
-                    {check.ok ? <p>Connected{check.user ? ` as ${check.user}` : ""}{check.project ? `. Project: ${check.project}` : ""}.</p> : null}
+                    {check.ok ? <p>Connected{check.project ? `. Project: ${check.project}` : ""}.</p> : null}
                     {check.problems.map((problem) => <p key={problem}>{problem}</p>)}
                   </div>
                 ) : null}

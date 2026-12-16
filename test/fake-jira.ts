@@ -99,8 +99,8 @@ export function fakeJira(issues: Fake[]) {
       failing = null;
       return response;
     }
-    if (init.method !== "GET" && !url.pathname.endsWith("/search/jql")) written.push({ method: init.method!, path: url.pathname.replace("/rest/api/3", ""), body });
-    const path = url.pathname.replace("/rest/api/3", "");
+    if (init.method !== "GET" && !url.pathname.endsWith("/search/jql")) written.push({ method: init.method!, path: url.pathname.replace(/^.*\/rest\/api\/3/, ""), body });
+    const path = url.pathname.replace(/^.*\/rest\/api\/3/, "");
     const issue = (key: string) => issues.find((candidate) => candidate.key === key);
     if (path === "/search/jql") {
       const jql: string = body.jql;
@@ -121,7 +121,6 @@ export function fakeJira(issues: Fake[]) {
       const last = from + size >= found.length;
       return respond({ issues: page.map((i) => i.indexed ?? raw(i)), isLast: last, ...(last ? {} : { nextPageToken: String(from + size) }) });
     }
-    if (path === "/myself") return respond({ displayName: "Ann" });
     if (path === "/status") return respond([
       { id: "1", name: "To Do", statusCategory: { key: "new" } }, { id: "2", name: "Done", statusCategory: { key: "done" } },
       { id: "3", name: "In Progress", statusCategory: { key: "indeterminate" } },
@@ -211,7 +210,7 @@ export function fakeJira(issues: Fake[]) {
   };
 }
 
-export function setup(issues: Fake[], config: { site: string; email: string; token: string } | null = { site: SITE, email: "a@b.c", token: TOKEN }) {
+export function setup(issues: Fake[], config: { site: string; email: string; token: string; cloudId?: string } | null = { site: SITE, email: "a@b.c", token: TOKEN }) {
   const fake = fakeJira(issues);
   const sleeps: number[] = [];
   const client = createJiraClient(() => config, fake.fetchImpl, async (ms) => { sleeps.push(ms); });
