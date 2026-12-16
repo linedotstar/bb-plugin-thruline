@@ -98,7 +98,7 @@ export const EDIT_COMMAND = "gh pr edit";
 
 // Reading.
 
-const PR_FIELDS = "number,url,state,isDraft,reviewDecision,statusCheckRollup,closingIssuesReferences,headRefOid,baseRefOid,isCrossRepository,mergeable";
+const PR_FIELDS = "number,url,state,isDraft,reviewDecision,statusCheckRollup,closingIssuesReferences,body,headRefOid,baseRefOid,isCrossRepository,mergeable";
 
 interface RawPullRequest {
   number: number;
@@ -113,6 +113,7 @@ interface RawPullRequest {
   // Check runs carry status and conclusion; commit statuses carry state.
   statusCheckRollup: Array<{ status?: string; conclusion?: string; state?: string }> | null;
   closingIssuesReferences: Array<{ number: number; url: string }>;
+  body?: string | null;
 }
 
 interface RestPullRequest {
@@ -512,9 +513,13 @@ export function githubCodeHost(
       .sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number);
     const found = new Map<string, PullRequest>();
     for (const raw of ordered) {
-      for (const reference of raw.closingIssuesReferences) {
-        const issue = dialectFor(repo).referencedIssue(repo, reference);
-        if (issue === null || found.has(issue)) continue;
+      const dialect = dialectFor(repo);
+      // GitHub's own closing references never name a Jira issue, so its pull requests say which one in the body.
+      const issues = dialect.kind === "github"
+        ? raw.closingIssuesReferences.flatMap((reference) => dialect.referencedIssue(repo, reference) ?? [])
+        : dialect.issuesClosedBy(repo, raw.body ?? null);
+      for (const issue of issues) {
+        if (found.has(issue)) continue;
         found.set(issue, {
           number: raw.number,
           url: raw.url,

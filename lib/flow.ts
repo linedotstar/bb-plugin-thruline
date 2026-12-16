@@ -5,7 +5,7 @@
 // has none, and each has its own Build thread, reviews and pull request. All
 // the threads of an issue share one worktree.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { issueLabel } from "./dialect";
+import { issueLabel, kindFor } from "./dialect";
 import { ROLE_TITLES, STAGE_TITLES, threadState, type Role, type Size, type ThreadState } from "./board";
 import type { githubCodeHost, PrComment, PullRequest } from "./codehost";
 import type { IssueData, TrackerFor } from "./tracker";
@@ -441,6 +441,8 @@ export function createFlow({
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
+  // Why an issue whose pull request merged could not be closed in its tracker, with the pull request. It is not retried.
+  const closeFlags = new Map<string, { pr: number; reason: string }>();
   const chains = new Map<string, Promise<unknown>>();
   const worktrees = createWorktrees(bb, db);
   const events = createEvents(db);
@@ -1177,6 +1179,29 @@ export function createFlow({
     changed();
   }
 
+  /**
+   * A tracker with no closing keyword (Jira) does not close an issue when its pull request merges, so this does.
+   * Only for issues Thruline built. When the tracker cannot (no transition to Done, a screen that needs more),
+   * the card is flagged with the reason instead of retrying forever.
+   */
+  async function closeMerged(repo: string, id: string, open: IssueData[], pr: PullRequest | undefined): Promise<void> {
+    const key = keyOf(repo, id);
+    if (!open.some((candidate) => candidate.id === id) || kindFor(repo) === "github" || pr?.state !== "merged") {
+      if (closeFlags.delete(key)) changed();
+      return;
+    }
+    if (closeFlags.get(key)?.pr === pr.number) return;
+    try {
+      await trackerFor(repo).close(repo, id);
+      closeFlags.delete(key);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      bb.log.warn(`${key} not closed after its pull request merged: ${reason}`);
+      closeFlags.set(key, { pr: pr.number, reason: `Merged, but not closed: ${reason}` });
+    }
+    changed();
+  }
+
   /** One card: apply any waiting verdict, otherwise review its submitted commit and follow its pull request. */
   async function advance(repo: string, id: string, open: IssueData[], pr: PullRequest | undefined): Promise<void> {
     const waiting = db
@@ -1184,6 +1209,7 @@ export function createFlow({
       .all(repo, id) as ReviewRow[];
     for (const review of waiting) await apply(review, pr);
     const build = buildRow(repo, id);
+    if (build) await closeMerged(repo, id, open, pr);
     const find = (wanted: string) => open.find((candidate) => candidate.id === wanted);
     const issue = find(id);
     const owner = build?.parent ? find(build.parent) : issue;
@@ -1289,8 +1315,9 @@ export function createFlow({
     pr: PullRequest | undefined,
     live: ReadonlyMap<string, LiveThread>,
   ): string | null {
-    const error = errors.get(keyOf(repo, id)) ?? null;
+    const error = closeFlags.get(keyOf(repo, id))?.reason ?? errors.get(keyOf(repo, id)) ?? null;
     const build = buildRow(repo, id);
+    if (error !== null && closeFlags.has(keyOf(repo, id))) return error;
     if (!build || (stage !== "building" && stage !== "review")) return error;
     const asks = lead.consults.pending(repo, id, live);
     if (asks?.blocker) return asks.blocker;

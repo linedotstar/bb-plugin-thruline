@@ -6,7 +6,7 @@ One person can take a feature from a loose conversation to a reviewed pull reque
 
 It is a bb plugin for solo work. It should feel lighter than a ticket system.
 
-Not included: team ownership and permissions, sprints or estimates, auto-merge and auto-deploy, and trackers other than GitHub.
+Not included: team ownership and permissions, sprints or estimates, auto-merge and auto-deploy, and issue trackers other than GitHub Issues and Jira Cloud (Jira Data Center, Asana and the like).
 
 ## Lanes
 
