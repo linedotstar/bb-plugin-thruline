@@ -513,6 +513,14 @@ describe("Done rows", () => {
     expect(w.archivedIds()).toEqual(["build"]);
   });
 
+  it("marks an issue closed in its tracker while Thruline still has it open", async () => {
+    const w = world();
+    w.add("build", "1");
+    expect(await w.card()).toMatchObject({ stage: "building", drifted: false });
+    w.close();
+    expect(await w.card()).toMatchObject({ stage: "building", drifted: true });
+  });
+
   it("refuses to archive an open issue's threads", async () => {
     const w = world();
     w.add("build", "1");
