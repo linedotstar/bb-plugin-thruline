@@ -210,3 +210,21 @@ describe("close", () => {
     expect(String((error as Error).message + (error as Error).stack)).not.toMatch(new RegExp(`${TOKEN}|Basic|Authorization`));
   });
 });
+
+describe("issue types", () => {
+  it("are read again when the site changes", async () => {
+    const { fake } = setup([]);
+    let site = "https://one.atlassian.net";
+    const { createJiraClient, jiraTracker } = await import("../lib/jira");
+    const { createReads } = await import("../lib/gh");
+    const client = createJiraClient(() => ({ site, email: "a@b.c", token: TOKEN }), fake.fetchImpl);
+    const tracker = jiraTracker(client, () => "PROJ", createReads());
+    const reads = () => fake.requests.filter((r) => /^\/rest\/api\/3\/project\//.test(r.url.pathname)).length;
+    await tracker.create(R, "a", "", null);
+    await tracker.create(R, "b", "", null);
+    expect(reads()).toBe(1);
+    site = "https://two.atlassian.net";
+    await tracker.create(R, "c", "", null);
+    expect(reads()).toBe(2);
+  });
+});

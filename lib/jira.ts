@@ -584,13 +584,15 @@ export function jiraTracker(
 
   async function typesOf(repo: string): Promise<IssueType[]> {
     const key = keyOf(repo);
-    const known = types.get(key);
+    // Type IDs belong to a site, and the site is a setting that can change.
+    const cacheKey = `${await client.site()}|${key}`;
+    const known = types.get(cacheKey);
     if (known && now() - known.at < TYPES_MS) return known.list;
     const found = await client.request<{ issueTypes?: Array<{ id?: string; name?: string; subtask?: boolean }> }>(
       "GET", `/project/${encodeURIComponent(key)}`);
     const list = (found?.issueTypes ?? []).flatMap((type) =>
       type.id && type.name ? [{ id: type.id, name: type.name, subtask: type.subtask === true }] : []);
-    types.set(key, { at: now(), list });
+    types.set(cacheKey, { at: now(), list });
     return list;
   }
 
