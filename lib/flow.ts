@@ -8,6 +8,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { issueLabel, kindFor } from "./dialect";
 import { ROLE_TITLES, STAGE_TITLES, threadState, type Role, type Size, type ThreadState } from "./board";
 import type { githubCodeHost, PrComment, PullRequest } from "./codehost";
+import type { createLineItems } from "./line-items";
 import type { IssueData, TrackerFor } from "./tracker";
 import { sizeCommand, unitsOf } from "./sizes";
 import type { createQueue, Approval } from "./queue";
@@ -358,6 +359,8 @@ export function reviewRecords(db: ReturnType<BbPluginApi["storage"]["database"]>
 interface FlowDeps {
   bb: BbPluginApi;
   trackerFor: TrackerFor;
+  /** The items that own the stage of each issue. */
+  items: ReturnType<typeof createLineItems>;
   codeHost: ReturnType<typeof githubCodeHost>;
   /** The repository as GitHub has it now. Throws when it cannot be read. */
   current(repo: string): Promise<{ open: IssueData[]; pullRequests: Map<string, PullRequest> }>;
@@ -437,7 +440,7 @@ const stalled = (thread: LiveThread, since: number) =>
   thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
 
 export function createFlow({
-  bb, trackerFor, codeHost, current, db, projects, allThreads, unitThreads, cleanUp, changed, queue, builder, reviewer, leader, reviewBots,
+  bb, trackerFor, items, codeHost, current, db, projects, allThreads, unitThreads, cleanUp, changed, queue, builder, reviewer, leader, reviewBots,
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
@@ -632,7 +635,7 @@ export function createFlow({
   }
 
   const aside = createAside({
-    bb, db, trackerFor, codeHost, cleanUp, queue, changed, serial, unitThreads,
+    bb, db, trackerFor, items, codeHost, cleanUp, queue, changed, serial, unitThreads,
     queueMessage: (threadId, text) => lead.queueMessage(threadId, text),
     flush: () => lead.flush(),
     forgetError: (repo, id) => {
@@ -1180,25 +1183,36 @@ export function createFlow({
   }
 
   /**
-   * A tracker with no closing keyword (Jira) does not close an issue when its pull request merges, so this does.
-   * Only for issues Thruline built. When the tracker cannot (no transition to Done, a screen that needs more),
-   * the card is flagged with the reason instead of retrying forever.
+   * A merged pull request finishes the issue: Thruline sets it done, then closes the ticket as a
+   * mirror write. That does not depend on a closing keyword, which Jira has none of, or on the
+   * ticket still being open in the list. Only for issues Thruline built. When the tracker cannot
+   * close it (no transition to Done, a screen that needs more), the card is flagged with the reason
+   * instead of retrying forever, and the issue stays done.
    */
-  async function closeMerged(repo: string, id: string, open: IssueData[], pr: PullRequest | undefined): Promise<void> {
+  async function closeMerged(repo: string, build: BuildRow, open: IssueData[], pr: PullRequest | undefined): Promise<void> {
+    const id = build.issue;
     const key = keyOf(repo, id);
-    if (!open.some((candidate) => candidate.id === id) || kindFor(repo) === "github" || pr?.state !== "merged") {
+    if (pr?.state !== "merged") {
+      if (closeFlags.delete(key)) changed();
+      return;
+    }
+    // A subtask is done by its tracker's state, until the stages are keyed by item.
+    if (build.parent === null) {
+      const item = items.ensure(kindFor(repo), { repo, id });
+      if (item.stage !== "done" && !item.aside && !item.abandoned) {
+        items.setStage(item.id, "done");
+        changed();
+      }
+    }
+    // Closed already, by a closing keyword or by hand: there is nothing to flag.
+    if (!open.some((candidate) => candidate.id === id)) {
       if (closeFlags.delete(key)) changed();
       return;
     }
     if (closeFlags.get(key)?.pr === pr.number) return;
-    try {
-      await trackerFor(repo).close(repo, id);
-      closeFlags.delete(key);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      bb.log.warn(`${key} not closed after its pull request merged: ${reason}`);
-      closeFlags.set(key, { pr: pr.number, reason: `Merged, but not closed: ${reason}` });
-    }
+    const reason = await trackerFor(repo).mirrorClose(repo, id);
+    if (reason === null) closeFlags.delete(key);
+    else closeFlags.set(key, { pr: pr.number, reason: `Merged, but not closed: ${reason}` });
     changed();
   }
 
@@ -1209,7 +1223,7 @@ export function createFlow({
       .all(repo, id) as ReviewRow[];
     for (const review of waiting) await apply(review, pr);
     const build = buildRow(repo, id);
-    if (build) await closeMerged(repo, id, open, pr);
+    if (build) await closeMerged(repo, build, open, pr);
     const find = (wanted: string) => open.find((candidate) => candidate.id === wanted);
     const issue = find(id);
     const owner = build?.parent ? find(build.parent) : issue;
@@ -1217,7 +1231,7 @@ export function createFlow({
     const { stage } = owner;
     if (stage !== "building" && stage !== "review") return;
     // `open` may be from before the issue was set aside.
-    if (await aside.setAsideSince(repo, owner)) return;
+    if (aside.setAsideSince(repo, owner)) return;
     if (build.submitted && !reviewRow(repo, id, build.submitted)) await startReview(build, build.submitted);
     await place(build, pr, stage);
     await follow(build, issue.title, pr);
@@ -1249,7 +1263,7 @@ export function createFlow({
       const { id, parent, stage } = issue;
       if (parent !== null || (stage !== "building" && stage !== "review")) continue;
       // `open` may be from before the issue was set aside.
-      if (await aside.setAsideSince(repo, issue)) continue;
+      if (aside.setAsideSince(repo, issue)) continue;
       units.push(needs(id, null, cardBlocker(repo, issue, stage, prs.get(id), live)));
       for (const sub of issue.subIssues.filter((sub) => sub.local && sub.state === "open")) {
         units.push(needs(sub.id, id, lead.subtaskState(repo, id, sub, prs.get(sub.id), live).blocker));
@@ -1292,7 +1306,7 @@ export function createFlow({
           const issue = open.find((candidate) => candidate.id === id);
           if (!issue) continue;
           await attempt(leadKey(repo, id), id, async () => {
-            if (!(await aside.setAsideSince(repo, issue))) await lead.tick(repo, issue);
+            if (!(aside.setAsideSince(repo, issue))) await lead.tick(repo, issue);
           });
         }
         await lead.flush();

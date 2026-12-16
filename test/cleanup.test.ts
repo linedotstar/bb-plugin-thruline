@@ -592,7 +592,7 @@ describe("abandoning an issue", () => {
     const w = split();
     w.add("lead", "1", {}, "lead");
     w.github.open = [{ number: 7, ref: "thruline/1" }];
-    w.github.failing = "issue close 1 ";
+    w.github.failing = "pr close 7";
 
     await expect(abandon(w)).rejects.toThrow("is set aside, but was not abandoned");
     expect(w.issues[0]!).toMatchObject({ state: "OPEN", labels: ["thruline:aside"] });

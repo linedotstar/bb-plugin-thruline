@@ -108,10 +108,10 @@ describe("blocked-by links read over REST", () => {
   it("spells states as the rest of the plugin reads them", async () => {
     const { tracker } = rest(() => "[]", { state: "closed", state_reason: "completed" });
     expect(await tracker.view("me/app", "1")).toMatchObject({
-      open: false, stage: "done", subIssues: [{ state: "completed" }],
+      open: false, seed: { stage: "done" }, subIssues: [{ state: "completed" }],
     });
     const dropped = rest(() => "[]", { state: "closed", state_reason: "not_planned" });
-    expect(await dropped.tracker.view("me/app", "1")).toMatchObject({ stage: null, subIssues: [{ state: "dropped" }] });
+    expect(await dropped.tracker.view("me/app", "1")).toMatchObject({ seed: { stage: null }, subIssues: [{ state: "dropped" }] });
   });
 });
 
@@ -144,6 +144,6 @@ describe("size labels read over REST", () => {
       return path.endsWith("blocked_by") ? "[]" : JSON.stringify(parent);
     }, createReads(), true);
     const found = await tracker.view("me/app", "1");
-    expect(found).toMatchObject({ size: "L", stage: null, onBoard: false, subIssues: [{ size: "S" }] });
+    expect(found).toMatchObject({ size: "L", seed: { stage: null, onBoard: false }, subIssues: [{ size: "S" }] });
   });
 });

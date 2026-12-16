@@ -37,6 +37,20 @@ export interface IssueData {
   size: Size | null;
 }
 
+/**
+ * What an issue's labels or status say about its stage. Only the first read of an
+ * issue uses it, to seed its LineItem; after that Thruline owns the stage.
+ */
+export interface IssueSeed {
+  stage: Stage | null;
+  onBoard: boolean;
+  aside: boolean;
+  abandoned: boolean;
+}
+
+/** An issue as a tracker has it: everything but the state Thruline owns, which is only seeded. */
+export type TrackedIssue = Omit<IssueData, "stage" | "onBoard" | "aside" | "abandoned"> & { seed: IssueSeed };
+
 export type CloseReason = "completed" | "not_planned" | "duplicate";
 
 /** A subtask: one sub-issue, worked in one pull request. */
@@ -172,6 +186,14 @@ export const isAside = (labels: string[], open: boolean): boolean =>
 
 export const isAbandoned = (labels: string[], open: boolean, stateReason: string): boolean =>
   !open && stateReason === "NOT_PLANNED" && labels.includes(ASIDE_LABEL);
+
+/** What the labels, and whether it is open and why it was closed, say of an issue's stage. */
+export const seedOf = (labels: string[], open: boolean, stateReason: string): IssueSeed => ({
+  stage: stageOf(labels, open, stateReason),
+  onBoard: isOnBoard(labels),
+  aside: isAside(labels, open),
+  abandoned: isAbandoned(labels, open, stateReason),
+});
 
 /** A close with no reason recorded counts as completed, as GitHub shows it. */
 export const closeReasonOf = (open: boolean, stateReason: string): CloseReason | null =>
@@ -345,7 +367,7 @@ function toSubIssue(repo: string, raw: RawIssue["subIssues"]["nodes"][number]): 
   };
 }
 
-function toIssue(repo: string, raw: RawIssue): IssueData {
+function toIssue(repo: string, raw: RawIssue): TrackedIssue {
   const parent = raw.parent && sameRepo(repo, raw.parent.repository.nameWithOwner) ? raw.parent : null;
   const labels = names(raw.labels);
   const open = raw.state === "OPEN";
@@ -358,10 +380,7 @@ function toIssue(repo: string, raw: RawIssue): IssueData {
     closedAt: raw.closedAt ?? null,
     open,
     closeReason: closeReasonOf(open, raw.stateReason ?? ""),
-    stage: stageOf(labels, open, raw.stateReason ?? ""),
-    onBoard: isOnBoard(labels),
-    aside: isAside(labels, open),
-    abandoned: isAbandoned(labels, open, raw.stateReason ?? ""),
+    seed: seedOf(labels, open, raw.stateReason ?? ""),
     parent: parent && isOnBoard(names(parent.labels)) ? String(parent.number) : null,
     waitsOn: waitsOnOf(repo, raw.blockedBy),
     subIssues: raw.subIssues.nodes.map((node) => toSubIssue(repo, node)),
@@ -398,7 +417,7 @@ function restSubIssue(repo: string, raw: RestIssue, waitsOn: string[]): SubIssue
   };
 }
 
-function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Omit<IssueData, "parent"> {
+function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Omit<TrackedIssue, "parent"> {
   const labels = raw.labels.map((label) => label.name);
   const open = raw.state === "open";
   return {
@@ -410,10 +429,7 @@ function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Om
     closedAt: open ? null : raw.closed_at ?? null,
     open,
     closeReason: closeReasonOf(open, restState(raw).stateReason),
-    stage: stageOf(labels, open, restState(raw).stateReason),
-    onBoard: isOnBoard(labels),
-    aside: isAside(labels, open),
-    abandoned: isAbandoned(labels, open, restState(raw).stateReason),
+    seed: seedOf(labels, open, restState(raw).stateReason),
     waitsOn,
     subIssues,
     size: sizeOf(labels),
@@ -424,8 +440,8 @@ function restIssue(raw: RestIssue, waitsOn: string[], subIssues: SubIssue[]): Om
 export interface Tracker {
   /** When the issue was labelled, closed and reopened. */
   history(repo: string, id: string): Promise<HistoryEvent[]>;
-  list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]>;
-  view(repo: string, id: string): Promise<IssueData>;
+  list(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]>;
+  view(repo: string, id: string): Promise<TrackedIssue>;
   /** The description as the tracker has it now. */
   body(repo: string, id: string): Promise<string>;
   /** The projects of the newest open issues. A failure is returned, not thrown. */
@@ -434,6 +450,7 @@ export interface Tracker {
   refresh(repo: string): void;
   /** Creates an issue in the stage, or in none, which leaves it off the board. Returns its ID. */
   create(repo: string, title: string, body: string, stage: OpenStage | null): Promise<string>;
+  /** The mirror of a stage Thruline owns: a label or a status. Never read back as state. */
   setStage(repo: string, id: string, stage: OpenStage): Promise<void>;
   setAside(repo: string, id: string): Promise<void>;
   setSize(repo: string, id: string, size: Size): Promise<void>;
@@ -444,11 +461,25 @@ export interface Tracker {
   blocked(repo: string, waitsOn: string[]): Blocked | null;
 }
 
-/** The tracker that holds a repository's issues. */
-export type TrackerFor = (repo: string) => Tracker;
+/** The tracker that holds a repository's issues, as it has them. Only `ownedTrackers` holds these. */
+export type RawTrackerFor = (repo: string) => Tracker;
+
+/**
+ * A tracker as the rest of the plugin sees it: the issues carry the stage, aside
+ * and abandoned state of their LineItem, and writes of that state are mirrors.
+ */
+export interface OwnedTracker extends Omit<Tracker, "list" | "view"> {
+  list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]>;
+  view(repo: string, id: string): Promise<IssueData>;
+  /** As `close`, but says why the tracker could not be written, which `close` only logs. Null when it was. */
+  mirrorClose(repo: string, id: string, reason?: "completed" | "not planned"): Promise<string | null>;
+}
+
+/** The trackers the rest of the plugin uses, whose state is Thruline's. */
+export type TrackerFor = (repo: string) => OwnedTracker;
 
 /** A registry of the trackers by kind: a repository gets the one it is bound to (`bindRepo`), GitHub by default. */
-export const createTrackers = (trackers: Record<TrackerKind, Tracker>): TrackerFor => (repo) => trackers[kindFor(repo)];
+export const createTrackers = (trackers: Record<TrackerKind, Tracker>): RawTrackerFor => (repo) => trackers[kindFor(repo)];
 
 /** `rest` chooses the REST reads, which the real `gh` uses. */
 export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker {
@@ -499,8 +530,8 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
   }
 
   /** REST avoids the expensive GraphQL connection-cost calculation. */
-  async function restList(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[] | null> {
-    const found: Array<Omit<IssueData, "parent">> = [];
+  async function restList(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[] | null> {
+    const found: Array<Omit<TrackedIssue, "parent">> = [];
     const listed: RestIssue[] = [];
     // Pages of one size: REST mixes pull requests in, so a smaller later page would overlap the one before.
     for (let page = 1; found.length < limit; page++) {
@@ -516,7 +547,7 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
         return subIssues && restIssue(issue, waitsOn, subIssues);
       }));
       if (converted.some((issue) => issue === null)) return null;
-      found.push(...converted as Array<Omit<IssueData, "parent">>);
+      found.push(...converted as Array<Omit<TrackedIssue, "parent">>);
       listed.push(...issues);
       if (raw.length < REST_PAGE) break;
     }
@@ -524,7 +555,7 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
     return parents && found.map((issue, index) => ({ ...issue, parent: parents[index]! }));
   }
 
-  /** As in IssueData: REST names every parent, but only one of this repository that is on the board counts. */
+  /** As in TrackedIssue: REST names every parent, but only one of this repository that is on the board counts. */
   async function restParents(repo: string, issues: RestIssue[]): Promise<Array<string | null> | null> {
     const parents = issues.map((issue) => {
       const [, other, number] = PARENT_URL.exec(issue.parent_issue_url ?? "") ?? [];
@@ -556,7 +587,7 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
   }
 
   /** An issue, with the labels its stage is read from. */
-  type Loaded = { issue: IssueData; labels: string[] };
+  type Loaded = { issue: TrackedIssue; labels: string[] };
 
   async function restView(repo: string, id: string): Promise<Loaded | null> {
     const out = await run(["api", `repos/${repo}/issues/${id}`]);
@@ -574,11 +605,11 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
   }
 
   /** Newest first. */
-  async function list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]> {
+  async function list(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
     return reads.cached(`${repo}:list:${state}:${limit}`, async () => {
       const fromRest = rest ? await restList(repo, state, limit) : null;
       if (fromRest) return fromRest;
-      const found: IssueData[] = [];
+      const found: TrackedIssue[] = [];
       let cursor: string | null = null;
       do {
         const size = Math.min(100, limit - found.length);
@@ -612,7 +643,7 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean): Tracker 
     });
   }
 
-  const view = async (repo: string, id: string): Promise<IssueData> => (await load(repo, id)).issue;
+  const view = async (repo: string, id: string): Promise<TrackedIssue> => (await load(repo, id)).issue;
 
   /** The pages of an issue's projects after the first. */
   async function moreProjectItems(repo: string, number: number, first: RawProjectItems) {

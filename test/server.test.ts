@@ -482,15 +482,16 @@ describe("reading GitHub from the store", () => {
   });
 
   const stages = (result: { cards: Array<{ stage: string }> }) => result.cards.map((card) => card.stage);
+  const titles = (result: { cards: Array<{ title: string }> }) => result.cards.map((card) => card.title);
 
   it("shows the board without calling GitHub while the snapshot is current", async () => {
     const { gh, board } = await setup([open(1, ["thruline:talking"])]);
     await board();
     const calls = gh.calls.length;
-    gh.issues[0]!.labels = ["thruline:ready"];
-    expect(stages(await board())).toEqual(["talking"]);
+    gh.issues[0]!.title = "Renamed";
+    expect(titles(await board())).toEqual(["Issue 1"]);
     expect(gh.calls).toHaveLength(calls);
-    expect(stages(await board(true))).toEqual(["ready"]);
+    expect(titles(await board(true))).toEqual(["Renamed"]);
   });
 
   it("shows a write on the next read, one made during a sync too", async () => {

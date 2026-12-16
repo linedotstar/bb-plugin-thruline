@@ -40,16 +40,16 @@ describe("labels", () => {
   it("shows at once, before the search index catches up", async () => {
     const { tracker, fake } = setup([{ key: "PROJ-1", labels: ["thruline:talking"] }]);
     fake.lag();
-    expect((await tracker.list(R, "open", 50))[0]!.stage).toBe("talking");
+    expect((await tracker.list(R, "open", 50))[0]!.seed.stage).toBe("talking");
     const searches = fake.searches.length;
     await tracker.setStage(R, "PROJ-1", "ready");
     const after = await tracker.list(R, "open", 50);
-    expect(after[0]!.stage).toBe("ready");
+    expect(after[0]!.seed.stage).toBe("ready");
     // An incremental read, not a full one; and it did not undo the write.
     expect(fake.searches.slice(searches).every((jql) => /updated >=/.test(jql))).toBe(true);
     expect(fake.searches.length).toBe(searches + 1);
     fake.reindex();
-    expect((await tracker.list(R, "open", 50))[0]!.stage).toBe("ready");
+    expect((await tracker.list(R, "open", 50))[0]!.seed.stage).toBe("ready");
   });
 });
 

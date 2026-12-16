@@ -14,7 +14,8 @@ import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { COST_ROLES, issueCosts, issueTokens, type LinkedThread, type UsageCache } from "./lib/cost";
 import { botName, createEvents } from "./lib/events";
 import { MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
-import { LINE_ITEM_MIGRATIONS } from "./lib/line-items";
+import { LINE_ITEM_MIGRATIONS, createLineItems } from "./lib/line-items";
+import { ownedTrackers } from "./lib/owned";
 import { asideError } from "./lib/aside";
 import { createInterruptions } from "./lib/interruptions";
 import { createQueue } from "./lib/queue";
@@ -459,7 +460,7 @@ export function createThruline(
     const run = rest ? conditionalReads(runGh, db) : runGh;
     const jira = createJiraClient(readJiraConfig);
     const jiraIssues = jiraTracker(jira, projectKeyOf, reads);
-    const trackerFor = createTrackers({
+    const rawTrackerFor = createTrackers({
       github: githubTracker(run, reads, rest),
       jira: jiraIssues,
     });
@@ -467,7 +468,6 @@ export function createThruline(
       (db.prepare("SELECT issue FROM builds WHERE repo = ?").all(repo) as Array<{ issue: string }>)
         .map((row) => row.issue),
     ));
-    const store = createStore(trackerFor, codeHost, db);
     bb.storage.migrate(db, [
       `CREATE TABLE threads (
         thread_id TEXT PRIMARY KEY,
@@ -483,6 +483,12 @@ export function createThruline(
       REPO_TRACKERS_MIGRATION,
       ...LINE_ITEM_MIGRATIONS,
     ]);
+    // Thruline owns the stage of every issue; the trackers only mirror it.
+    const items = createLineItems(db);
+    const trackerFor = ownedTrackers({
+      trackerFor: rawTrackerFor, items, log: bb.log, outdate: (repo) => store.outdate(repo),
+    });
+    const store = createStore(trackerFor, codeHost, db);
     try {
       for (const { repo, kind } of db.prepare("SELECT repo, kind FROM repo_trackers").all() as Array<{ repo: string; kind: TrackerKind }>) {
         bindRepo(repo, kind);
@@ -735,6 +741,7 @@ export function createThruline(
       queue,
       bb,
       trackerFor,
+      items,
       codeHost,
       current: store.current,
       db,

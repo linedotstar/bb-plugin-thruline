@@ -1,9 +1,9 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
+import type { Stage } from "../lib/board";
 import { MIGRATIONS } from "../lib/flow";
 import { ISSUE_TABLES, LINE_ITEM_MIGRATIONS, createLineItems } from "../lib/line-items";
 import { SNAPSHOTS_MIGRATION } from "../lib/store";
-import type { IssueData } from "../lib/tracker";
 
 const REPO_TRACKERS = "CREATE TABLE repo_trackers (repo TEXT PRIMARY KEY, kind TEXT NOT NULL, project_key TEXT)";
 const THREADS = [
@@ -21,10 +21,8 @@ function database(seed?: (db: any) => void) {
   return db;
 }
 
-const issue = (over: Partial<IssueData> = {}): IssueData => ({
-  id: "7", title: "t", url: "u", author: "a", createdAt: "", closedAt: null, open: true, closeReason: null,
-  stage: "building", onBoard: true, aside: false, abandoned: false, parent: null, waitsOn: [], subIssues: [],
-  size: null, ...over,
+const issue = (over: Partial<{ stage: Stage | null; aside: boolean; abandoned: boolean }> = {}) => ({
+  stage: "building" as Stage | null, aside: false, abandoned: false, ...over,
 });
 
 describe("line items backfill", () => {
@@ -60,24 +58,54 @@ describe("line items backfill", () => {
       repo: "me/app", issue: "5",
     });
   });
+
+  it("keeps an item when a row of a table is replaced", () => {
+    const db = database();
+    const items = createLineItems(db);
+    const made = items.importIssue("github", "me/app", "7", issue({ stage: "review" }));
+    for (const state of ["a", "b"]) {
+      db.prepare("INSERT OR REPLACE INTO leads (repo, issue, thread_id, project_id, state, notified, since) VALUES ('me/app', '7', 't', 'p', ?, '', 0)").run(state);
+    }
+    expect(items.byRef({ repo: "me/app", id: "7" })).toMatchObject({ id: made.id, stage: "review" });
+    expect(db.prepare("SELECT line_item FROM leads WHERE issue = '7'").get()).toEqual({ line_item: made.id });
+  });
 });
 
 describe("line items", () => {
   it("seeds the stage from the tracker once", () => {
     const items = createLineItems(database());
-    const made = items.importIssue("github", "me/app", issue({ stage: "review" }));
+    const made = items.importIssue("github", "me/app", "7", issue({ stage: "review" }));
     expect(made).toMatchObject({ source: "github", ref: { repo: "me/app", id: "7" }, stage: "review", seeded: true });
     items.setStage(made.id, "done");
-    expect(items.importIssue("github", "me/app", issue({ stage: "talking" })).stage).toBe("done");
+    expect(items.importIssue("github", "me/app", "7", issue({ stage: "talking" })).stage).toBe("done");
   });
 
   it("seeds an item the backfill made", () => {
     const db = database((db) => db.exec("INSERT INTO approvals (repo, issue, project_id) VALUES ('me/app', '7', 'p')"));
     const items = createLineItems(db);
     expect(items.byRef({ repo: "me/app", id: "7" })).toMatchObject({ stage: null, seeded: false });
-    const seeded = items.importIssue("github", "me/app", issue({ stage: "ready", aside: true }));
+    const seeded = items.importIssue("github", "me/app", "7", issue({ stage: "ready", aside: true }));
     expect(seeded).toMatchObject({ stage: "ready", aside: true, seeded: true });
     expect(db.prepare("SELECT COUNT(*) AS n FROM line_items").get()).toEqual({ n: 1 });
+  });
+
+  it("sets aside, resumes and abandons, keeping the stage", () => {
+    const items = createLineItems(database());
+    const made = items.importIssue("github", "me/app", "7", issue({ stage: "review" }));
+    items.setAside(made.id);
+    expect(items.get(made.id)).toMatchObject({ stage: "review", aside: true, abandoned: false });
+    items.resume(made.id, "ready");
+    expect(items.get(made.id)).toMatchObject({ stage: "ready", aside: false });
+    items.abandon(made.id);
+    expect(items.get(made.id)).toMatchObject({ stage: "ready", aside: false, abandoned: true });
+  });
+
+  it("makes an unseeded item for an issue that has none, once", () => {
+    const items = createLineItems(database());
+    const ref = { repo: "me/app", id: "9" };
+    const made = items.ensure("github", ref);
+    expect(made).toMatchObject({ stage: null, aside: false });
+    expect(items.ensure("github", ref).id).toBe(made.id);
   });
 
   it("keeps the content of a local item", () => {

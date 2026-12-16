@@ -5,8 +5,8 @@ import { OPEN_STAGES } from "./board";
 import { adfHash, adfToMarkdown, markdownToAdf } from "./adf";
 import type { Reads } from "./gh";
 import {
-  ASIDE_LABEL, isAbandoned, isAside, isOnBoard, isSizeLabel, LABEL_PREFIX, sizeLabel, sizeOf, stageLabel, stageOf, withClarification,
-  type Blocked, type CloseReason, type Clarification, type HistoryEvent, type IssueData, type SubIssue, type Tracker,
+  ASIDE_LABEL, isOnBoard, isSizeLabel, LABEL_PREFIX, seedOf, sizeLabel, sizeOf, stageLabel, withClarification,
+  type Blocked, type CloseReason, type Clarification, type HistoryEvent, type TrackedIssue, type SubIssue, type Tracker,
 } from "./tracker";
 import type { OpenStage, Size } from "./board";
 
@@ -238,7 +238,7 @@ function toSubIssue(site: string, raw: RawJira): SubIssue {
   };
 }
 
-function toIssue(site: string, raw: RawJira, lookup: (key: string) => RawJira | undefined): IssueData {
+function toIssue(site: string, raw: RawJira, lookup: (key: string) => RawJira | undefined): TrackedIssue {
   const labels = raw.fields.labels ?? [];
   const open = !isDone(raw);
   const reason = closeReasonOf(raw);
@@ -254,10 +254,7 @@ function toIssue(site: string, raw: RawJira, lookup: (key: string) => RawJira | 
     closedAt: open ? null : iso(raw.fields.resolutiondate) || null,
     open,
     closeReason: reason,
-    stage: stageOf(labels, open, notPlanned),
-    onBoard: isOnBoard(labels),
-    aside: isAside(labels, open),
-    abandoned: isAbandoned(labels, open, notPlanned),
+    seed: seedOf(labels, open, notPlanned),
     parent: parent && isOnBoard(parent.fields.labels ?? []) ? parent.key : null,
     waitsOn: open ? waitsOnOf(raw) : [],
     subIssues: (raw.fields.subtasks ?? []).flatMap(({ key }) => {
@@ -395,7 +392,7 @@ export function jiraTracker(
     cache!.lastRead = startedAt;
   }
 
-  async function list(repo: string, state: "open" | "closed", limit: number): Promise<IssueData[]> {
+  async function list(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
     keyOf(repo);
     const site = (lastSite = await client.site());
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -417,12 +414,12 @@ export function jiraTracker(
       .filter((raw) => isDone(raw) === (state === "closed"))
       .map((raw) => toIssue(site, raw, lookup));
     const byTime = state === "open"
-      ? (a: IssueData, b: IssueData) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
-      : (a: IssueData, b: IssueData) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
+      ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
+      : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
     return issues.sort(byTime).slice(0, limit);
   }
 
-  async function view(repo: string, id: string): Promise<IssueData> {
+  async function view(repo: string, id: string): Promise<TrackedIssue> {
     checkKey(repo, id);
     return reads.cached(`${repo}:view:${id}`, async () => {
       const raw = await client.request<RawJira>("GET", `/issue/${encodeURIComponent(id)}`, { query: { fields: FIELDS.join(",") } })
