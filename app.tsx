@@ -26,7 +26,7 @@ import { Input } from "@/components/ui/input";
 import { DesignTab } from "@/components/design-tab";
 import { PANEL, STATS_PATH, StatsPage, ViewSwitch } from "@/components/stats-page";
 import {
-  AbandonButton, ArchiveButton, InboxActions, LinkChip, NeedAction, ResumeButton, SetAsideButton, SizeControl,
+  AbandonButton, ArchiveButton, InboxActions, IssueTitle, LinkChip, NeedAction, ResumeButton, SetAsideButton, SizeControl,
   chipClass, fieldClass, message, type Act,
 } from "@/components/shared";
 import { ThreadBanner } from "@/components/thread-banner";
@@ -180,9 +180,7 @@ function AsideCard({ issue, repo, act }: { issue: AsideIssue; repo: string; act:
   return (
     <li className={cardClass}>
       <p className="line-clamp-2 font-medium">
-        <a href={issue.url} target="_blank" rel="noreferrer" className="hover:underline">
-          <span className="text-muted-foreground">#{issue.id}</span> {issue.title}
-        </a>
+        <IssueTitle url={issue.url} id={issue.id} title={issue.title} />
       </p>
       <p className="text-xs text-muted-foreground">Set aside</p>
       <div className="flex flex-wrap gap-1">
@@ -211,9 +209,7 @@ function ImportCard({ issue, repo, projectId, act }: {
   return (
     <li className={cardClass}>
       <p className="line-clamp-2 font-medium">
-        <a href={issue.url} target="_blank" rel="noreferrer" className="hover:underline">
-          <span className="text-muted-foreground">#{id}</span> {issue.title}
-        </a>
+        <IssueTitle url={issue.url} id={id} title={issue.title} />
       </p>
       <p className="text-xs text-muted-foreground">
         {issue.author} · {age(issue.createdAt, Date.now())}
@@ -544,9 +540,7 @@ function IssueItem({
           </Toggle>
         ) : (
           <p className="min-w-0 flex-1 basis-48 font-medium">
-            <a href={row.url} target="_blank" rel="noreferrer" draggable={false} className="hover:underline">
-              <span className="text-muted-foreground">#{row.id}</span> {row.title}
-            </a>
+            <IssueTitle url={row.url} id={row.id} title={row.title} draggable={false} />
           </p>
         )}
         {row.blocked ? <BlockedBadge blocked={row.blocked} /> : null}

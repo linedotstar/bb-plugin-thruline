@@ -3,7 +3,8 @@
 // and, when it is local, its own title and body. The tables keyed by issue also
 // carry the id of their LineItem (`line_item`), kept filled by triggers.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { Stage } from "./board";
+import type { Size, Stage } from "./board";
+import { markLocal, unmarkLocal } from "./dialect";
 import type { IssueSeed } from "./tracker";
 
 export type LineItemSource = "local" | "github" | "jira";
@@ -18,7 +19,10 @@ export interface LineItemRef {
 export interface LineItem {
   id: string;
   source: LineItemSource;
+  /** The tracker's issue. Absent for a local item, until it is published. */
   ref: LineItemRef | null;
+  /** What the tables keyed by (repo, issue) call the item: its `ref`, or for a local item its internal `L<n>`. */
+  key: LineItemRef | null;
   stage: Stage | null;
   aside: boolean;
   abandoned: boolean;
@@ -27,6 +31,17 @@ export interface LineItem {
   body: string | null;
   /** Whether the stage was taken from the tracker, which happens once. */
   seeded: boolean;
+  createdAt: number;
+  /** A local item's own size, comments and ending. A linked one has them in its tracker. */
+  size: Size | null;
+  closedAt: number | null;
+  closeReason: "completed" | "not planned" | null;
+  /** The id of the issue published for a local item, recorded before the item is moved onto it. */
+  publishedId: string | null;
+}
+
+export interface LocalComment {
+  body: string;
   createdAt: number;
 }
 
@@ -99,6 +114,18 @@ export const LINE_ITEM_MIGRATIONS: string[] = [
   // The triggers of the first version used INSERT OR IGNORE, which an INSERT OR REPLACE of the row they
   // fire on overrides: replacing a row replaced its item, and the stage with it.
   ...ISSUE_TABLES.flatMap((table) => [`DROP TRIGGER ${table}_line_item`, createTrigger(table)]),
+  // Local items: what they keep for themselves, and the numbering of their keys per repository.
+  `ALTER TABLE line_items ADD COLUMN size TEXT`,
+  `ALTER TABLE line_items ADD COLUMN closed_at INTEGER`,
+  `ALTER TABLE line_items ADD COLUMN close_reason TEXT`,
+  `ALTER TABLE line_items ADD COLUMN published_id TEXT`,
+  `CREATE TABLE line_item_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    line_item TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE local_keys (repo TEXT PRIMARY KEY, last INTEGER NOT NULL)`,
 ];
 
 interface Row {
@@ -113,12 +140,17 @@ interface Row {
   body: string | null;
   seeded: number;
   created_at: number;
+  size: Size | null;
+  closed_at: number | null;
+  close_reason: "completed" | "not planned" | null;
+  published_id: string | null;
 }
 
 const toItem = (row: Row): LineItem => ({
   id: row.id,
   source: row.source,
-  ref: row.repo !== null && row.issue !== null ? { repo: row.repo, id: row.issue } : null,
+  ref: row.source !== "local" && row.repo !== null && row.issue !== null ? { repo: row.repo, id: row.issue } : null,
+  key: row.repo !== null && row.issue !== null ? { repo: row.repo, id: row.issue } : null,
   stage: row.stage,
   aside: row.aside === 1,
   abandoned: row.abandoned === 1,
@@ -126,6 +158,10 @@ const toItem = (row: Row): LineItem => ({
   body: row.body,
   seeded: row.seeded === 1,
   createdAt: row.created_at,
+  size: row.size,
+  closedAt: row.closed_at,
+  closeReason: row.close_reason,
+  publishedId: row.published_id,
 });
 
 export function createLineItems(db: Database, now: () => number = Date.now) {
@@ -172,12 +208,103 @@ export function createLineItems(db: Database, now: () => number = Date.now) {
     return get(found.id)!;
   }
 
-  /** An item with no tracker, which keeps its own title and body. */
-  function createLocal(title: string, body: string): LineItem {
+  /**
+   * An item with no tracker, which keeps its own title and body. Its key, `L<n>`, is only the
+   * internal one of the tables keyed by (repo, issue): it is no reference to a tracker's issue.
+   */
+  function createLocal(repo: string, title: string, body: string): LineItem {
     const id = newId();
-    db.prepare(
-      "INSERT INTO line_items (id, source, stage, title, body, seeded, created_at) VALUES (?, 'local', 'talking', ?, ?, 1, ?)",
-    ).run(id, title, body, now());
+    const issue = db.transaction(() => {
+      db.prepare("INSERT INTO local_keys (repo, last) VALUES (?, 1) ON CONFLICT(repo) DO UPDATE SET last = last + 1").run(repo);
+      const { last } = db.prepare("SELECT last FROM local_keys WHERE repo = ?").get(repo) as { last: number };
+      const key = `L${last}`;
+      db.prepare(
+        "INSERT INTO line_items (id, source, repo, issue, stage, title, body, seeded, created_at) VALUES (?, 'local', ?, ?, 'talking', ?, ?, 1, ?)",
+      ).run(id, repo, key, title, body, now());
+      return key;
+    })();
+    markLocal(repo, issue);
+    return get(id)!;
+  }
+
+  /** The local items of a repository, oldest first. */
+  function locals(repo: string): LineItem[] {
+    return (db.prepare("SELECT * FROM line_items WHERE source = 'local' AND repo = ? ORDER BY created_at, rowid").all(repo) as Row[])
+      .map(toItem);
+  }
+
+  /** Tells `dialectFor` which keys are local, as the database says. */
+  function loadLocals(): void {
+    for (const { repo, issue } of db.prepare("SELECT repo, issue FROM line_items WHERE source = 'local' AND repo IS NOT NULL").all() as Array<{ repo: string; issue: string }>) {
+      markLocal(repo, issue);
+    }
+  }
+
+  const localOnly = (id: string): LineItem => {
+    const item = get(id);
+    if (item?.source !== "local") throw new Error("Only a local item keeps its own content.");
+    return item;
+  };
+
+  function setBody(id: string, body: string): void {
+    localOnly(id);
+    db.prepare("UPDATE line_items SET body = ? WHERE id = ?").run(body, id);
+  }
+
+  function setTitle(id: string, title: string): void {
+    localOnly(id);
+    db.prepare("UPDATE line_items SET title = ? WHERE id = ?").run(title, id);
+  }
+
+  function setSize(id: string, size: Size): void {
+    localOnly(id);
+    db.prepare("UPDATE line_items SET size = ? WHERE id = ?").run(size, id);
+  }
+
+  function addComment(id: string, body: string): void {
+    localOnly(id);
+    db.prepare("INSERT INTO line_item_comments (line_item, body, created_at) VALUES (?, ?, ?)").run(id, body, now());
+  }
+
+  function comments(id: string): LocalComment[] {
+    return (db.prepare("SELECT body, created_at FROM line_item_comments WHERE line_item = ? ORDER BY id").all(id) as Array<{ body: string; created_at: number }>)
+      .map((row) => ({ body: row.body, createdAt: row.created_at }));
+  }
+
+  /** Ends a local item: it is done, and closed with the reason. */
+  function closeLocal(id: string, reason: "completed" | "not planned"): void {
+    localOnly(id);
+    db.prepare("UPDATE line_items SET closed_at = COALESCE(closed_at, ?), close_reason = ? WHERE id = ?").run(now(), reason, id);
+  }
+
+  /** The id of the issue published for the item, written down before anything else moves. */
+  function recordPublished(id: string, issueId: string): void {
+    localOnly(id);
+    db.prepare("UPDATE line_items SET published_id = ? WHERE id = ?").run(issueId, id);
+  }
+
+  /**
+   * Moves a local item onto the issue made for it, in one transaction: the item takes the
+   * reference and the source, and every table keyed by issue follows from its local key to the
+   * new id. It keeps its own id, and what it kept for itself is dropped, as the tracker has it now.
+   */
+  function relink(id: string, source: Exclude<LineItemSource, "local">, issueId: string): LineItem {
+    const item = localOnly(id);
+    const { repo, id: key } = item.key!;
+    db.transaction(() => {
+      for (const table of ISSUE_TABLES) {
+        db.prepare(`UPDATE ${table} SET issue = ? WHERE repo = ? AND issue = ?`).run(issueId, repo, key);
+      }
+      for (const table of PARENT_TABLES) {
+        db.prepare(`UPDATE ${table} SET parent = ? WHERE repo = ? AND parent = ?`).run(issueId, repo, key);
+      }
+      db.prepare(
+        `UPDATE line_items SET source = ?, issue = ?, published_id = NULL, title = NULL, body = NULL, size = NULL,
+           closed_at = NULL, close_reason = NULL WHERE id = ?`,
+      ).run(source, issueId, id);
+      db.prepare("DELETE FROM line_item_comments WHERE line_item = ?").run(id);
+    })();
+    unmarkLocal(repo, key);
     return get(id)!;
   }
 
@@ -204,5 +331,8 @@ export function createLineItems(db: Database, now: () => number = Date.now) {
     return byRef(ref) ?? importIssue(source, ref.repo, ref.id, { stage: null, aside: false, abandoned: false });
   }
 
-  return { get, byRef, importIssue, createLocal, setStage, setAside, resume, abandon, ensure };
+  return {
+    get, byRef, importIssue, createLocal, locals, loadLocals, setBody, setTitle, setSize, addComment, comments, closeLocal,
+    recordPublished, relink, setStage, setAside, resume, abandon, ensure,
+  };
 }

@@ -2,7 +2,7 @@
 // pull request closes is the tracker's to say.
 import { z } from "zod";
 import type { Reads, RunGh } from "./gh";
-import { dialectFor } from "./dialect";
+import { dialectFor, localDialect } from "./dialect";
 
 export interface PullRequest {
   number: number;
@@ -516,7 +516,10 @@ export function githubCodeHost(
       const dialect = dialectFor(repo);
       // GitHub's own closing references never name a Jira issue, so its pull requests say which one in the body.
       const issues = dialect.kind === "github"
-        ? raw.closingIssuesReferences.flatMap((reference) => dialect.referencedIssue(repo, reference) ?? [])
+        ? [
+          ...raw.closingIssuesReferences.flatMap((reference) => dialect.referencedIssue(repo, reference) ?? []),
+          ...localDialect.issuesClosedBy(repo, raw.body ?? null),
+        ]
         : dialect.issuesClosedBy(repo, raw.body ?? null);
       for (const issue of issues) {
         if (found.has(issue)) continue;

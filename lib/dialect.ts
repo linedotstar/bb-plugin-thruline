@@ -11,7 +11,8 @@ export interface IssueRef {
 export type TrackerKind = "github" | "jira";
 
 export interface Dialect {
-  kind: TrackerKind;
+  /** "local" is an item that has no tracker. */
+  kind: TrackerKind | "local";
   /** What people call the tracker. */
   name: string;
   /** Whether the text is an ID as the tracker writes it, such as "12". */
@@ -73,6 +74,7 @@ export const githubDialect: Dialect = {
     for (const [, short, url, number] of (body ?? "").matchAll(CLOSING)) {
       if (sameRepo(repo, short ?? url ?? repo)) ids.add(String(Number(number)));
     }
+    for (const id of localIssuesIn(body)) ids.add(id);
     return [...ids];
   },
   referencedIssue: (repo, reference) =>
@@ -116,6 +118,7 @@ export const jiraDialect: Dialect = {
   issuesClosedBy(_repo, body) {
     const ids = new Set<string>();
     for (const [, key] of (body ?? "").matchAll(RESOLVES)) ids.add(key!.toUpperCase());
+    for (const id of localIssuesIn(body)) ids.add(id);
     return [...ids];
   },
   // GitHub's closing references never name a Jira issue.
@@ -123,6 +126,49 @@ export const jiraDialect: Dialect = {
 };
 
 const DIALECTS: Record<TrackerKind, Dialect> = { github: githubDialect, jira: jiraDialect };
+
+// Local items. They have no tracker, so nothing is written to one and no link or URL is made for
+// them. Their key `L<n>` is the internal one of the tables keyed by (repo, issue).
+
+const LOCAL_KEY = /^L[1-9]\d*$/;
+// A line of its own, which says which local item a pull request is for, as a closing keyword does for a ticket.
+const LOCAL_MARK = /^[ \t]*Thruline item:[ \t]+(L[1-9]\d*)[ \t]*\.?[ \t\r]*$/gm;
+
+/** The local items a text names with the line a pull request carries for them. */
+function localIssuesIn(body: string | null): string[] {
+  return [...new Set([...(body ?? "").matchAll(LOCAL_MARK)].map((found) => found[1]!))];
+}
+
+export const localDialect: Dialect = {
+  kind: "local",
+  name: "Thruline",
+  isId: (value) => LOCAL_KEY.test(value),
+  parseId(value) {
+    const id = value.trim().replace(/^#/, "").toUpperCase();
+    return LOCAL_KEY.test(id) ? id : null;
+  },
+  compareIds: (a, b) => a.localeCompare(b, "en", { numeric: true }),
+  display: (id) => id,
+  qualified: (repo, id) => `local item ${id} of ${repo}`,
+  subIssues: "sub-items",
+  unlinkedCreateCommand: "bb thruline new",
+  viewCommand: ({ repo, id }) => `bb thruline issue show ${id} --repo ${repo}`,
+  readCommand: ({ repo, id }) => `bb thruline issue show ${id} --repo ${repo} --comments`,
+  editCommand: ({ repo, id }) => `bb thruline issue edit ${id} --repo ${repo} --body-stdin`,
+  splitInstructions: () => "A local item is not split into sub-issues: if it needs more than one pull request, tell the user here.",
+  closingKeyword: (id) => `Thruline item: ${id}`,
+  issuesClosedBy: (_repo, body) => localIssuesIn(body),
+  // GitHub's closing references never name a local item.
+  referencedIssue: () => null,
+};
+
+const localKeys = new Set<string>();
+const localKey = (repo: string, id: string) => `${repo.toLowerCase()}#${id}`;
+
+/** Records that the issue is a local item, as its LineItem's source says. */
+export const markLocal = (repo: string, id: string): void => void localKeys.add(localKey(repo, id));
+export const unmarkLocal = (repo: string, id: string): void => void localKeys.delete(localKey(repo, id));
+export const isLocal = (repo: string, id: string): boolean => localKeys.has(localKey(repo, id));
 
 // Which tracker a repository's issues are in. A repository with no binding uses GitHub.
 
@@ -138,7 +184,9 @@ export function bindRepo(repo: string, kind: TrackerKind): void {
 
 export const kindFor = (repo: string): TrackerKind => bound.get(key(repo)) ?? "github";
 
-export const dialectFor = (repo: string): Dialect => DIALECTS[kindFor(repo)];
+/** How the repository's tracker speaks of its issues, or how a local item of it is spoken of when `id` is one. */
+export const dialectFor = (repo: string, id?: string): Dialect =>
+  id !== undefined && isLocal(repo, id) ? localDialect : DIALECTS[kindFor(repo)];
 
 /**
  * Whether the text can be an issue ID of some tracker. It is not the check of a
@@ -148,4 +196,5 @@ export const dialectFor = (repo: string): Dialect => DIALECTS[kindFor(repo)];
 export const isIssueId = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value) && !/^0\d/.test(value);
 
 /** An ID in text for people when there is no repository to ask: "#12", "PROJ-12". */
-export const issueLabel = (id: string): string => (/^\d+$/.test(id) ? githubDialect.display(id) : id);
+export const issueLabel = (id: string): string =>
+  /^\d+$/.test(id) ? githubDialect.display(id) : LOCAL_KEY.test(id) ? localDialect.display(id) : id;
