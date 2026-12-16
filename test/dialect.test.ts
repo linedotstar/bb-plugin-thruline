@@ -59,7 +59,15 @@ describe("the Jira dialect", () => {
 
   it("closes with a Resolves line", () => {
     expect(jiraDialect.closingKeyword("PROJ-1")).toBe("Resolves PROJ-1");
-    expect(jiraDialect.issuesClosedBy("me/app", "Intro\nresolves proj-1, RESOLVES: ab-22\nCloses #5\nResolves PROJ-1")).toEqual(["PROJ-1", "AB-22"]);
+    expect(jiraDialect.issuesClosedBy("me/app", "Intro\nresolves proj-1\r\n  RESOLVES: ab-22.\nCloses #5\nResolves PROJ-1")).toEqual(["PROJ-1", "AB-22"]);
+    // Prose, quotations and lists that only mention an issue close nothing.
+    for (const body of [
+      "This change resolves PROJ-12's bug",
+      "> Resolves PROJ-12",
+      "- Resolves PROJ-12",
+      "We said: Resolves PROJ-12 and more",
+      "Resolves PROJ-12, PROJ-13",
+    ]) expect(jiraDialect.issuesClosedBy("me/app", body)).toEqual([]);
     expect(jiraDialect.issuesClosedBy("me/app", null)).toEqual([]);
     expect(jiraDialect.referencedIssue("me/app", { number: 3, url: "https://github.com/me/app/issues/3" })).toBeNull();
   });

@@ -82,7 +82,8 @@ export const githubDialect: Dialect = {
 };
 
 const JIRA_KEY = /^([A-Z][A-Z0-9_]+)-([1-9]\d*)$/;
-const RESOLVES = /\bresolves:?\s+([A-Z][A-Z0-9_]+-\d+)/gi;
+// A line of its own, so that prose or a quotation that mentions an issue does not close it.
+const RESOLVES = /^[ \t]*resolves:?[ \t]+([A-Z][A-Z0-9_]+-\d+)[ \t]*\.?[ \t\r]*$/gim;
 
 /** A Jira project key as it is written: upper case, two to ten characters. */
 export const PROJECT_KEY = /^[A-Z][A-Z0-9_]{1,9}$/;
