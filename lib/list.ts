@@ -63,6 +63,8 @@ export interface IssueRow {
   units?: RowUnit[];
   /** A Done row of an issue closed as not planned. */
   notPlanned?: boolean;
+  /** Closed in its tracker while Thruline still has it open. */
+  drifted?: boolean;
   /** A Done row with threads the Archive button would archive. */
   archivable?: boolean;
   /** Why something of a closed issue is left. */
@@ -76,15 +78,16 @@ interface CardData extends Omit<Subtask, "name"> {
   subtasks?: Subtask[];
   units?: RowUnit[];
   notPlanned?: boolean;
+  drifted?: boolean;
   archivable?: boolean;
   note?: string | null;
 }
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
 export function rowOf(card: CardData): IssueRow {
-  const { title, url, projects = [], subtasks = [], units, notPlanned, archivable, note, ...work } = card;
+  const { title, url, projects = [], subtasks = [], units, notPlanned, drifted, archivable, note, ...work } = card;
   const { id, stage, approved, waiting, threads, blocker, asking, blocked } = work;
-  const row = { id, title, url, stage, approved, waiting, asking, blocked, projects, units, notPlanned, archivable, note };
+  const row = { id, title, url, stage, approved, waiting, asking, blocked, projects, units, notPlanned, drifted, archivable, note };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };

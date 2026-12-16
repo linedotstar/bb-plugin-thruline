@@ -513,6 +513,23 @@ describe("Done rows", () => {
     expect(w.archivedIds()).toEqual(["build"]);
   });
 
+  it("marks an issue closed in its tracker while Thruline still has it open", async () => {
+    const w = world();
+    w.add("build", "1");
+    expect(await w.card()).toMatchObject({ stage: "building", drifted: false });
+    w.close();
+    expect(await w.card()).toMatchObject({ stage: "building", drifted: true });
+  });
+
+  it("marks an issue closed as not planned while Thruline has it open", async () => {
+    const w = world();
+    w.add("design", "1", {}, "design");
+    // Read while open, so Thruline has the item and its stage.
+    await w.cards();
+    w.close(1, "NOT_PLANNED");
+    expect(await w.card()).toMatchObject({ id: "1", stage: "done", notPlanned: true, drifted: true });
+  });
+
   it("refuses to archive an open issue's threads", async () => {
     const w = world();
     w.add("build", "1");

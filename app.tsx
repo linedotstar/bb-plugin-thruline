@@ -544,6 +544,14 @@ function IssueItem({
           </p>
         )}
         {row.blocked ? <BlockedBadge blocked={row.blocked} /> : null}
+        {row.drifted ? (
+          <span
+            className="rounded-full border border-destructive bg-destructive/10 px-2 py-0.5 text-xs text-destructive"
+            title="Closed in its tracker, but still open in Thruline"
+          >
+            closed
+          </span>
+        ) : null}
         {/* A split issue has no size of its own, so there is none to find. */}
         {row.stage === "ready" ? sizeOf(row.id) : null}
         {also?.length ? <span className="text-xs text-muted-foreground">also in {also.join(", ")}</span> : null}

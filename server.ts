@@ -121,6 +121,8 @@ const card = z.object({
   units: z.array(unit),
   // A Done row of an issue closed as not planned, listed while it can be archived.
   notPlanned: z.boolean(),
+  // Closed in its tracker while Thruline still has it open (drift). Its stage is unchanged.
+  drifted: z.boolean(),
   // A Done row with threads the Archive button would archive.
   archivable: z.boolean(),
   // Why something of a closed issue is left.
@@ -977,6 +979,8 @@ export function createThruline(
           asking, blocked, projects: githubProjects.byIssue[id] ?? [], subIssueCount: issue.subIssues.length, subtasks,
           units: unitsOfIssue(project.repo, issue),
           notPlanned, archivable, note,
+          // By Thruline's own stage, not the shown one: a not-planned close is shown as done. A local item has no tracker to drift from, and closing it sets it done.
+          drifted: !issue.open && issue.stage !== null && issue.stage !== "done" && !isLocal(project.repo, id),
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
@@ -1109,7 +1113,7 @@ export function createThruline(
             id, title, url, stage: "done", threads: [], pr: null, handled: false, reviewPassed: false, blocker: null,
             approved: false, waiting: null, asking: null, blocked: null, projects: [],
             subIssueCount: issue.subIssues.length, subtasks: [], units: unitsOfIssue(repo, issue),
-            notPlanned: false, archivable: false, note: null,
+            notPlanned: false, drifted: false, archivable: false, note: null,
           };
         }
       }
