@@ -1,11 +1,13 @@
-// Setting an issue aside, resuming it and abandoning it. GitHub's label says that
-// an issue is set aside; the table only records the stage it was in and the
-// threads that were stopped, so that resuming can put both back.
+// Setting an issue aside, resuming it and abandoning it. The issue's LineItem says
+// that it is set aside; the table only records the stage it was in and the
+// threads that were stopped, so that resuming can put both back. The tracker is
+// written afterwards as a mirror, and a failure there changes nothing here.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { issueLabel } from "./dialect";
 import type { OpenStage } from "./board";
 import { busy, type UnitThread } from "./cleanup";
 import type { githubCodeHost } from "./codehost";
+import type { createLineItems } from "./line-items";
 import type { createQueue } from "./queue";
 import { resumedMessage, resumedReviewMessage } from "./roles";
 import type { IssueData, TrackerFor } from "./tracker";
@@ -24,6 +26,7 @@ interface AsideDeps {
   bb: BbPluginApi;
   db: ReturnType<BbPluginApi["storage"]["database"]>;
   trackerFor: TrackerFor;
+  items: ReturnType<typeof createLineItems>;
   codeHost: ReturnType<typeof githubCodeHost>;
   /** Archives a closed issue's threads, as the Archive button does. Runs inside the card's chain. */
   cleanUp(repo: string, id: string): Promise<void>;
@@ -43,7 +46,7 @@ export const asideError = (id: string): Error => new Error(`${issueLabel(id)} is
 const wasApproved = (row: AsideRow | undefined): boolean => row?.stage === "building" || row?.stage === "review";
 
 export function createAside({
-  bb, db, trackerFor, codeHost, cleanUp, queue, changed, serial, unitThreads, queueMessage, flush, forgetError,
+  bb, db, trackerFor, items, codeHost, cleanUp, queue, changed, serial, unitThreads, queueMessage, flush, forgetError,
 }: AsideDeps) {
   const rowOf = (repo: string, id: string) =>
     db.prepare("SELECT * FROM aside WHERE repo = ? AND issue = ?").get(repo, id) as AsideRow | undefined;
@@ -68,12 +71,9 @@ export function createAside({
     return paused(repo, issue.parent === null ? issue : await trackerFor(repo).view(repo, issue.parent));
   }
 
-  /**
-   * Whether an issue read a while ago has been set aside since. GitHub is only
-   * asked about one that Thruline has set aside before.
-   */
-  async function setAsideSince(repo: string, issue: IssueData): Promise<boolean> {
-    return issue.aside || (rowOf(repo, issue.id) !== undefined && (await trackerFor(repo).view(repo, issue.id)).aside);
+  /** Whether an issue read a while ago has been set aside since, which only Thruline does. */
+  function setAsideSince(repo: string, issue: IssueData): boolean {
+    return issue.aside || (items.byRef({ repo, id: issue.id })?.aside ?? false);
   }
 
   /** Nothing that waited through the pause counts as stalled because of it. */
@@ -187,13 +187,8 @@ export function createAside({
       const from = stage === "ready" && wasApproved(before) ? before!.stage : stage;
       const earlier = before ? (JSON.parse(before.stopped) as string[]) : [];
       save(repo, id, from, earlier);
-      try {
-        await trackerFor(repo).setAside(repo, id);
-      } catch (error) {
-        if (before) save(repo, id, before.stage, earlier);
-        else remove(repo, id);
-        throw error;
-      }
+      // The item is written before the tracker, which is only told, so this cannot fail half way.
+      await trackerFor(repo).setAside(repo, id);
       queue.unapprove(repo, id);
       forgetError(repo, id);
       changed();
@@ -209,8 +204,8 @@ export function createAside({
 
   /**
    * Ends an issue: sets it aside, closes its Thruline pull requests, then it and
-   * its open sub-issues as not planned, and archives its threads. A step that
-   * fails leaves it set aside, to be abandoned again.
+   * its open sub-issues as not planned, and archives its threads. Closing the
+   * pull requests can fail, which leaves it set aside, to be abandoned again.
    */
   const abandon = (repo: string, id: string): Promise<{ failed: string[] }> =>
     // In the card's chain throughout, so that nothing resumes it between two steps.

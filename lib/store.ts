@@ -5,7 +5,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { pullRequestSchema, type githubCodeHost, type PullRequest } from "./codehost";
 import type { RunGh } from "./gh";
-import { issueDataSchema, issueProjectsSchema, type IssueData, type IssueProjects, type Tracker } from "./tracker";
+import { issueDataSchema, issueProjectsSchema, type IssueData, type IssueProjects, type OwnedTracker } from "./tracker";
 
 export const POLL_MS = 15_000;
 export const MAX_POLL_MS = 5 * 60_000;
@@ -112,7 +112,7 @@ function parse(body: string): Snapshot | null {
 }
 
 export function createStore(
-  trackerFor: (repo: string) => Pick<Tracker, "list" | "projects" | "refresh">,
+  trackerFor: (repo: string) => Pick<OwnedTracker, "list" | "projects" | "refresh">,
   codeHost: Pick<ReturnType<typeof githubCodeHost>, "pullRequests" | "refresh">,
   db: Database,
 ) {

@@ -129,6 +129,8 @@ describe("a Jira issue through its pull request", () => {
     expect(await w.card()).toMatchObject({
       blocker: "Merged, but not closed: Jira has no transition to a Done status for PROJ-1 from its current status. Close it in Jira.",
     });
+    // The ticket could not be closed, but the issue is done: the state is Thruline's.
+    expect((await w.card())?.stage).toBe("done");
     const reads = () => w.fake.requests.filter((r) => r.url.pathname.endsWith("/transitions")).length;
     const before = reads();
     await w.check();

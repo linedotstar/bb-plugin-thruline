@@ -77,14 +77,14 @@ describe("reading issues", () => {
     expect(open.map((i) => i.id)).toEqual(["PROJ-1", "PROJ-7", "PROJ-6"]);
     expect(open.find((i) => i.id === "PROJ-1")).toMatchObject({
       url: `${SITE}/browse/PROJ-1`, author: "Ann", createdAt: "2026-01-02T10:00:00.000Z", closedAt: null, open: true,
-      closeReason: null, stage: "review", onBoard: true, aside: false, abandoned: false, size: "M", parent: null,
-      waitsOn: [], subIssues: [],
+      closeReason: null, seed: { stage: "review", onBoard: true, aside: false, abandoned: false }, size: "M",
+      parent: null, waitsOn: [], subIssues: [],
     });
-    expect(open.find((i) => i.id === "PROJ-6")).toMatchObject({ aside: true, stage: null, onBoard: true });
-    expect(open.find((i) => i.id === "PROJ-7")).toMatchObject({ onBoard: false, stage: null });
+    expect(open.find((i) => i.id === "PROJ-6")).toMatchObject({ seed: { aside: true, stage: null, onBoard: true } });
+    expect(open.find((i) => i.id === "PROJ-7")).toMatchObject({ seed: { onBoard: false, stage: null } });
 
     const closed = await tracker.list("me/app", "closed", 50);
-    expect(closed.map((i) => [i.id, i.closeReason, i.stage, i.abandoned, i.open])).toEqual([
+    expect(closed.map((i) => [i.id, i.closeReason, i.seed.stage, i.seed.abandoned, i.open])).toEqual([
       ["PROJ-5", "completed", null, false, false],
       ["PROJ-4", "duplicate", null, false, false],
       ["PROJ-3", "not_planned", null, true, false],

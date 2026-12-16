@@ -209,6 +209,15 @@ function world(stage = "ready", count = 1) {
   const card = async () => (await cards())[0];
   const stageNow = (number = 1) =>
     issues[number - 1]!.labels.find((label) => label.startsWith("thruline:"))!.replace("thruline:", "");
+  /** Moves a card as Thruline does. Its labels are only a mirror, so changing them changes nothing. */
+  const move = (stage: string, number = 1) => {
+    issues[number - 1]!.labels = [`thruline:${stage}`];
+    const db = bb.storage.database();
+    db.prepare("INSERT OR IGNORE INTO line_items (id, source, repo, issue, created_at) VALUES (?, 'github', 'me/app', ?, 0)")
+      .run(`li_test${number}`, String(number));
+    db.prepare("UPDATE line_items SET stage = ?, aside = 0, abandoned = 0, seeded = 1 WHERE repo = 'me/app' AND issue = ?")
+      .run(stage, String(number));
+  };
   const reorder = (number: number, target: number) =>
     harness.behavior.callRpc("reorder", { repo: "me/app", id: String(number), target: String(target) });
   /** The issues whose Leads were started, in order. */
@@ -240,7 +249,7 @@ function world(stage = "ready", count = 1) {
   const sentTo = (threadId: string) => sent.filter((m) => m.threadId === threadId).map((m) => m.text);
   return {
     bb, harness, sdk, metadata, runGh, poll, issue, pr, prFor, gh, bbState, threads, spawns, sent, sentTo, approve, approveOnly, check, card,
-    queued, stops, unstoppable, environments, addEnvironment, stageNow, comments, permissions, posted, submit, push, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
+    queued, stops, unstoppable, environments, addEnvironment, stageNow, move, comments, permissions, posted, submit, push, verdict, reviews, spawned, threadOf, cli, lastThread, settle, round, issues, cards, reorder, started,
   };
 }
 
@@ -313,7 +322,7 @@ describe("approve design", () => {
     const w = world();
     await w.approve();
     w.bb.storage.database().exec("DELETE FROM leads; DELETE FROM builds; DELETE FROM threads");
-    w.issue.labels = ["thruline:ready"];
+    w.move("ready");
     expect(await w.approve()).toEqual({ threadId: "thr_1" });
     expect(w.spawns).toHaveLength(2);
   });
@@ -322,7 +331,7 @@ describe("approve design", () => {
     const w = world();
     await w.approve();
     w.bb.storage.database().exec("DELETE FROM leads; DELETE FROM builds");
-    w.issue.labels = ["thruline:ready"];
+    w.move("ready");
     expect(await w.approve()).toEqual({ threadId: "thr_1" });
     expect(w.spawns).toHaveLength(2);
   });
@@ -331,7 +340,7 @@ describe("approve design", () => {
     const w = world();
     await w.approve();
     for (const i of [1, 2]) w.threads[i] = { ...w.threads[i]!, archivedAt: Date.now() };
-    w.issue.labels = ["thruline:ready"];
+    w.move("ready");
     expect(await w.approve()).toEqual({ threadId: "thr_3" });
     expect((await w.cli("thr_3", "start", "1")).exitCode).toBe(0);
     expect(w.spawned("build")).toHaveLength(2);
@@ -449,7 +458,7 @@ describe("ready command", () => {
     expect((await run()).exitCode).toBe(0);
     expect(w.stageNow()).toBe("ready");
     expect((await run()).exitCode).toBe(0);
-    w.issue.labels = ["thruline:building"];
+    w.move("building");
     expect((await run()).stderr).toContain("not in Talking");
     expect(w.stageNow()).toBe("building");
   });
@@ -600,7 +609,7 @@ describe("review before the pull request", () => {
   it("leaves a card moved back by hand in Building", async () => {
     const w = await building();
     await w.round(1, "pass");
-    w.issues[0]!.labels = ["thruline:building"];
+    w.move("building");
     await w.check();
     expect(w.stageNow()).toBe("building");
   });
@@ -627,7 +636,7 @@ describe("review before the pull request", () => {
     const w = await building();
     expect((await w.submit(1, 1, "thr_1")).stderr).toContain("not the Build thread");
     expect((await w.cli("thr_2", "submit", "1", "--commit", "1111111")).stderr).toContain("full commit id");
-    w.issue.labels = ["thruline:talking"];
+    w.move("talking");
     expect((await w.submit(1)).stderr).toContain("not in Building");
     expect(w.reviews()).toHaveLength(0);
   });
@@ -815,7 +824,7 @@ describe("conflicts and failing checks", () => {
 
   it("holds them outside Building and Your review", async () => {
     const w = await opened();
-    w.issue.labels = ["thruline:talking"];
+    w.move("talking");
     w.pr.mergeable = "CONFLICTING";
     await w.check();
     expect(trouble(w)).toEqual([]);
@@ -857,7 +866,7 @@ describe("conflicts and failing checks", () => {
     await w.check();
     await failingHead(w, 2);
     await failingHead(w, 3);
-    w.issue.labels = ["thruline:ready"];
+    w.move("ready");
     await w.approve();
     await w.check();
     expect(trouble(w)).toHaveLength(3);
@@ -1124,7 +1133,7 @@ describe("reviews and comments", () => {
 
   it("goes on once the work is approved again", async () => {
     const w = await botLoop();
-    w.issue.labels = ["thruline:ready"];
+    w.move("ready");
     await w.approve();
     await w.check();
     expect(messages(w)).toHaveLength(3);
@@ -1207,7 +1216,7 @@ describe("priority", () => {
     w.issues[0]!.labels = [];
     expect(await order(w)).toEqual(["2", "3"]);
     // #1 is older but joins the list last.
-    w.issues[0]!.labels = ["thruline:talking"];
+    w.move("talking");
     expect(await order(w)).toEqual(["2", "3", "1"]);
     await w.reorder(1, 2);
     expect(await order(w)).toEqual(["1", "2", "3"]);
@@ -1319,23 +1328,24 @@ describe("starting approved work", () => {
     w.bbState.spawnFails = true;
     await expect(w.approve()).rejects.toThrow("no such provider");
     w.bbState.spawnFails = false;
-    w.issues[0]!.labels = ["thruline:talking"];
+    w.move("talking");
     await w.check();
-    w.issues[0]!.labels = ["thruline:ready"];
+    w.move("ready");
     await w.check();
     expect(w.spawns).toEqual([]);
     expect(await w.card()).toMatchObject({ approved: false, blocker: null });
   });
 
-  it("tells an attached Build thread once when moving its card fails", async () => {
+  it("tells an attached Build thread once, though its card could not be labelled", async () => {
     const w = world();
     await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
     await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "1", role: "build" });
     w.gh.editsFail = true;
-    await expect(w.approve()).rejects.toThrow("cannot edit");
+    // The label only mirrors the stage, so the approval goes through.
+    await w.approve();
     w.gh.editsFail = false;
     await w.check();
-    expect(w.stageNow()).toBe("building");
+    expect((await w.card()).stage).toBe("building");
     expect(w.sent.filter((m) => m.text.includes("The design is approved."))).toHaveLength(1);
   });
 });
@@ -1442,7 +1452,7 @@ describe("subtasks", () => {
     const first = w.lead();
     w.threads.splice(w.threads.findIndex((t) => t.id === first), 1);
     expect((await w.card()).blocker).toBe("Lead thread is gone");
-    w.issue.labels = ["thruline:ready"];
+    w.move("ready");
     await w.approve();
     expect(w.lead()).not.toBe(first);
     expect((await w.cli(w.lead(), "start", "2")).exitCode).toBe(0);
@@ -1451,7 +1461,7 @@ describe("subtasks", () => {
 
   it("never approves a sub-issue as an issue of its own", async () => {
     const w = await split();
-    w.issues[1]!.labels = ["thruline:ready"];
+    w.move("ready", 2);
     await expect(w.approve(2)).rejects.toThrow("sub-issue of #1");
   });
 
@@ -2077,7 +2087,7 @@ describe("thread metadata from before IDs were text", () => {
     await w.approve();
     w.bb.storage.database().exec("DELETE FROM leads; DELETE FROM builds; DELETE FROM threads");
     for (const data of w.metadata.values()) data.issue = Number(data.issue);
-    w.issue.labels = ["thruline:ready"];
+    w.move("ready");
     expect(await w.approve()).toEqual({ threadId: "thr_1" });
     expect(w.spawns).toHaveLength(2);
   });
@@ -2186,14 +2196,16 @@ describe("importing an issue written outside Thruline", () => {
     expect(w.spawns).toHaveLength(1);
   });
 
-  it("does not start a second thread when the stage could not be set", async () => {
+  it("does not start a second thread when the stage could not be mirrored", async () => {
     const w = outside();
     w.gh.editsFail = true;
-    await expect(call(w, "design")).rejects.toThrow("cannot edit");
+    // The stage is Thruline's, so the label failing does not undo the import.
+    await call(w, "design");
+    expect(w.issues[0]!.labels).toEqual([]);
     w.gh.editsFail = false;
     await call(w, "design");
     expect(w.spawns).toHaveLength(1);
-    expect(w.issues[0]!.labels).toEqual(["thruline:talking"]);
+    expect((await w.card()).stage).toBe("talking");
   });
 
   it("adopts a Design thread started but not recorded before a restart", async () => {
@@ -2311,6 +2323,7 @@ describe("from an issue's threads", () => {
   it("shows an issue closed too long ago to be listed as done", async () => {
     const w = world();
     await attach(w);
+    w.move("done");
     w.issue.state = "CLOSED";
     w.issue.stateReason = "COMPLETED";
     // The fake lists in this order, and only the first thirty closed ones are read.
@@ -2594,35 +2607,39 @@ describe("setting aside and resuming", () => {
     expect(w.stageNow()).toBe("aside");
   });
 
-  it("leaves the stage as it was when the label cannot be written", async () => {
+  it("sets it aside though the label cannot be written", async () => {
     const w = await reviewing();
     w.gh.editsFail = true;
-    await expect(setAside(w)).rejects.toThrow("cannot edit");
+    await setAside(w);
+    expect((await board(w)).aside).toMatchObject([{ id: "1" }]);
+    expect(w.stops).not.toEqual([]);
     expect(w.stageNow()).toBe("building");
-    expect(w.stops).toEqual([]);
   });
 
-  it("resumes an issue labelled by hand into Talking, and lets a stage label win", async () => {
+  it("resumes an aside issue, and ignores a label put on it by hand", async () => {
     const w = world("talking");
+    expect((await w.cards())[0]).toMatchObject({ stage: "talking" });
     w.issue.labels = ["thruline:aside", "thruline:ready"];
-    expect((await w.cards())[0]).toMatchObject({ stage: "ready" });
-    w.issue.labels = ["thruline:aside"];
+    expect((await w.cards())[0]).toMatchObject({ stage: "talking" });
+    expect((await board(w)).aside).toEqual([]);
+    await setAside(w);
     expect((await board(w)).aside).toHaveLength(1);
     await resume(w);
     expect(w.stageNow()).toBe("talking");
+    expect((await w.cards())[0]).toMatchObject({ stage: "talking" });
   });
 
-  it("is Done when it is closed on GitHub", async () => {
+  it("is not Done when it is closed outside Thruline, which is only drift", async () => {
     const w = world();
     await setAside(w);
     w.issue.state = "CLOSED";
     w.issue.stateReason = "COMPLETED";
     const listed = await board(w);
     expect(listed.aside).toEqual([]);
-    expect(listed.cards).toMatchObject([{ id: "1", stage: "done" }]);
+    expect(listed.cards).toEqual([]);
   });
 
-  it("sends an abandoned issue nothing, and brings it back set aside when reopened", async () => {
+  it("sends an abandoned issue nothing, and keeps it abandoned when it is reopened outside Thruline", async () => {
     const w = await reviewing();
     const mine = { id: "q1", originPluginId: "thruline", content: [{ type: "text", text: "Held", mentions: [] }] };
     w.queued.set("thr_2", [mine]);
@@ -2638,7 +2655,7 @@ describe("setting aside and resuming", () => {
     w.issue.state = "OPEN";
     w.issue.stateReason = null;
     await w.check();
-    expect((await board(w)).aside).toMatchObject([{ id: "1" }]);
+    expect((await board(w)).aside).toEqual([]);
     expect(w.spawns).toHaveLength(3);
     expect(w.sent).toEqual([]);
   });
@@ -2732,7 +2749,7 @@ describe("recording interruptions", () => {
   it("leaves a conversation about an issue in Talking alone", async () => {
     const w = world("ready", 2);
     await w.approve(1);
-    w.issues[1]!.labels = ["thruline:talking"];
+    w.move("talking", 2);
     await w.harness.behavior.callRpc("track", { threadId: "thr_design" });
     await w.harness.behavior.callRpc("attach", { threadId: "thr_design", projectId: "proj_1", id: "2", role: "design" });
     asking(w, "thr_design", true);
@@ -2741,15 +2758,15 @@ describe("recording interruptions", () => {
   });
 
   it.each([
-    ["is closed", (issue: FakeIssue) => Object.assign(issue, { state: "CLOSED", stateReason: "COMPLETED" })],
-    ["leaves Building", (issue: FakeIssue) => Object.assign(issue, { labels: ["thruline:ready"] })],
+    ["is closed", (w: ReturnType<typeof world>) => Object.assign(w.issue, { state: "CLOSED", stateReason: "COMPLETED" })],
+    ["leaves Building", (w: ReturnType<typeof world>) => w.move("ready")],
   ])("closes the row when the issue %s", async (_, change) => {
     const w = world();
     await w.approve();
     asking(w, w.threadOf("build")!, true);
     await w.check();
     vi.advanceTimersByTime(MINUTE);
-    change(w.issue);
+    change(w);
     await w.check();
     expect(interruptions(w)).toMatchObject([{ ended_at: Date.now() }]);
   });
@@ -2899,14 +2916,14 @@ describe("sizing", () => {
     await w.approve();
     expect(w.stageNow()).toBe("ready");
     await expect(w.setSize("2", "M")).rejects.toThrow("already approved");
-    w.issue.labels = ["thruline:talking"];
+    w.move("talking");
     await w.setSize("2", "M");
     expect(w.issues[1]!.labels).toEqual(["size:M"]);
   });
 
   it("never asks the user for a size, and keeps a design read before a size change approvable", async () => {
     const w = await sizing();
-    w.issue.labels = ["thruline:ready"];
+    w.move("ready");
     const design = (await w.harness.behavior.callRpc("issueDesign", { repo: "me/app", id: "1" })) as any;
     expect(await w.units()).toEqual([{ id: "1", size: null, sizable: true }]);
     await w.setSize("1", "L");
@@ -2920,5 +2937,31 @@ describe("sizing", () => {
     const { stdout } = await w.cli("thr_design", "attach", "1");
     expect(stdout).toContain("bb thruline size <number> <S|M|L>");
     expect(stdout).toContain("S: one small, local change");
+  });
+});
+
+describe("a merged pull request", () => {
+  const stageOf = (w: ReturnType<typeof world>) =>
+    w.bb.storage.database().prepare("SELECT stage FROM line_items WHERE repo = 'me/app' AND issue = '1'").get() as { stage: string };
+
+  it("sets the issue done, then closes the ticket as a mirror write", async () => {
+    const w = world();
+    await w.approve();
+    await w.round(1, "pass");
+    w.pr.state = "MERGED";
+    await w.check();
+    expect(stageOf(w)).toEqual({ stage: "done" });
+    expect(w.issue.state).toBe("CLOSED");
+  });
+
+  it("keeps it done when the ticket is already closed", async () => {
+    const w = world();
+    await w.approve();
+    await w.round(1, "pass");
+    w.pr.state = "MERGED";
+    w.issue.state = "CLOSED";
+    w.issue.stateReason = "COMPLETED";
+    await w.check();
+    expect(stageOf(w)).toEqual({ stage: "done" });
   });
 });
