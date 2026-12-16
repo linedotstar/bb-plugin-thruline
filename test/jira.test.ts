@@ -4,117 +4,7 @@ import { createReads } from "../lib/gh";
 import {
   FULL_READ_MS, JiraError, JiraRateLimited, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite,
 } from "../lib/jira";
-
-const SITE = "https://acme.atlassian.net";
-const TOKEN = "s3cret-token";
-
-interface Fake {
-  key: string;
-  summary?: string;
-  category?: "new" | "indeterminate" | "done";
-  resolution?: string | null;
-  labels?: string[];
-  created?: string;
-  resolved?: string | null;
-  reporter?: string | null;
-  parent?: string;
-  subtasks?: string[];
-  blockedBy?: Array<{ key: string; category: string }>;
-  description?: unknown;
-  property?: unknown;
-  changelog?: Array<{ created: string; items: object[] }>;
-}
-
-const raw = (f: Fake) => ({
-  key: f.key,
-  fields: {
-    summary: f.summary ?? `Issue ${f.key}`,
-    status: { name: f.category === "done" ? "Done" : "To Do", statusCategory: { key: f.category ?? "new" } },
-    resolution: f.resolution ? { name: f.resolution } : null,
-    resolutiondate: f.resolved ?? null,
-    labels: f.labels ?? [],
-    created: f.created ?? "2026-01-01T10:00:00.000+0200",
-    creator: { displayName: "Creator" },
-    reporter: f.reporter === null ? null : { displayName: f.reporter ?? "Ann" },
-    parent: f.parent ? { key: f.parent } : undefined,
-    subtasks: (f.subtasks ?? []).map((key) => ({ key })),
-    issuelinks: (f.blockedBy ?? []).map(({ key, category }) => ({
-      type: { name: "Blocks" }, inwardIssue: { key, fields: { status: { statusCategory: { key: category } } } },
-    })),
-  },
-});
-
-function fakeJira(issues: Fake[]) {
-  const requests: Array<{ method: string; url: URL; headers: Headers; body: any }> = [];
-  const searches: string[] = [];
-  let pageSize = 100;
-  let rateLimits: Response[] = [];
-  const respond = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-  const fetchImpl = (async (input: string, init: RequestInit) => {
-    const url = new URL(input);
-    const body = init.body ? JSON.parse(init.body as string) : undefined;
-    requests.push({ method: init.method!, url, headers: new Headers(init.headers), body });
-    const limited = rateLimits.shift();
-    if (limited) return limited;
-    const path = url.pathname.replace("/rest/api/3", "");
-    const issue = (key: string) => issues.find((candidate) => candidate.key === key);
-    if (path === "/search/jql") {
-      const jql: string = body.jql;
-      searches.push(jql);
-      let found = issues;
-      if (/statusCategory != Done/.test(jql)) found = found.filter((i) => i.category !== "done");
-      else if (/statusCategory = Done/.test(jql)) {
-        found = found.filter((i) => i.category === "done").sort((a, b) => (b.resolved ?? "").localeCompare(a.resolved ?? ""));
-      }
-      else if (/updated >=/.test(jql)) found = found.filter((i) => i.labels?.includes("touched"));
-      else if (/key in \(/.test(jql)) {
-        const keys = [...jql.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-        found = found.filter((i) => keys.includes(i.key));
-      }
-      const from = Number(body.nextPageToken ?? 0);
-      const size = Math.min(body.maxResults, pageSize);
-      const page = found.slice(from, from + size);
-      const last = from + size >= found.length;
-      return respond({ issues: page.map(raw), isLast: last, ...(last ? {} : { nextPageToken: String(from + size) }) });
-    }
-    if (path === "/myself") return respond({ displayName: "Ann" });
-    if (path === "/status") return respond([
-      { id: "1", name: "To Do", statusCategory: { key: "new" } }, { id: "2", name: "Done", statusCategory: { key: "done" } },
-      { id: "3", name: "In Progress", statusCategory: { key: "indeterminate" } },
-    ]);
-    const match = /^\/issue\/([^/]+)(\/.*)?$/.exec(path);
-    if (match) {
-      const found = issue(match[1]!);
-      if (!found) return respond({}, 404);
-      if (match[2] === "/changelog") {
-        const all = found.changelog ?? [];
-        const from = Number(url.searchParams.get("startAt"));
-        return respond({ values: all.slice(from, from + 100), total: all.length });
-      }
-      if (match[2] === "/properties/thruline.description") {
-        return found.property === undefined ? respond({}, 404) : respond({ key: "thruline.description", value: found.property });
-      }
-      if (url.searchParams.get("fields") === "description") return respond({ fields: { description: found.description ?? null } });
-      return respond(raw(found));
-    }
-    return respond({}, 404);
-  }) as unknown as typeof fetch;
-  return {
-    fetchImpl, requests, searches, issues,
-    pageSize: (n: number) => { pageSize = n; },
-    limit: (...responses: Response[]) => { rateLimits = responses; },
-  };
-}
-
-function setup(issues: Fake[], config: { site: string; email: string; token: string } | null = { site: SITE, email: "a@b.c", token: TOKEN }) {
-  const fake = fakeJira(issues);
-  const sleeps: number[] = [];
-  const client = createJiraClient(() => config, fake.fetchImpl, async (ms) => { sleeps.push(ms); });
-  let time = Date.parse("2026-06-01T12:00:00Z");
-  const reads = createReads();
-  const tracker = jiraTracker(client, () => "PROJ", reads, () => time);
-  return { fake, tracker, client, sleeps, advance: (ms: number) => { time += ms; }, reads };
-}
+import { SITE, TOKEN, fakeJira, setup } from "./fake-jira";
 
 describe("normaliseSite", () => {
   it("keeps https origins only", () => {
@@ -266,11 +156,9 @@ describe("reading issues", () => {
     await expect(tracker.view("me/app", "PROJ-99")).rejects.toThrow("PROJ-99 was not found");
   });
 
-  it("has no projects, and cannot write yet", async () => {
+  it("has no projects", async () => {
     const { tracker } = setup([]);
     expect(await tracker.projects("me/app", 10)).toEqual({ byIssue: {}, error: null });
-    await expect(tracker.setStage("me/app", "PROJ-1", "ready")).rejects.toThrow("Thruline cannot change Jira issues yet");
-    await expect(tracker.create("me/app", "t", "b", null)).rejects.toThrow("Thruline cannot change Jira issues yet");
   });
 
   it("is an error for a repository with no Jira project", async () => {

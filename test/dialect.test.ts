@@ -52,8 +52,9 @@ describe("the Jira dialect", () => {
     expect(text).not.toMatch(/\bgh\b/);
     expect(jiraDialect.viewCommand(issue)).toBe("bb thruline issue show PROJ-1 --repo me/app");
     expect(jiraDialect.readCommand(issue)).toBe("bb thruline issue show PROJ-1 --repo me/app --comments");
-    expect(jiraDialect.editCommand(issue)).toBe("bb thruline issue edit PROJ-1 --repo me/app");
-    expect(jiraDialect.splitInstructions(issue)).toContain("bb thruline issue split PROJ-1");
+    expect(jiraDialect.editCommand(issue)).toBe("bb thruline issue edit PROJ-1 --repo me/app --body-stdin");
+    expect(jiraDialect.splitInstructions(issue)).toContain("bb thruline issue split PROJ-1 --repo me/app --tasks-stdin");
+    expect(jiraDialect.splitInstructions(issue)).toContain('bb thruline issue create --repo me/app --parent PROJ-1 --title "..." --body-stdin');
   });
 
   it("closes with a Resolves line", () => {

@@ -30,6 +30,7 @@ import { PROJECT_KEY, bindRepo, dialectFor, isIssueId, issueLabel, kindFor, type
 import {
   JiraError, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraConfig,
 } from "./lib/jira";
+import { MAX_BODY, MAX_TITLE, runIssue } from "./lib/issue-cli";
 import { createTrackers, githubTracker, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
@@ -37,8 +38,6 @@ const CHANGED = "changed";
 const REPO_TRACKERS_MIGRATION = "CREATE TABLE repo_trackers (repo TEXT PRIMARY KEY, kind TEXT NOT NULL, project_key TEXT)";
 const MAX_FINDINGS = 30_000;
 const MAX_REPLY = 30_000;
-const MAX_TITLE = 200;
-const MAX_BODY = 60_000;
 
 const threadRef = z.object({
   threadId: z.string(),
@@ -458,9 +457,10 @@ export function createThruline(
     const rest = runGh === execGh;
     const run = rest ? conditionalReads(runGh, db) : runGh;
     const jira = createJiraClient(readJiraConfig);
+    const jiraIssues = jiraTracker(jira, projectKeyOf, reads);
     const trackerFor = createTrackers({
       github: githubTracker(run, reads, rest),
-      jira: jiraTracker(jira, projectKeyOf, reads),
+      jira: jiraIssues,
     });
     const codeHost = githubCodeHost(run, reads, rest, (repo) => new Set(
       (db.prepare("SELECT issue FROM builds WHERE repo = ?").all(repo) as Array<{ issue: string }>)
@@ -1505,6 +1505,27 @@ export function createThruline(
               if (title.length > MAX_TITLE) throw new PluginCliError(`Keep the title under ${MAX_TITLE} characters.`);
               if (body.length > MAX_BODY) throw new PluginCliError(`Keep the body under ${MAX_BODY} characters.`);
               return reply(fileFromThread(threadId, await callerRepo(ctx), title, body));
+            },
+          }),
+          issue: cliCommand({
+            summary: "Read and change a Jira issue: show, edit, create or split",
+            positionals: [
+              { name: "action", description: "show, edit, create or split", required: true },
+              { name: "issue", description: "The issue key, such as PROJ-12", required: false },
+            ] as const,
+            options: {
+              repo: { type: "string", description: "The repository, owner/repo; this thread's own" },
+              comments: { type: "boolean", description: "show: print only the comments" },
+              title: { type: "string", description: "create: the title" },
+              parent: { type: "string", description: "create: the issue to make this a sub-task of" },
+              body: { type: "string", description: "edit and create: the description, from standard input with --body-stdin", stdin: true },
+              tasks: { type: "string", description: `split: a JSON list of {"title","body"} from standard input with --tasks-stdin`, stdin: true },
+            },
+            async run(input, ctx) {
+              return reply(runIssue(
+                { jira: jiraIssues, kindFor, callerRepo: () => callerRepo(ctx) },
+                { action: input.positionals.action, issue: input.positionals.issue, ...input.options },
+              ));
             },
           }),
           attach: cliCommand({

@@ -228,9 +228,9 @@ them at once.
 ## Jira
 
 A repository's board can read its issues from Jira Cloud instead of GitHub Issues. Branches, pull
-requests and reviews stay on GitHub. **This is read only for now:** a bound board lists, shows and
-follows Jira issues, but Thruline cannot change them (stages, sizes, comments, closing) until the write
-support lands, and such changes fail with "Thruline cannot change Jira issues yet".
+requests and reviews stay on GitHub. Threads read and change a Jira issue with
+`bb thruline issue show|edit|create|split`, which use the stored token, so `gh` and the token stay out
+of their reach.
 
 Fill in three Thruline plugin settings: **Jira site URL** (`https://acme.atlassian.net`), **Jira email**
 and **Jira API token** (an Atlassian API token, kept apart from the database and never given to threads).
@@ -243,7 +243,11 @@ Stages, size and set-aside are labels on the Jira issue (`thruline:*`, `size:*`)
 the status category Done; a resolution of Won't Do, Won't Fix or Declined counts as not planned and
 Duplicate as a duplicate. Sub-tasks are the sub-issues, and an issue link of type Blocks is "blocked by"
 (unlike GitHub, a blocker closed as not planned counts as released, since the link carries no resolution).
-Descriptions are converted from Jira's document format to markdown. Jira has no change tags, so the 15
+Thruline's writes are label changes and a transition to a Done status. Descriptions are written in
+Jira's document format, converted from markdown, and read back from the markdown Thruline kept unless
+someone has edited the description in Jira since. Closing needs a transition to a Done status that needs
+no other fields: a project whose Done screen asks for more has to be closed in Jira, and closing as not
+planned needs a transition that can set a Won't Do resolution. Jira has no change tags, so the 15
 second check searches for the issues updated in the last minutes and reads everything again every ten
 minutes; a rate limit makes it wait as Jira asks.
 
