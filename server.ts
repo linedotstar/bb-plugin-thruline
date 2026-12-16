@@ -438,7 +438,6 @@ export const rpcContract = defineRpcContract({
     input: z.object({ projectKey: z.string().max(40).optional() }),
     output: z.object({
       ok: z.boolean(),
-      user: z.string().optional(),
       project: z.string().optional(),
       subtaskType: z.boolean(),
       problems: z.array(z.string()),
@@ -577,19 +576,26 @@ export function createThruline(
       jiraToken: {
         type: "string",
         label: "Jira API token",
-        description: "Stored apart from the database and never given to threads.",
+        description: "Stored apart from the database and never given to threads. Create a scoped token with only read:jira-work and write:jira-work, for an account that sees only the projects Thruline works in; a scoped token also needs the Jira cloud ID.",
         secret: true,
+        default: "",
+      },
+      jiraCloudId: {
+        type: "string",
+        label: "Jira cloud ID",
+        description: "Needed for a scoped API token: the cloudId from https://<your-site>/_edge/tenant_info. When set, requests go to api.atlassian.com instead of the site. Leave empty for an unscoped token.",
         default: "",
       },
     });
 
     /** The Jira site, email and token, read each time so that edits apply at once. Null when not all are set. */
     async function readJiraConfig(): Promise<JiraConfig | null> {
-      const { jiraSite, jiraEmail, jiraToken } = await settings.get();
+      const { jiraSite, jiraEmail, jiraToken, jiraCloudId } = await settings.get();
       const site = normaliseSite(jiraSite);
       const email = jiraEmail.trim();
       const token = jiraToken.trim();
-      return site && email && token ? { site, email, token } : null;
+      const cloudId = jiraCloudId.trim();
+      return site && email && token ? { site, email, token, ...(cloudId && { cloudId }) } : null;
     }
 
     /** The Jira project a repository is bound to, or null. */
@@ -1271,24 +1277,22 @@ export function createThruline(
         return { ok: false, subtaskType: false, problems: ["A Jira project key is two to ten capital letters or digits, such as PROJ."] };
       }
       if (!(await readJiraConfig())) return { ok: false, subtaskType: false, problems: [NOT_SET_UP] };
-      let user: string | undefined;
       try {
-        const me = await jira.request<{ displayName?: string; emailAddress?: string }>("GET", "/myself");
-        user = me?.displayName ?? me?.emailAddress;
+        await jira.request("GET", "/status");
       } catch (error) {
         return { ok: false, subtaskType: false, problems: [problemOf(error, "The account")] };
       }
-      if (!key) return { ok: true, user, subtaskType: false, problems: [] };
+      if (!key) return { ok: true, subtaskType: false, problems: [] };
       try {
         const found = await jira.request<{ name?: string; issueTypes?: Array<{ subtask?: boolean }> }>(
           "GET", `/project/${encodeURIComponent(key)}`);
         const subtaskType = (found?.issueTypes ?? []).some((type) => type.subtask === true);
         return {
-          ok: true, user, project: found?.name ?? key, subtaskType,
+          ok: true, project: found?.name ?? key, subtaskType,
           problems: subtaskType ? [] : ["This project has no sub-task type, so Thruline cannot split issues there."],
         };
       } catch (error) {
-        return { ok: false, user, subtaskType: false, problems: [problemOf(error, `The project ${key}`)] };
+        return { ok: false, subtaskType: false, problems: [problemOf(error, `The project ${key}`)] };
       }
     }
 

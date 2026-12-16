@@ -14,7 +14,11 @@ export interface JiraConfig {
   site: string;
   email: string;
   token: string;
+  /** The Atlassian cloud ID: when set, requests go to the API gateway, which a scoped token needs. */
+  cloudId?: string;
 }
+
+export const GATEWAY = "https://api.atlassian.com/ex/jira";
 
 /**
  * What `Authorization` and the token never appear in: every message here is fixed
@@ -103,11 +107,12 @@ export function createJiraClient(
 
   /** The decoded JSON, or null for an empty answer. */
   async function request<T = unknown>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
-    const { site, email, token } = await config();
+    const { site, email, token, cloudId } = await config();
     const query = options.query
       ? `?${new URLSearchParams(Object.entries(options.query).map(([key, value]) => [key, String(value)]))}`
       : "";
-    const url = `${site}/rest/api/3${path}${query}`;
+    const root = cloudId ? `${GATEWAY}/${encodeURIComponent(cloudId)}` : site;
+    const url = `${root}/rest/api/3${path}${query}`;
     for (let attempt = 0; ; attempt++) {
       let response: Response;
       try {
@@ -122,7 +127,7 @@ export function createJiraClient(
           signal: AbortSignal.timeout(TIMEOUT_MS),
         }));
       } catch {
-        throw new JiraError(`could not reach ${new URL(site).host}`, 0);
+        throw new JiraError(`could not reach ${new URL(root).host}`, 0);
       }
       const retryAfter = response.headers.get("Retry-After");
       if (response.status === 429 || (response.status === 503 && retryAfter !== null)) {
