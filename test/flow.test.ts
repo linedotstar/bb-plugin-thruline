@@ -1351,8 +1351,10 @@ describe("starting approved work", () => {
 });
 
 /** #1 split into #2 and #3, with its Design thread attached and the design approved. */
-async function split(count = 3) {
+async function split(count = 3, limit = 1) {
   const w = world("talking", count);
+  // Today's one at a time, unless a test is about subtasks built together.
+  await w.harness.behavior.setSettings({ parallelSubtasks: limit });
   const subs = w.issues.slice(1);
   for (const sub of subs) Object.assign(sub, { parent: 1, labels: ["size:M"] });
   if (subs.length === 0) w.issues[0]!.labels.push("size:M");
@@ -1413,10 +1415,12 @@ describe("subtasks", () => {
     expect(card.subtasks.map((s: any) => [s.id, s.stage, s.pr.state])).toEqual([["2", "done", "merged"], ["3", "done", "merged"]]);
     expect(w.spawned("build").map((s) => s.pluginMetadata.issue)).toEqual(["2", "3"]);
     expect(w.reviews().map((s) => s.pluginMetadata.issue)).toEqual(["2", "3"]);
-    // The Lead had the worktree created; every other thread uses it.
-    expect(w.spawns.slice(1).map((s) => s.environment)).toEqual(
-      Array(4).fill({ type: "reuse", environmentId: "env_1" }),
-    );
+    // Each subtask's Build thread has a worktree created; its Review thread uses that one.
+    const created = { type: "provider", environmentProviderId: "git-worktree" };
+    expect(w.spawns.slice(1).map((s) => s.environment)).toEqual([
+      expect.objectContaining(created), { type: "reuse", environmentId: "env_2" },
+      expect.objectContaining(created), { type: "reuse", environmentId: "env_3" },
+    ]);
     expect(w.spawned("build").map((s) => s.prompt)).toEqual([
       expect.stringContaining("git switch --no-track -c thruline/2 origin/<default branch>"),
       expect.stringContaining("git switch --no-track -c thruline/3 origin/<default branch>"),
@@ -1976,6 +1980,97 @@ describe("reviewing the same commit again", () => {
     const reviewer = w.threadOf("review", 2)!;
     w.threads.splice(w.threads.findIndex((t) => t.id === reviewer), 1);
     expect((await w.submit(2, 2)).stdout).toContain("an empty one is fine");
+  });
+});
+
+describe("parallel subtasks", () => {
+  /** The environment a thread of the unit was started in. */
+  const envOf = (w: Awaited<ReturnType<typeof split>>, role: string, number: number) =>
+    w.spawns.find((s) => s.pluginMetadata.role === role && s.pluginMetadata.issue === String(number));
+
+  it("starts two unblocked subtasks together, each in its own worktree and branch", async () => {
+    const w = await split(3, 2);
+    await w.approve();
+    expect(w.spawns[0].prompt).toContain("Start #2, #3 now.");
+    expect((await w.cli(w.lead(), "start", "2")).exitCode).toBe(0);
+    expect((await w.cli(w.lead(), "start", "3")).exitCode).toBe(0);
+    const [first, second] = w.spawned("build");
+    expect(first.prompt).toContain("thruline/2");
+    expect(second.prompt).toContain("thruline/3");
+    const created = expect.objectContaining({ type: "provider", environmentProviderId: "git-worktree" });
+    expect(first.environment).toEqual(created);
+    expect(second.environment).toEqual(created);
+    expect((await w.subtasks()).map((s: any) => s.stage)).toEqual(["building", "building"]);
+  });
+
+  it("keeps a subtask's Review thread in that subtask's worktree", async () => {
+    const w = await split(3, 2);
+    await w.approve();
+    await w.cli(w.lead(), "start", "2");
+    await w.cli(w.lead(), "start", "3");
+    await w.submit(2, 3);
+    await w.submit(1, 2);
+    expect(envOf(w, "review", 3)!.environment).toEqual({ type: "reuse", environmentId: "env_3" });
+    expect(envOf(w, "review", 2)!.environment).toEqual({ type: "reuse", environmentId: "env_2" });
+  });
+
+  it("stops at the limit and lets the next one start once a subtask closes", async () => {
+    const w = await split(4, 2);
+    await w.approve();
+    expect(w.spawns[0].prompt).toContain("Start #2, #3 now.");
+    await w.cli(w.lead(), "start", "2");
+    await w.cli(w.lead(), "start", "3");
+    expect((await w.cli(w.lead(), "start", "4")).stderr).toContain("#2, #3 are under way. Up to 2 subtasks are worked at once");
+    await w.build(2);
+    await w.merge(2);
+    expect(w.sentTo(w.lead())).toEqual([expect.stringContaining("#4 can be started now")]);
+    expect((await w.cli(w.lead(), "start", "4")).exitCode).toBe(0);
+  });
+
+  it("works subtasks chained with blocked by one after the other", async () => {
+    const w = await split(3, 2);
+    w.issues[2]!.blockedBy = [2];
+    await w.approve();
+    expect(w.spawns[0].prompt).toContain("Start #2 now.");
+    expect((await w.cli(w.lead(), "start", "3")).stderr).toContain("waits on #2");
+    await w.build(2);
+    expect((await w.cli(w.lead(), "start", "3")).stderr).toContain("waits on #2");
+    await w.merge(2);
+    expect(w.sentTo(w.lead())).toEqual([expect.stringContaining("#3 can be started now")]);
+  });
+
+  it("builds one at a time with the limit at 1", async () => {
+    const w = await split(3, 1);
+    await w.approve();
+    expect(w.spawns[0].prompt).toContain("Start #2 now.");
+    await w.cli(w.lead(), "start", "2");
+    expect((await w.cli(w.lead(), "start", "3")).stderr).toContain("#2 is under way. Subtasks are worked one at a time");
+  });
+
+  it("resumes each subtask in its own worktree after a restart", async () => {
+    const w = await split(3, 2);
+    await w.approve();
+    await w.cli(w.lead(), "start", "2");
+    await w.cli(w.lead(), "start", "3");
+    const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
+    await next.harness.behavior.runSchedule("check");
+    for (const number of [3, 2]) {
+      await next.harness.behavior.runCli(["submit", String(number), "--commit", SHA(1)], { threadId: w.threadOf("build", number)! });
+    }
+    expect(envOf(w, "review", 3)!.environment).toEqual({ type: "reuse", environmentId: "env_3" });
+    expect(envOf(w, "review", 2)!.environment).toEqual({ type: "reuse", environmentId: "env_2" });
+  });
+
+  it("gives a subtask under way before the upgrade the issue's worktree", async () => {
+    const w = await split(3, 1);
+    await w.approve();
+    await w.cli(w.lead(), "start", "2");
+    const db = w.bb.storage.database();
+    db.exec("DELETE FROM worktrees WHERE issue = '2'");
+    db.exec(`INSERT INTO worktrees (repo, issue, thread_id, environment_id)
+      SELECT repo, '2', thread_id, environment_id FROM worktrees WHERE issue = '1'`);
+    await w.submit(1, 2);
+    expect(envOf(w, "review", 2)!.environment).toEqual({ type: "reuse", environmentId: "env_1" });
   });
 });
 

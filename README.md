@@ -165,7 +165,10 @@ keeps `thruline:aside`, so reopening it brings it back set aside and nothing sta
 Ten minutes after the every-minute check first sees an issue closed as **completed**, Thruline archives
 its threads, so that bb removes their worktree (5 minutes after its last thread is archived). That is
 every thread linked to the issue or one of its sub-issues, whatever its role, and their child threads,
-children first. A sub-issue closed while its issue is open is left alone: they share the worktree.
+children first. A sub-issue closed while its issue is open has its own worktree cleaned the same way, by itself: ten
+minutes after it is seen closed as completed, the threads in that worktree and their children are archived, with the same
+rules as below. Its Design thread is in the issue's worktree and its branch is deleted with the issue's, so both wait for
+the issue. A sub-issue's worktree with uncommitted changes stays until you confirm on the issue's Done row.
 Issues that were closed before this existed are cleaned too.
 
 Left unarchived:
@@ -280,8 +283,14 @@ list, its order and its "blocked by" links from GitHub and keeps no copy. Sub-is
 under their issue once its design is approved, never as issues of their own.
 
 - Approving an issue approves the sub-issues it has then. One added later has its own Approve button.
-- Subtasks are worked one at a time, in GitHub's order, passing over blocked or unapproved ones. The
-  next one starts after the current one is closed, normally by merging its pull request.
+- Independent subtasks are built at the same time, each in its own worktree. A subtask can start when it is
+  approved and not blocked by an open issue, a sibling still under way included, and the Lead starts them in
+  GitHub's order up to the **Subtasks built at once** plugin setting (default 2; bb's own concurrency limit
+  still applies). Subtasks chained with "blocked by" run in order, so a subtask that must wait for another,
+  for instance because both change the same files, needs a "blocked by" link, which the Design thread can add.
+  Setting the limit to 1 works them one at a time. A subtask starts after its blocker is closed, normally by
+  merging its pull request. Pull requests that conflict are handled like any pull request that falls behind
+  the default branch; Thruline does not try to predict them.
 - A subtask's status comes from its threads and pull request. Sub-issues get no stage labels, and
   their issue stays in Building until it is closed.
 - Thruline closes the issue once every sub-issue is completed. One closed as not planned keeps the
@@ -365,7 +374,7 @@ resolves a conversation. The card and its PR step show a conflict while there is
 - Nothing is sent unless the card (or the subtask's issue) is in Building or Your review and the pull
   request is open, not from a fork, at a commit that passed review, with no newer commit submitted.
   Until then it is held, not dropped.
-- A Build thread that was deleted or archived is replaced, in the issue's worktree.
+- A Build thread that was deleted or archived is replaced, in its unit's worktree.
 
 While Thruline deals with them the card does not ask you about failing checks or requested changes. It
 does when:
@@ -401,10 +410,11 @@ Otherwise what was read before is kept.
 | Review | New thread, Codex by default | Review one commit before it is pushed and report a verdict with findings |
 | Helper | Child of any of these | Research and side tasks |
 
-All of an issue's threads, its subtasks' included, share one worktree. The first thread Thruline starts
-for the issue creates it, later ones reuse it, and if it has been removed the next one creates a new one.
-Only Build changes files there, each pull request on its own `thruline/<number>` branch from the default
-branch. Review reads the commit with `git diff` and `git show`, and uses a temporary worktree to run code.
+Each unit of work has one worktree: an issue without sub-issues, or each subtask. The issue's own worktree
+holds its Design and Lead threads, and the Design threads of its subtasks. The first Build thread Thruline
+starts for a subtask creates the subtask's worktree, its Review threads reuse it, and if it has been removed
+the next thread creates a new one. Only Build changes files in a worktree, each pull request on its own
+`thruline/<number>` branch from the default branch. Review reads the commit with `git diff` and `git show`, and uses a temporary worktree to run code.
 A thread you attach by hand keeps its own environment, which Thruline never takes over.
 
 These are instructions. bb cannot make a thread read-only, so "must not change code" is not enforced.
@@ -449,7 +459,7 @@ comes from a fork. A passed commit that is not pushed is flagged once the Build 
 for 10 minutes; submitting it again repeats the push instructions. GitHub only links `Closes #N` on
 pull requests against the default branch.
 
-Providers and models for Build, Review and Lead threads are plugin settings; the Design threads
+Providers and models for Build, Review and Lead threads, and how many subtasks are built at once, are plugin settings; the Design threads
 Thruline starts use the Lead's.
 
 ## How it stores things
@@ -464,7 +474,7 @@ while set aside), a unit's size is its `size:S`, `size:M` or `size:L` label, and
 sub-issues. Sub-issue rows show only in Building, Your
 review and Done.
 The plugin database records the priority order, the approved issues not yet started, which threads are
-tracked, which issues you dismissed, the stage a set-aside issue was in and the threads stopped then, which issue each one belongs to, each issue's worktree, which sub-issues were approved, open
+tracked, which issues you dismissed, the stage a set-aside issue was in and the threads stopped then, which issue each one belongs to, each issue's and subtask's worktree, which sub-issues were approved, open
 questions, what is with a Design thread and unsent messages, what was sent about each pull request and answered, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click
 does not start them again. For closed issues it records when each closing was seen and cleaned up, why
 something is left, which branches stay, and the threads that were archived.

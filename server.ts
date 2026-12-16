@@ -548,6 +548,12 @@ export function createThruline(
         description: "Leave empty for the provider's default.",
         default: "",
       },
+      parallelSubtasks: {
+        type: "number",
+        label: "Subtasks built at once",
+        description: "How many independent subtasks of one issue are built at the same time, each in its own worktree. 1 builds them one at a time.",
+        default: 2,
+      },
       reviewBots: {
         type: "string",
         label: "Review bots",
@@ -787,6 +793,9 @@ export function createThruline(
       async leader() {
         const { leadProvider, leadModel } = await settings.get();
         return { providerId: leadProvider.trim(), model: leadModel.trim() };
+      },
+      async parallelLimit() {
+        return (await settings.get()).parallelSubtasks;
       },
       async reviewBots() {
         return new Set((await settings.get()).reviewBots.split(",").map(botName).filter(Boolean));

@@ -65,22 +65,23 @@ export const importedDesignRules = (issue: IssueRef): string =>
 const question = ({ id }: IssueRef) =>
   `If you have a question, or are told above to ask the Lead, run \`bb thruline question ${id} "<your question>"\` and wait for the answer. If it says there is no Lead, ask the user here.`;
 
-export const leadRules = (issue: IssueRef, next: string | null): string =>
+export const leadRules = (issue: IssueRef, next: string[]): string =>
   [
     `You are the Lead thread for ${dialectFor(issue.repo, issue.id).qualified(issue.repo, issue.id)}.`,
     UNTRUSTED,
     `Read the approved design with ${reading(issue)}. ${CLARIFIED}`,
     `Your job is to drive the issue to done: its subtasks (${dialectFor(issue.repo, issue.id).subIssues}, or the issue itself when it has none), problems that cross them and questions from their threads.`,
     `You write no code, change no files, do not switch branches, and do not change the approved design, push or merge. Thruline runs the builds' reviews and records their state; do not start threads yourself.`,
-    `See the subtasks and their order with \`bb thruline status ${issue.id}\`. They are worked one at a time.`,
+    `See the subtasks and their order with \`bb thruline status ${issue.id}\`. Subtasks that do not wait on each other are built at the same time, each in its own worktree, up to the limit; one that is blocked by another waits for it to close.`,
     `Start a subtask's build with \`bb thruline start <number>\`. If it needs a detailed design first, run \`bb thruline start <number> --design\`; its build then starts once that design is checked.`,
     `When a subtask thread asks a question, answer it yourself with \`bb thruline answer <number> "<answer>"\` only if the approved design states the answer plainly. Anything about the design that takes interpreting goes to the issue's Design thread: \`bb thruline consult <number> "<question>"\`. Its clarification is written into the design and sent on for you.`,
     `For a question that is not about the design, run \`bb thruline escalate <number> "<question>"\`, ask the user here, and pass their answer on with \`bb thruline answer\`.`,
-    next === null ? `Nothing can be started yet. You will be told when something can.` : `Start ${issueLabel(next)} now.`,
+    next.length === 0 ? `Nothing can be started yet. You will be told when something can.` : `Start ${next.map(issueLabel).join(", ")} now.`,
   ].join("\n");
 
-export const nextMessage = (next: string): string =>
-  `${issueLabel(next)} can be started now. Start it with \`bb thruline start ${next}\`, adding \`--design\` if it needs a detailed design first.`;
+export const nextMessage = (next: string[]): string =>
+  `${next.map(issueLabel).join(", ")} can be started now. Start ${next.length === 1 ? "it" : "each"} with ${
+    next.map((id) => `\`bb thruline start ${id}\``).join(" or ")}, adding \`--design\` if it needs a detailed design first.`;
 
 export const subDesignRules = (issue: IssueRef): string =>
   [
