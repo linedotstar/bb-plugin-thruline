@@ -472,9 +472,27 @@ export function createThruline(
     const rest = runGh === execGh;
     const run = rest ? conditionalReads(runGh, db) : runGh;
     const jira = createJiraClient(readJiraConfig);
-    const jiraIssues = jiraTracker(jira, projectKeyOf, reads);
+    /** The issues Thruline works on in a repository, which a scoped read still shows: not the finished ones. */
+    const trackedIds = (repo: string): string[] =>
+      (db.prepare(
+        `SELECT issue FROM (
+           SELECT issue FROM threads WHERE tracked = 1 AND repo = $repo COLLATE NOCASE AND issue IS NOT NULL
+           UNION SELECT issue FROM line_items WHERE repo = $repo COLLATE NOCASE AND source != 'local' AND issue IS NOT NULL
+         ) WHERE issue NOT IN (
+           SELECT issue FROM line_items WHERE repo = $repo COLLATE NOCASE AND issue IS NOT NULL
+             AND (source = 'local' OR stage = 'done' OR closed_at IS NOT NULL)
+         )`,
+      ).all({ repo }) as Array<{ issue: string | number }>).map((row) => String(row.issue));
+    // Tracked is read lazily: the settings and the tables exist once the first read runs.
+    const scopeOf = (setting: "githubScope" | "jiraScope") => async () =>
+      (await settings.get())[setting].trim().toLowerCase() === "all" ? "all" as const : "mine" as const;
+    const jiraIssues = jiraTracker(jira, projectKeyOf, reads, Date.now, {
+      mode: scopeOf("jiraScope"),
+      extra: async () => (await settings.get()).jiraJql,
+      tracked: trackedIds,
+    });
     const rawTrackerFor = createTrackers({
-      github: githubTracker(run, reads, rest),
+      github: githubTracker(run, reads, rest, { mode: scopeOf("githubScope"), tracked: trackedIds }),
       jira: jiraIssues,
     });
     const codeHost = githubCodeHost(run, reads, rest, (repo) => new Set(
@@ -579,6 +597,24 @@ export function createThruline(
         description: "Stored apart from the database and never given to threads. Create a scoped token with only read:jira-work and write:jira-work, for an account that sees only the projects Thruline works in; a scoped token also needs the Jira cloud ID.",
         secret: true,
         default: "",
+      },
+      jiraScope: {
+        type: "string",
+        label: "Jira issues to read",
+        description: "\"mine\" (default) reads the issues assigned to you, plus those Thruline tracks; \"all\" reads every issue of the bound project.",
+        default: "mine",
+      },
+      jiraJql: {
+        type: "string",
+        label: "Jira extra JQL",
+        description: "Optional JQL condition ANDed into what is read, such as `sprint in openSprints()`. Do not add ORDER BY.",
+        default: "",
+      },
+      githubScope: {
+        type: "string",
+        label: "GitHub issues to read",
+        description: "\"mine\" (default) reads the issues assigned to the signed-in `gh` user, plus those Thruline tracks; \"all\" reads every issue of the repository.",
+        default: "mine",
       },
       jiraCloudId: {
         type: "string",

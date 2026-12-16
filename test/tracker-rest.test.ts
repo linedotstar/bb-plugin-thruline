@@ -147,3 +147,46 @@ describe("size labels read over REST", () => {
     expect(found).toMatchObject({ size: "L", seed: { stage: null, onBoard: false }, subIssues: [{ size: "S" }] });
   });
 });
+
+describe("the issue list scoped to the user", () => {
+  // GitHub dates every issue, which the sort of the merged list needs.
+  const scope = (mode: "mine" | "all", tracked: string[] = []) => ({ mode: () => mode, tracked: () => tracked });
+  /** #1 is assigned to the user; #2 is somebody else's, and every issue has "blocked by" links. */
+  function scoped(mode: "mine" | "all", tracked: string[] = []) {
+    const calls: string[] = [];
+    const tracker = githubTracker(async (args) => {
+      const path = args[1]!;
+      calls.push(path);
+      if (path === "user") return JSON.stringify({ login: "me" });
+      const bare = path.split("?")[0]!;
+      if (bare.endsWith("blocked_by") || bare.endsWith("sub_issues")) return "[]";
+      if (bare.endsWith("/issues")) {
+        const assigned = new URLSearchParams(path.split("?")[1]).get("assignee") === "me";
+        return JSON.stringify((assigned ? [issue(1)] : [issue(1), issue(2)]).map((found) => ({ ...found, created_at: "2026-01-02T00:00:00Z" })));
+      }
+      return JSON.stringify(issue(Number(/issues\/(\d+)/.exec(bare)![1]), { created_at: "2026-01-01T00:00:00Z" }));
+    }, createReads(), true, scope(mode, tracked));
+    return { tracker, calls };
+  }
+
+  it("asks for the user's issues only, and for no one else's follow-up calls", async () => {
+    const { tracker, calls } = scoped("mine");
+    expect((await tracker.list("me/app", "open", 10)).map((found) => found.id)).toEqual(["1"]);
+    expect(calls).toContain("repos/me/app/issues?state=open&assignee=me&per_page=100&page=1");
+    expect(calls.filter((call) => call.includes("/2/"))).toEqual([]);
+    expect(calls.filter((call) => call === "user")).toHaveLength(1);
+  });
+
+  it("still returns a tracked issue that is not assigned to the user", async () => {
+    const { tracker, calls } = scoped("mine", ["2", "1"]);
+    expect((await tracker.list("me/app", "open", 10)).map((found) => found.id)).toEqual(["1", "2"]);
+    expect(calls).toContain("repos/me/app/issues/2");
+    expect(calls).not.toContain("repos/me/app/issues/1");
+  });
+
+  it("lists everything, with no assignee, in scope all", async () => {
+    const { tracker, calls } = scoped("all", ["2"]);
+    expect((await tracker.list("me/app", "open", 10)).map((found) => found.id)).toEqual(["1", "2"]);
+    expect(calls.some((call) => call.includes("assignee") || call === "user")).toBe(false);
+  });
+});
