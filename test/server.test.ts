@@ -589,7 +589,7 @@ describe("stats", () => {
     // As on an install that has recorded since long before this version, with nothing recorded yet.
     db.prepare("UPDATE _bb_migrations SET applied_at = 1234 WHERE id = ?").run(id);
     db.prepare("DELETE FROM recording").run();
-    db.exec(MIGRATIONS.at(-1)!);
+    db.exec(MIGRATIONS.find((statement) => statement.startsWith("INSERT INTO recording"))!);
     expect(createInterruptions(db).since()).toBe(1234);
   });
 

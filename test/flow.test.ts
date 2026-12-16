@@ -2661,8 +2661,8 @@ describe("setting aside and resuming", () => {
 });
 
 const interruptions = (w: ReturnType<typeof world>) =>
-  w.bb.storage.database().prepare("SELECT * FROM interruptions ORDER BY rowid").all() as Array<{
-    issue: string; parent: string | null; category: string; reason: string; started_at: number; ended_at: number | null;
+  w.bb.storage.database().prepare("SELECT repo, issue, parent, category, reason, started_at, ended_at FROM interruptions ORDER BY rowid").all() as Array<{
+    repo: string; issue: string; parent: string | null; category: string; reason: string; started_at: number; ended_at: number | null;
   }>;
 const asking = (w: ReturnType<typeof world>, threadId: string, waiting: boolean) => {
   const index = w.threads.findIndex((t) => t.id === threadId);
