@@ -189,4 +189,9 @@ describe("the issue list scoped to the user", () => {
     expect((await tracker.list("me/app", "open", 10)).map((found) => found.id)).toEqual(["1", "2"]);
     expect(calls.some((call) => call.includes("assignee") || call === "user")).toBe(false);
   });
+
+  it("keeps a tracked issue in a full list", async () => {
+    const { tracker } = scoped("mine", ["2"]);
+    expect((await tracker.list("me/app", "open", 1)).map((found) => found.id)).toEqual(["2"]);
+  });
 });

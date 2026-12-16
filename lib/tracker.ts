@@ -648,7 +648,13 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
       const mine = (await scope.mode()) === "mine";
       if (!mine) return found;
       const extra = await trackedIssues(repo, state, found);
-      return extra.length === 0 ? found : [...found, ...extra].sort(byNewest).slice(0, limit);
+
+      if (extra.length === 0) return found;
+      // Tracked issues take their places first; the newest of the others fill what is left.
+      const tracked = new Set(scope.tracked(repo));
+      const kept = [...found.filter((issue) => tracked.has(issue.id)), ...extra];
+      const rest = found.filter((issue) => !tracked.has(issue.id)).slice(0, Math.max(0, limit - kept.length));
+      return [...kept, ...rest].sort(byNewest);
     });
   }
 

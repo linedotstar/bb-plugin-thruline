@@ -464,7 +464,15 @@ export function jiraTracker(
     const byTime = state === "open"
       ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
       : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
-    return issues.sort(byTime).slice(0, limit);
+    issues.sort(byTime);
+    // Tracked issues take their places first; the newest of the others fill what is left.
+    const { tracked } = await scoped(repo, keyOf(repo));
+    if (tracked.length === 0) return issues.slice(0, limit);
+    const pinned = new Set(tracked);
+    const kept = issues.filter((issue) => pinned.has(issue.id.toUpperCase()));
+    if (kept.every((issue) => issues.indexOf(issue) < limit)) return issues.slice(0, limit);
+    const rest = issues.filter((issue) => !pinned.has(issue.id.toUpperCase())).slice(0, Math.max(0, limit - kept.length));
+    return [...kept, ...rest].sort(byTime);
   }
 
   async function view(repo: string, id: string): Promise<TrackedIssue> {

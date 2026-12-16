@@ -331,4 +331,9 @@ describe("scope", () => {
     expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-3", "PROJ-2", "PROJ-1"]);
     expect(fake.searches).toEqual(["project = PROJ AND statusCategory != Done ORDER BY created DESC"]);
   });
+
+  it("keeps a tracked issue in a full list", async () => {
+    const { tracker } = setup([{ key: "PROJ-1" }, { key: "PROJ-2" }, { key: "PROJ-3", mine: false }], undefined, mine(["PROJ-3"]));
+    expect((await tracker.list("me/app", "open", 2)).map((i) => i.id)).toEqual(["PROJ-3", "PROJ-2"]);
+  });
 });
