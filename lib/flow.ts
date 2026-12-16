@@ -347,7 +347,15 @@ export const MIGRATIONS = [
   // plugin SDK notes by its place among all the statements, the two in server.ts before these included.
   `CREATE TABLE recording (since INTEGER NOT NULL)`,
   `INSERT INTO recording SELECT applied_at FROM _bb_migrations WHERE id = ${INTERRUPTIONS_MIGRATION}`,
-  // A subtask has a worktree of its own. Those already under way keep the issue's, where their threads are.
+];
+
+/**
+ * A subtask has a worktree of its own. Those already under way keep the issue's, where their threads are.
+ * Kept in a list of its own, after the others in server.ts: the plugin SDK numbers migrations by position
+ * across all the lists, so a statement added to the middle shifts those after it and the reload fails.
+ * New statements go at the end of the full list.
+ */
+export const SUBTASK_WORKTREE_MIGRATIONS = [
   `INSERT OR IGNORE INTO worktrees (repo, issue, thread_id, environment_id)
    SELECT b.repo, b.issue, w.thread_id, w.environment_id FROM builds b
    JOIN worktrees w ON w.repo = b.repo AND w.issue = b.parent WHERE b.parent IS NOT NULL`,
