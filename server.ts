@@ -979,8 +979,8 @@ export function createThruline(
           asking, blocked, projects: githubProjects.byIssue[id] ?? [], subIssueCount: issue.subIssues.length, subtasks,
           units: unitsOfIssue(project.repo, issue),
           notPlanned, archivable, note,
-          // A local item has no tracker to drift from, and closing it sets it done.
-          drifted: !issue.open && stage !== "done" && !isLocal(project.repo, id),
+          // By Thruline's own stage, not the shown one: a not-planned close is shown as done. A local item has no tracker to drift from, and closing it sets it done.
+          drifted: !issue.open && issue.stage !== null && issue.stage !== "done" && !isLocal(project.repo, id),
         }];
       });
       // A thread with no repository has nowhere else to appear, so every board shows it.
