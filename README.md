@@ -238,8 +238,15 @@ requests and reviews stay on GitHub. Threads read and change a Jira issue with
 `bb thruline issue show|edit|create|split`, which use the stored token, so `gh` and the token stay out
 of their reach.
 
-Fill in three Thruline plugin settings: **Jira site URL** (`https://acme.atlassian.net`), **Jira email**
+Fill in the Thruline plugin settings **Jira site URL** (`https://acme.atlassian.net`), **Jira email**
 and **Jira API token** (an Atlassian API token, kept apart from the database and never given to threads).
+
+Use the least privilege that works: create a scoped API token with only `read:jira-work` and
+`write:jira-work` (every call Thruline makes needs just those two), and use an account that sees only
+the projects Thruline works in. Atlassian accepts a scoped token only at its gateway, so also set
+**Jira cloud ID** (the `cloudId` at `https://acme.atlassian.net/_edge/tenant_info`); requests then go to
+`https://api.atlassian.com/ex/jira/<cloudId>`. With the cloud ID empty they go to the site URL, which
+an unscoped token needs; that keeps working but is not least privilege.
 Then, on the list page, **Issue tracker** binds the selected repository to a Jira project key, after
 **Check connection** has shown that the site, account and project work. Without a binding a repository
 uses GitHub. A repository with Thruline work on its board cannot change tracker: finish or dismiss that

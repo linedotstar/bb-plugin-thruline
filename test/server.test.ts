@@ -691,7 +691,7 @@ describe("the tracker of a board", () => {
       const path = new URL(url).pathname.replace("/rest/api/3", "");
       seen.push(path);
       const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-      if (path === "/myself") return json({ displayName: "Ann" });
+      if (path === "/status") return json([]);
       if (path === "/project/PROJ") return json({ name: "Project", issueTypes: [{ subtask: false }, { subtask: subtasks }] });
       if (path === "/search/jql") return json({ issues: [], isLast: true });
       return json({}, 404);
@@ -772,17 +772,17 @@ describe("the tracker of a board", () => {
   it("checks the connection and says what is wrong", async () => {
     const seen = stubJira();
     const { call } = await setup([], [], [], jiraSettings);
-    expect(await call("checkJira", {})).toEqual({ ok: true, user: "Ann", subtaskType: false, problems: [] });
+    expect(await call("checkJira", {})).toEqual({ ok: true, subtaskType: false, problems: [] });
     expect(await call("checkJira", { projectKey: "proj" })).toEqual({
-      ok: true, user: "Ann", project: "Project", subtaskType: true, problems: [],
+      ok: true, project: "Project", subtaskType: true, problems: [],
     });
-    expect(seen).toEqual(["/myself", "/myself", "/project/PROJ"]);
+    expect(seen).toEqual(["/status", "/status", "/project/PROJ"]);
     expect(await call("checkJira", { projectKey: "NOPE" })).toMatchObject({ ok: false, problems: ["The project NOPE was not found or is not visible to this user."] });
     expect(await call("checkJira", { projectKey: "x y" })).toMatchObject({ ok: false });
 
     stubJira(false);
     expect(await call("checkJira", { projectKey: "PROJ" })).toEqual({
-      ok: true, user: "Ann", project: "Project", subtaskType: false,
+      ok: true, project: "Project", subtaskType: false,
       problems: ["This project has no sub-task type, so Thruline cannot split issues there."],
     });
 
