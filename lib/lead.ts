@@ -9,7 +9,7 @@ import type { FlowContext, LiveThread } from "./flow";
 import { asideError } from "./aside";
 import { createConsults } from "./consults";
 import { QUESTION } from "./labels";
-import { allCompleted, pickSubtask, waitingOn } from "./subtasks";
+import { DEFAULT_PARALLEL, allCompleted, parallelLimit, pickSubtasks, waitingOn } from "./subtasks";
 import {
   answerMessage, checkMessage, nextMessage, questionMessage, reviseMessage, subDesignRules,
 } from "./roles";
@@ -21,7 +21,7 @@ export interface LeadRow {
   project_id: string;
   // "started" once its issue has reached Building.
   state: "spawned" | "started";
-  /** The last subtask the Lead was told it can start. */
+  /** The subtasks the Lead was last told it can start, separated by commas. */
   notified: string | null;
   since: number;
 }
@@ -125,6 +125,13 @@ export function createLead(context: FlowContext) {
     })();
   }
 
+  // The most subtasks of an issue built at once, as last read from the setting.
+  let limit = DEFAULT_PARALLEL;
+  /** Reads the setting. Call it before anything that picks subtasks, so that an edit applies at once. */
+  async function refreshLimit(): Promise<void> {
+    limit = parallelLimit(await context.parallelLimit());
+  }
+
   function pick(repo: string, issue: IssueData) {
     const approved = new Set<string>();
     const started = new Set<string>();
@@ -132,22 +139,19 @@ export function createLead(context: FlowContext) {
       if (isApproved(repo, id, issue.id)) approved.add(id);
       if (context.buildRow(repo, id) || subtaskRow(repo, id)?.design) started.add(id);
     }
-    return pickSubtask(issue.subIssues, approved, started);
+    return pickSubtasks(issue.subIssues, approved, started, limit);
   }
 
-  /** The subtask the Lead has to start, if it has to start one. */
-  function wanted(repo: string, issue: IssueData): string | null {
-    let target = issue.id;
-    if (issue.subIssues.length > 0) {
-      const { active, next } = pick(repo, issue);
-      const found = active ?? next;
-      if (found === null) return null;
-      target = found;
-    }
-    const build = context.buildRow(repo, target);
-    // An attached or re-approved Build thread has not been told to build yet.
-    if (build) return build.state === "started" ? target : null;
-    return target !== issue.id && subtaskRow(repo, target)?.design ? null : target;
+  /** The subtasks the Lead has to start, or the issue itself when it has none. */
+  function wanted(repo: string, issue: IssueData): string[] {
+    const split = issue.subIssues.length > 0;
+    const targets = split ? Object.values(pick(repo, issue)).flat() : [issue.id];
+    return targets.filter((target) => {
+      const build = context.buildRow(repo, target);
+      // An attached or re-approved Build thread has not been told to build yet.
+      if (build) return build.state === "started";
+      return target === issue.id || !subtaskRow(repo, target)?.design;
+    });
   }
 
   function queueMessage(threadId: string, text: string): void {
@@ -219,9 +223,12 @@ export function createLead(context: FlowContext) {
     if (!isApproved(repo, id, issue.id)) return `${issueLabel(id)} waits for the user's approval.`;
     if (sub.waitsOn.length > 0) return `${issueLabel(id)} waits on ${sub.waitsOn.join(", ")}.`;
     const { active, next } = pick(repo, issue);
-    if (active !== null && active !== id) return `${issueLabel(active)} is under way. Subtasks are worked one at a time.`;
-    if (active === null && next !== id) return `${issueLabel(String(next))} comes first.`;
-    return null;
+    if (active.includes(id) || next.includes(id)) return null;
+    if (active.length >= limit) {
+      return `${active.map(issueLabel).join(", ")} ${active.length === 1 ? "is" : "are"} under way. ${
+        limit === 1 ? "Subtasks are worked one at a time" : `Up to ${limit} subtasks are worked at once`}.`;
+    }
+    return `${issueLabel(next[0]!)} comes first.`;
   }
 
   async function startDesign(repo: string, sub: SubIssue, parent: string, projectId: string): Promise<string> {
@@ -251,6 +258,7 @@ export function createLead(context: FlowContext) {
     if (!lead) throw new Error("Only a Lead thread starts subtasks.");
     const { repo } = lead;
     return serial(repo, lead.issue, async () => {
+      await refreshLimit();
       const issue = await trackerFor(repo).view(repo, lead.issue);
       const sub = issue.subIssues.find((candidate) => candidate.id === id);
       const split = issue.subIssues.length > 0;
@@ -302,10 +310,12 @@ export function createLead(context: FlowContext) {
   /** Starts a subtask whose checked or approved design has no build yet. Runs inside the issue's chain. */
   async function buildDesigned(repo: string, issue: IssueData, projectId: string): Promise<void> {
     if (!issue.open || issue.stage !== "building" || issue.subIssues.length === 0) return;
-    const { active } = pick(repo, issue);
-    if (active === null || context.buildRow(repo, active) || subtaskRow(repo, active)?.design !== "approved") return;
-    const sub = issue.subIssues.find((candidate) => candidate.id === active)!;
-    if (!refusal(repo, issue, active)) await context.startBuild(repo, sub, issue.id, projectId);
+    await refreshLimit();
+    for (const id of pick(repo, issue).active) {
+      if (context.buildRow(repo, id) || subtaskRow(repo, id)?.design !== "approved") continue;
+      const sub = issue.subIssues.find((candidate) => candidate.id === id)!;
+      if (!refusal(repo, issue, id)) await context.startBuild(repo, sub, issue.id, projectId);
+    }
   }
 
   /** The issue Design thread's answer about a subtask's design. */
@@ -385,11 +395,13 @@ export function createLead(context: FlowContext) {
     if (stage !== "building") return;
     await buildDesigned(repo, issue, lead.project_id);
     const next = wanted(repo, issue);
-    if (next === null || next === lead.notified) return;
+    const told = new Set(lead.notified?.split(",") ?? []);
+    const fresh = next.filter((id) => !told.has(id));
+    if (fresh.length === 0) return;
     db.transaction(() => {
-      queueMessage(lead.thread_id, nextMessage(next));
+      queueMessage(lead.thread_id, nextMessage(fresh));
       db.prepare("UPDATE leads SET notified = ?, since = ? WHERE repo = ? AND issue = ?").run(
-        next, Date.now(), repo, issue.id,
+        next.join(","), Date.now(), repo, issue.id,
       );
     })();
   }
@@ -515,7 +527,7 @@ export function createLead(context: FlowContext) {
     // Questions about a subtask show on its own row.
     if (escalated(repo, issue.id)) return QUESTION;
     const owed = [
-      ...(stage === "building" && wanted(repo, issue) !== null ? [lead.since] : []),
+      ...(stage === "building" && wanted(repo, issue).length > 0 ? [lead.since] : []),
       // One that went to the Design thread is not the Lead's to answer.
       ...asks.filter((row) => row.escalated === null && !row.consulted).map((row) => row.since),
     ];
@@ -568,7 +580,7 @@ export function createLead(context: FlowContext) {
   }
 
   return {
-    leadRow, liveLead, saveLead, approveSubtasks, wanted, queueMessage, flush, request, designReady, designChecked,
+    leadRow, liveLead, saveLead, approveSubtasks, wanted, refreshLimit, queueMessage, flush, request, designReady, designChecked,
     approveSubtask, isApproved, tick, question, answer, escalate, consult, blocker, subtaskState, designers, consults,
   };
 }

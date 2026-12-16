@@ -1,6 +1,8 @@
 // What is left of a closed issue: its threads are archived, so bb removes their
 // worktrees, and its merged local branches are deleted. The unit is a top-level
-// issue with its sub-issues, which share one worktree. Nothing on GitHub changes.
+// issue with its sub-issues. A sub-issue closed while its issue is open has its own
+// worktree archived by itself, and its branch is deleted with the issue's.
+// Nothing on GitHub changes.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { issueLabel } from "./dialect";
 import { threadState, type Role } from "./board";
@@ -8,7 +10,7 @@ import { repoFromRemote } from "./codehost";
 import type { RunGit } from "./git";
 import type { RunGh } from "./gh";
 import { OPEN_LIMIT, type Snapshot } from "./store";
-import type { IssueData, TrackerFor } from "./tracker";
+import type { IssueData, SubIssue, TrackerFor } from "./tracker";
 
 /** How long after an issue is first seen closed it is cleaned up without being asked. */
 export const CLEANUP_DELAY_MS = 10 * 60_000;
@@ -232,6 +234,8 @@ export function createCleanup({ bb, db, trackerFor, current, serial, changed, ru
     record: CleanupRow,
     ids: ReadonlySet<string>,
     confirmed: ReadonlySet<string>,
+    /** When given, only the threads in these environments. */
+    environments?: ReadonlySet<string>,
   ): Promise<ArchiveResult & { done: boolean }> {
     const { repo, issue, seen_at } = record;
     const checked = new Map<string, string | null>();
@@ -241,6 +245,7 @@ export function createCleanup({ bb, db, trackerFor, current, serial, changed, ru
     let archivedNow = 0;
     for (const target of targets(repo, ids, await everyThread())) {
       const { thread } = target;
+      if (environments && !(thread.environmentId && environments.has(thread.environmentId))) continue;
       if (thread.archivedAt !== null) {
         remember(repo, target, seen_at);
         continue;
@@ -372,7 +377,15 @@ export function createCleanup({ bb, db, trackerFor, current, serial, changed, ru
    */
   async function sweep(repo: string, id: string, snapshot: Snapshot): Promise<string | void> {
     let record = recordOf(repo, id);
-    const listedOpen = snapshot.open.some((issue) => issue.id === id);
+    const listed = snapshot.open.find((issue) => issue.id === id);
+    const listedOpen = listed !== undefined;
+    if (listed) {
+      for (const sub of listed.subIssues) {
+        if (!sub.local) continue;
+        await sweepSubtask(repo, sub)
+          .catch((error) => bb.log.warn(`cleanup of ${repo}#${sub.id} failed: ${String(error)}`));
+      }
+    }
     if (listedOpen && !record) return;
     // The open list is capped, so only a full one can miss a reopening.
     const finished = record && record.threads_done_at !== null && record.branches_done_at !== null;
@@ -394,6 +407,42 @@ export function createCleanup({ bb, db, trackerFor, current, serial, changed, ru
     if (!record.asked && Date.now() - record.seen_at < CLEANUP_DELAY_MS) return;
     if (record.threads_done_at !== null && record.branches_done_at !== null) return;
     await run(record, unit(repo, issue, snapshot.open));
+  }
+
+  /**
+   * Archives the threads in a closed sub-issue's own worktree, the same way as an
+   * issue's, once it has been closed as completed for a while. The Design thread
+   * of a subtask is in the issue's worktree, so it is left to the issue. A dirty
+   * worktree stays until the issue's Done row is confirmed. Runs inside the
+   * issue's chain.
+   */
+  async function sweepSubtask(repo: string, sub: SubIssue): Promise<void> {
+    let record = recordOf(repo, sub.id);
+    if (sub.state === "open") {
+      if (record) forget(repo, sub.id);
+      return;
+    }
+    const worktree = db.prepare("SELECT thread_id, environment_id FROM worktrees WHERE repo = ? AND issue = ?")
+      .get(repo, sub.id) as { thread_id: string; environment_id: string | null } | undefined;
+    if (!record && (!worktree || sub.state !== "completed")) return;
+    if (record?.threads_done_at != null) return;
+    if (!record) {
+      // Its branch is deleted with the issue's.
+      db.prepare(
+        "INSERT INTO cleanups (repo, issue, seen_at, branches_done_at) VALUES (?, ?, ?, ?)",
+      ).run(repo, sub.id, Date.now(), Date.now());
+      record = recordOf(repo, sub.id)!;
+    }
+    if (Date.now() - record.seen_at < CLEANUP_DELAY_MS) return;
+    const threads = await everyThread();
+    const environments = new Set<string>();
+    const creator = threads.find((thread) => thread.id === worktree?.thread_id)?.environmentId;
+    for (const environment of [worktree?.environment_id, creator]) if (environment) environments.add(environment);
+    if (environments.size === 0) {
+      db.prepare("UPDATE cleanups SET threads_done_at = ? WHERE repo = ? AND issue = ?").run(Date.now(), repo, sub.id);
+      return;
+    }
+    await archiveThreads(record, new Set([sub.id]), new Set(), environments);
   }
 
   /** The background check's part: every repository with anything recorded. */

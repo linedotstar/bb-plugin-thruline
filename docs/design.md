@@ -30,11 +30,11 @@ Code moves the cards. Agents do the work and report results.
 | --- | --- | --- |
 | Design | The conversation you were already having; writes the design into the issue | You start talking |
 | Lead | Drives the issue to done, however many pull requests; writes no code | You approve the design |
-| Build | Implements one subtask (or the whole issue) on its own branch in the issue's worktree; once its commit passes review, pushes it and opens a PR with `Closes #123` (`Resolves PROJ-123` on a Jira board) | The Lead asks for it |
+| Build | Implements one subtask (or the whole issue) on its own branch in its own worktree; once its commit passes review, pushes it and opens a PR with `Closes #123` (`Resolves PROJ-123` on a Jira board) | The Lead asks for it |
 | Review | A fresh thread that checks one commit against the design, before it is pushed | Build submits a commit |
 | Helpers | Research or side tasks, linked to the same card | A thread needs one |
 
-An issue and its subtasks share one worktree, and only Build changes files in it.
+Each unit of work has a worktree of its own: an issue without sub-issues, or each subtask. Independent subtasks are built at the same time, up to a plugin setting (default 2); subtasks chained with "blocked by" run in order. The issue's Design and Lead threads use the issue's worktree. Only Build changes files in a worktree. Subtasks that touch the same files are not kept apart: each pull request merges on its own, and a conflict is handled like any pull request that falls behind. The Design thread can serialise two subtasks with a "blocked by" link.
 
 ### What lives where
 
@@ -75,7 +75,7 @@ A **Track** button on a thread puts it in Talking. From there you can promote it
 
 ### After an issue closes
 
-- Ten minutes after an issue is seen closed as completed, its threads and its sub-issues' are archived, with their child threads, so bb removes the worktree. Other close reasons, and doing it at once, take the **Archive** button on the Done row.
+- Ten minutes after an issue is seen closed as completed, its threads and its sub-issues' are archived, with their child threads, so bb removes the worktree. A sub-issue closed while its issue is open has the threads of its own worktree archived on their own, by the same rules. Other close reasons, and doing it at once, take the **Archive** button on the Done row.
 - Pinned, working and waiting threads are left, as is every thread of a worktree with uncommitted changes until you confirm.
 - Each closing is cleaned once. Reopening starts over.
 - A local `thruline/<number>` branch is then deleted when its tip is in a merged pull request. Nothing on GitHub changes.

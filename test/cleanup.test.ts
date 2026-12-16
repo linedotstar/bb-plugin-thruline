@@ -345,6 +345,77 @@ describe("cleaning up a closed issue", () => {
   });
 });
 
+describe("a closed sub-issue's own worktree", () => {
+  const split = () => {
+    const w = world([
+      { number: 1, state: "OPEN", labels: ["thruline:building"] },
+      { number: 2, state: "OPEN", labels: [], parent: 1 },
+      { number: 3, state: "OPEN", labels: [], parent: 1 },
+    ]);
+    w.environment("env_1");
+    w.environment("env_2");
+    w.environment("env_3");
+    w.add("lead", "1", { environmentId: "env_1" }, "lead");
+    w.add("design2", "2", { environmentId: "env_1" }, "design");
+    w.add("build2", "2", { environmentId: "env_2" });
+    w.add("review2", "2", { environmentId: "env_2" }, "review");
+    w.add("helper2", null, { environmentId: "env_2", parentThreadId: "build2" });
+    w.add("build3", "3", { environmentId: "env_3" });
+    const insert = w.db().prepare(
+      "INSERT INTO worktrees (repo, issue, thread_id, environment_id) VALUES ('me/app', ?, ?, ?)",
+    );
+    insert.run("1", "lead", "env_1");
+    insert.run("2", "build2", "env_2");
+    insert.run("3", "build3", "env_3");
+    return w;
+  };
+
+  it("is archived with its threads and helpers, and nothing of its siblings or the issue", async () => {
+    const w = split();
+    w.close(2);
+    await w.check();
+    w.later(9);
+    await w.check();
+    expect(w.archivedIds()).toEqual([]);
+    w.later(2);
+    await w.check();
+    expect(w.archivedIds()).toEqual(["build2", "helper2", "review2"]);
+  });
+
+  it("waits for working threads, and keeps a dirty worktree until the issue is cleaned up", async () => {
+    const w = split();
+    w.patch("review2", { status: "active" });
+    w.changes.set("/worktrees/env_2", " M app.ts\n");
+    w.close(2);
+    await w.clean();
+    expect(w.archivedIds()).toEqual([]);
+    w.patch("review2", { status: "idle" });
+    await w.check();
+    expect(w.archivedIds()).toEqual([]);
+    w.close(3);
+    w.close(1);
+    await w.clean();
+    expect(w.archivedIds()).toEqual(["build3", "design2", "lead"]);
+    expect(await w.button(["env_2"])).toMatchObject({ unconfirmed: [] });
+    expect(w.archivedIds()).toEqual(["build2", "build3", "design2", "helper2", "lead", "review2"]);
+  });
+
+  it("is left alone for a sub-issue closed as not planned, or reopened before its time", async () => {
+    const w = split();
+    w.close(2, "NOT_PLANNED");
+    await w.clean();
+    expect(w.archivedIds()).toEqual([]);
+    w.reopen(2);
+    w.close(2);
+    await w.check();
+    w.reopen(2);
+    await w.check();
+    w.later();
+    await w.check();
+    expect(w.archivedIds()).toEqual([]);
+  });
+});
+
 describe("a linked issue that became a sub-issue", () => {
   it("is cleaned with its parent", async () => {
     const w = world([

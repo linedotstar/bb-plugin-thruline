@@ -18,19 +18,30 @@ export function waitingOn(sub: SubIssue): string | null {
   return waitsNote(sub.waitsOn);
 }
 
+/** How many subtasks of one issue are built at once unless the setting says otherwise. */
+export const DEFAULT_PARALLEL = 2;
+
+/** The setting as a count of at least one. */
+export const parallelLimit = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : DEFAULT_PARALLEL;
+
 /**
- * Subtasks are worked one at a time. `active` is the one under way; otherwise
- * `next` is the first in GitHub's order that is approved and not blocked.
+ * `active` are the subtasks under way. Up to `limit` run at once, so `next` are
+ * the first ones in GitHub's order that are approved, not started and not
+ * blocked, as many as there is room for. A subtask blocked by a sibling still
+ * under way is blocked by an open issue, so chains stay in order.
  */
-export function pickSubtask(
+export function pickSubtasks(
   subtasks: SubIssue[],
   approved: ReadonlySet<string>,
   started: ReadonlySet<string>,
-): { active: string | null; next: string | null } {
+  limit: number,
+): { active: string[]; next: string[] } {
   const open = subtasks.filter((sub) => sub.state === "open" && sub.local);
-  const active = open.find((sub) => started.has(sub.id))?.id ?? null;
-  const next = active === null
-    ? open.find((sub) => approved.has(sub.id) && sub.waitsOn.length === 0)?.id ?? null
-    : null;
+  const active = open.filter((sub) => started.has(sub.id)).map((sub) => sub.id);
+  const next = open
+    .filter((sub) => !started.has(sub.id) && approved.has(sub.id) && sub.waitsOn.length === 0)
+    .slice(0, Math.max(0, limit - active.length))
+    .map((sub) => sub.id);
   return { active, next };
 }

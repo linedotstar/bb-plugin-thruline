@@ -2,8 +2,8 @@
 // each commit before it is pushed and send findings back. GitHub owns the stage
 // and the subtasks; the tables here only record what was already started or acted
 // on, so a repeated trigger or a restart does nothing twice. A unit of work is one sub-issue, or an issue that
-// has none, and each has its own Build thread, reviews and pull request. All
-// the threads of an issue share one worktree.
+// has none, and each has its own Build thread, reviews, pull request and worktree.
+// The issue's Lead and Design threads share the issue's own.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { issueLabel, kindFor } from "./dialect";
 import { ROLE_TITLES, STAGE_TITLES, threadState, type Role, type Size, type ThreadState } from "./board";
@@ -155,7 +155,7 @@ export const MIGRATIONS = [
     thread_id TEXT NOT NULL,
     text TEXT NOT NULL
   )`,
-  // The worktree shared by an issue and its subtasks.
+  // The worktree of an issue, or later of a subtask.
   `CREATE TABLE worktrees (
     repo TEXT NOT NULL,
     issue INTEGER NOT NULL,
@@ -347,6 +347,10 @@ export const MIGRATIONS = [
   // plugin SDK notes by its place among all the statements, the two in server.ts before these included.
   `CREATE TABLE recording (since INTEGER NOT NULL)`,
   `INSERT INTO recording SELECT applied_at FROM _bb_migrations WHERE id = ${INTERRUPTIONS_MIGRATION}`,
+  // A subtask has a worktree of its own. Those already under way keep the issue's, where their threads are.
+  `INSERT OR IGNORE INTO worktrees (repo, issue, thread_id, environment_id)
+   SELECT b.repo, b.issue, w.thread_id, w.environment_id FROM builds b
+   JOIN worktrees w ON w.repo = b.repo AND w.issue = b.parent WHERE b.parent IS NOT NULL`,
 ];
 
 /** Every review of the repository's units, in the order their commits were first handed over. */
@@ -378,6 +382,8 @@ interface FlowDeps {
   leader(): Promise<{ providerId: string; model: string }>;
   /** The bots whose reviews and comments are sent, as `botName` gives them. */
   reviewBots(): Promise<ReadonlySet<string>>;
+  /** How many subtasks of one issue are built at once. */
+  parallelLimit(): Promise<number>;
 }
 
 export interface LiveThread {
@@ -395,7 +401,7 @@ type Spawned = {
 };
 
 /** What the Lead's side (lib/lead.ts) needs from here. */
-export interface FlowContext extends Pick<FlowDeps, "bb" | "trackerFor" | "db" | "changed" | "allThreads"> {
+export interface FlowContext extends Pick<FlowDeps, "bb" | "trackerFor" | "db" | "changed" | "allThreads" | "parallelLimit"> {
   serial<T>(repo: string, id: string | "queue", work: () => Promise<T>): Promise<T>;
   /** What is held and refused while an issue is set aside. */
   aside: Pick<ReturnType<typeof createAside>, "paused" | "holds">;
@@ -407,7 +413,7 @@ export interface FlowContext extends Pick<FlowDeps, "bb" | "trackerFor" | "db" |
     title: string,
     prompt: string,
     metadata: Spawned,
-    /** The issue whose worktree the thread uses: for a subtask, its parent. */
+    /** The unit whose worktree the thread uses: a subtask's own, else the issue's. */
     owner: string,
     execution?: { providerId?: string; model?: string },
   ): Promise<string>;
@@ -440,7 +446,7 @@ const stalled = (thread: LiveThread, since: number) =>
   thread.state === "idle" && Date.now() - Math.max(thread.updatedAt, since) >= STALL_MS;
 
 export function createFlow({
-  bb, trackerFor, items, codeHost, current, db, projects, allThreads, unitThreads, cleanUp, changed, queue, builder, reviewer, leader, reviewBots,
+  bb, trackerFor, items, codeHost, current, db, projects, allThreads, unitThreads, cleanUp, changed, queue, builder, reviewer, leader, reviewBots, parallelLimit,
 }: FlowDeps) {
   // The latest thing that went wrong on a card, shown until it next succeeds.
   const errors = new Map<string, string>();
@@ -453,7 +459,7 @@ export function createFlow({
   const keyOf = (repo: string, id: string) => `${repo}#${id}`;
   const leadKey = (repo: string, id: string) => `${keyOf(repo, id)}:lead`;
 
-  /** Runs one piece of work at a time for a card, the outbox or an issue's worktree. */
+  /** Runs one piece of work at a time for a card, the outbox or a unit's worktree. */
   function serial<T>(repo: string, id: string | "queue" | `worktree:${string}`, work: () => Promise<T>): Promise<T> {
     const key = `${repo}#${id}`;
     const next = (chains.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
@@ -552,7 +558,7 @@ export function createFlow({
     execution: { providerId?: string; model?: string } = {},
   ): Promise<string> {
     const { repo } = metadata;
-    // One at a time, so two starts cannot each create the issue's worktree.
+    // One at a time, so two starts cannot each create the unit's worktree.
     return serial(repo, `worktree:${owner}`, async () => {
       const existing = await alreadyStarted(metadata);
       if (existing) {
@@ -612,7 +618,7 @@ export function createFlow({
         `Build ${issueLabel(id)}: ${title}`,
         buildRules(ref),
         { role: "build", repo, issue: id },
-        parent ?? id,
+        id,
         execution(await builder()),
       );
       db.transaction(() => {
@@ -650,6 +656,7 @@ export function createFlow({
     startBuild, stalled,
     blocker: (...args) => blocker(...args),
     leadExecution: async () => execution(await leader()),
+    parallelLimit,
   });
 
   /** The units of an issue, each with whether its size may still be set. */
@@ -787,6 +794,7 @@ export function createFlow({
       // Approved again, or a new Lead: existing Build threads have to be told to build again.
       db.prepare("UPDATE builds SET state = 'started' WHERE repo = ? AND (issue = ? OR parent = ?)").run(repo, id, id);
     }
+    await lead.refreshLimit();
     const next = lead.wanted(repo, issue);
     if (!current) {
       const threadId = await spawn(
@@ -799,13 +807,13 @@ export function createFlow({
       );
       db.transaction(() => {
         linkThread(threadId, project_id, repo, id, "lead");
-        lead.saveLead(repo, id, { thread_id: threadId, project_id, state: "spawned", notified: next });
+        lead.saveLead(repo, id, { thread_id: threadId, project_id, state: "spawned", notified: next.join(",") || null });
       })();
       current = lead.leadRow(repo, id)!;
     } else if (current.state === "started") {
       await send(current.thread_id, `The design is approved.\n${leadRules(ref, next)}`);
       // Told already, so a retry does not tell it again.
-      lead.saveLead(repo, id, { ...current, state: "spawned", notified: next });
+      lead.saveLead(repo, id, { ...current, state: "spawned", notified: next.join(",") || null });
       current = lead.leadRow(repo, id)!;
     }
     resetRounds(repo, id);
@@ -992,7 +1000,7 @@ export function createFlow({
       `Review ${issueLabel(id)}: ${sha.slice(0, 7)}`,
       reviewRules({ repo, id, parent }, sha),
       { role: "review", repo, issue: id, sha },
-      parent ?? id,
+      id,
       execution(await reviewer()),
     );
     db.transaction(() => {
@@ -1101,7 +1109,7 @@ export function createFlow({
       `Build ${issueLabel(id)}: ${title}`,
       replacementRules({ repo, id, parent }, pr.url, submitted),
       { role: "build", repo, issue: id },
-      parent ?? id,
+      id,
       execution(await builder()),
     );
   }
