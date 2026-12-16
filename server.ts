@@ -13,7 +13,7 @@ import { createCleanup, type Archived } from "./lib/cleanup";
 import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { COST_ROLES, issueCosts, issueTokens, type LinkedThread, type UsageCache } from "./lib/cost";
 import { botName, createEvents } from "./lib/events";
-import { MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
+import { MIGRATIONS, SUBTASK_WORKTREE_MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
 import { LINE_ITEM_MIGRATIONS, createLineItems } from "./lib/line-items";
 import { localTracker } from "./lib/local-tracker";
 import { ownedTrackers } from "./lib/owned";
@@ -496,6 +496,8 @@ export function createThruline(
       SNAPSHOTS_MIGRATION,
       REPO_TRACKERS_MIGRATION,
       ...LINE_ITEM_MIGRATIONS,
+      // New statements go at the end of this list: migrations are numbered by position.
+      ...SUBTASK_WORKTREE_MIGRATIONS,
     ]);
     // Thruline owns the stage of every issue; the trackers only mirror it.
     const items = createLineItems(db);
