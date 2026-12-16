@@ -2,6 +2,7 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { githubCodeHost } from "../lib/codehost";
+import { restPull, restPulls, graphql, type FakeRestPull } from "./graphql";
 import { MIGRATIONS } from "../lib/flow";
 import { createReads } from "../lib/gh";
 import { SNAPSHOTS_MIGRATION, conditionalReads, createStore } from "../lib/store";
@@ -53,18 +54,7 @@ describe("stored responses", () => {
   });
 });
 
-const rest = (number: number, patch: object = {}) => ({
-  number,
-  html_url: `https://github.com/me/app/pull/${number}`,
-  state: "open",
-  merged_at: null,
-  draft: false,
-  body: `Closes #${number}`,
-  updated_at: "2026-01-01T00:00:00Z",
-  head: { sha: `head${number}` },
-  base: { sha: "base" },
-  ...patch,
-});
+const rest = (number: number, patch: object = {}) => ({ ...restPull(number), ...patch }) as FakeRestPull;
 
 /** What GraphQL says about a pull request unless a test says otherwise: passed and mergeable. */
 const node = (number: number, checks: string | null = "SUCCESS", reviews: string[] = [], patch: object = {}) => ({
@@ -78,33 +68,48 @@ const node = (number: number, checks: string | null = "SUCCESS", reviews: string
 /** The pull requests each query names. */
 const asked = (query: string) => [...query.matchAll(/pullRequest\(number: (\d+)\)/g)].map(([, n]) => Number(n));
 
-/** The REST reads and the GraphQL query, about what a test sets. */
+/** The REST reads and the GraphQL queries, about what a test sets. */
 function repository(count: number, units: number[] = []) {
   const server = {
-    pulls: Array.from({ length: count }, (_, i) => rest(i + 1)) as object[],
+    pulls: Array.from({ length: count }, (_, i) => rest(i + 1)),
     tip: "tip1",
     answer: ((number) => node(number)) as (number: number, query: string) => object | null,
+    /** The queries about pull requests by number, the lookups by branch and the REST reads of the list. */
     queries: [] as string[],
+    lookups: [] as string[],
+    listed: [] as string[],
     units: new Set(units.map(String)),
   };
-  const codeHost = githubCodeHost(async (args) => {
+  const newCodeHost = () => githubCodeHost(async (args) => {
     if (args[1] === "graphql") {
       const query = args[3]!;
+      if (query.includes("headRefName:")) {
+        server.lookups.push(query);
+        return graphql(args, [], new Map(), server.pulls);
+      }
       server.queries.push(query);
       return JSON.stringify({ data: { repository: Object.fromEntries(
         asked(query).map((number) => [`p${number}`, server.answer(number, query)]),
       ) } });
     }
     if (args[1] === "repos/me/app/commits?per_page=1") return JSON.stringify([{ sha: server.tip }]);
-    return JSON.stringify(server.pulls);
-  }, createReads(), true, () => server.units);
+    server.listed.push(args[1]!);
+    return restPulls(args[1]!, server.pulls);
+  }, createReads(), () => server.units);
+  const codeHost = newCodeHost();
+  /** The issues asked about: those of every pull request there is, unless a test says. */
+  let ids: string[] | null = null;
+  const about = (found: string[] | null) => { ids = found; };
+  const issuesOf = () => ids ?? server.pulls.map((pull) => String(pull.number));
   /** What one read asked GraphQL about, query by query. */
-  const reads = async () => {
+  const reads = async (host = codeHost) => {
     server.queries.length = 0;
-    const found = await codeHost.pullRequests("me/app");
+    server.lookups.length = 0;
+    server.listed.length = 0;
+    const found = await host.pullRequests("me/app", issuesOf());
     return { found, asked: server.queries.map(asked) };
   };
-  return { server, codeHost, reads };
+  return { server, codeHost, reads, about, newCodeHost, issuesOf };
 }
 
 describe("checks and reviews", () => {
@@ -304,7 +309,135 @@ describe("when a pull request is read again", () => {
     const running = store.sync("me/app");
     await store.read("me/app", true);
     await running;
-    expect(calls).toEqual(["read", "read", "refresh", "read"]);
+    // The running sync had not yet reached the code host, so it reads once the user has asked.
+    expect(calls).toEqual(["read", "refresh", "read", "read"]);
+  });
+});
+
+describe("looking pull requests up from the issues", () => {
+  const at = (n: number) => new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString();
+  /** A repository of this many pull requests, the newest number the newest update, each closing the issue of its number. */
+  const large = (count: number) => {
+    const world = repository(0);
+    world.server.pulls = Array.from({ length: count }, (_, i) => {
+      const number = i + 1;
+      // The oldest five are merged.
+      return rest(number, number <= 5
+        ? { state: "closed", merged_at: at(number), created_at: at(0), updated_at: at(number) }
+        : { updated_at: at(number) });
+    });
+    return world;
+  };
+  const tracked = ["1", "2", "3", "4", "5"];
+
+  it("reads a repository of 10,000 pull requests in a few bounded calls, and finds the oldest", async () => {
+    const world = large(10_000);
+    world.about(tracked);
+    const { found } = await world.reads();
+    expect([...found].map(([issue, pr]) => [issue, pr.number, pr.state])).toEqual(tracked.map((id) => [id, Number(id), "merged"]));
+    const { server } = world;
+    // The first page, one batch of lookups, and nothing else.
+    expect(server.listed).toHaveLength(1);
+    expect(server.lookups).toHaveLength(1);
+    expect(server.listed.concat(server.lookups).length).toBeLessThanOrEqual(2);
+    for (const path of server.listed) expect(Number(/[&?]page=(\d+)/.exec(path)?.[1] ?? 1)).toBeLessThanOrEqual(3);
+  });
+
+  it("asks nothing but the list when nothing changed", async () => {
+    const world = large(10_000);
+    world.about(tracked);
+    await world.reads();
+    const again = await world.reads();
+    expect(again.found.size).toBe(5);
+    expect(world.server.listed).toHaveLength(1);
+    expect(world.server.lookups).toEqual([]);
+    expect(again.asked).toEqual([]);
+  });
+
+  it("looks up in batches of 25 issues", async () => {
+    const world = large(10_000);
+    world.about(Array.from({ length: 60 }, (_, i) => String(i + 1)));
+    await world.reads();
+    expect(world.server.lookups).toHaveLength(3);
+    world.about(Array.from({ length: 61 }, (_, i) => String(i + 1)));
+    await world.reads();
+    // Only the new one.
+    expect(world.server.lookups).toHaveLength(1);
+  });
+
+  it("finds a tracked item's pull request by its branch after a restart, whatever its body says", async () => {
+    const world = repository(0);
+    world.server.pulls = [
+      rest(7, { body: "No keyword here.", head: { ref: "thruline/3", sha: "h7" } }),
+      // Its branch is a fork's, which is nobody's to name.
+      rest(8, { body: "", head: { ref: "thruline/4", sha: "h8", repo: { full_name: "other/app" } } }),
+    ];
+    world.about(["3", "4"]);
+    const first = await world.reads();
+    expect([...first.found.keys()]).toEqual(["3"]);
+    const restarted = await world.reads(world.newCodeHost());
+    expect(restarted.found.get("3")).toMatchObject({ number: 7, fork: false });
+  });
+
+  it("finds a fork's pull request that closes the issue", async () => {
+    const world = repository(0);
+    world.server.pulls = [rest(7, { body: "Closes #3", head: { ref: "patch-1", sha: "h7", repo: { full_name: "other/app" } } })];
+    world.about(["3"]);
+    expect((await world.reads()).found.get("3")).toMatchObject({ number: 7, fork: true });
+  });
+
+  it("keeps the newest pull request of an issue, however it stands, and none that was closed without merging", async () => {
+    const world = repository(0);
+    world.server.pulls = [
+      rest(4, { body: "Closes #1" }), rest(5, { body: "Closes #1", state: "closed", merged_at: at(1) }), rest(6, { body: "Closes #1", state: "closed" }),
+      rest(8, { body: "Closes #2, closes #3", draft: true }),
+    ];
+    world.about(["1", "2", "3"]);
+    const { found } = await world.reads();
+    expect(found.get("1")).toMatchObject({ number: 5, state: "merged" });
+    expect(found.get("2")).toMatchObject({ number: 8, state: "draft" });
+    expect(found.get("3")).toMatchObject({ number: 8, state: "draft" });
+  });
+
+  it("applies pull requests updated, merged and closed since", async () => {
+    const world = repository(3);
+    world.about(["1", "2", "3", "4"]);
+    const first = await world.reads();
+    expect([...first.found].map(([issue, pr]) => [issue, pr.state])).toEqual([["1", "open"], ["2", "open"], ["3", "open"]]);
+    world.server.pulls = [
+      rest(1, { state: "closed", merged_at: at(10), updated_at: at(10) }),
+      rest(2),
+      rest(3, { state: "closed", updated_at: at(11) }),
+      rest(4, { updated_at: at(12) }),
+    ];
+    const { found } = await world.reads();
+    expect([...found].map(([issue, pr]) => [issue, pr.number, pr.state])).toEqual([["1", 1, "merged"], ["2", 2, "open"], ["4", 4, "open"]]);
+  });
+
+  it("starts again from the issues when more changed than a bounded read sees", async () => {
+    const world = repository(3);
+    world.about(["1", "2", "3", "4"]);
+    await world.reads();
+    world.server.pulls = [
+      rest(2, { state: "closed", updated_at: at(1000) }),
+      ...Array.from({ length: 400 }, (_, i) => rest(100 + i, { body: "", updated_at: at(10 + i) })),
+      rest(1), rest(3),
+      rest(4, { updated_at: at(5) }),
+    ];
+    const { found } = await world.reads();
+    expect([...found.keys()]).toEqual(["1", "3", "4"]);
+    expect(world.server.lookups.length).toBeGreaterThan(0);
+    for (const path of world.server.listed) expect(Number(/[&?]page=(\d+)/.exec(path)?.[1] ?? 1)).toBeLessThanOrEqual(3);
+  });
+
+  it("returns the merged pull requests of the issues asked about, from the same 10,000", async () => {
+    const world = large(10_000);
+    const merged = await world.codeHost.mergedPulls("me/app", ["2", "3", "9000"]);
+    expect(merged.sort((a, b) => a.number - b.number)).toEqual([
+      { number: 2, issues: ["2"], createdAt: Date.parse(at(0)), mergedAt: Date.parse(at(2)) },
+      { number: 3, issues: ["3"], createdAt: Date.parse(at(0)), mergedAt: Date.parse(at(3)) },
+    ]);
+    expect(world.server.listed).toHaveLength(1);
   });
 });
 

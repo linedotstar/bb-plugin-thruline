@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bindRepo } from "../lib/dialect";
 import { createThruline } from "../server";
 import { SITE, TOKEN, fakeJira, type Fake } from "./fake-jira";
+import { graphql, restPull, restPulls } from "./graphql";
 
 const SHA = "a".repeat(40);
 
@@ -12,17 +13,20 @@ async function world(extra: Fake[] = []) {
   vi.stubGlobal("fetch", fake.fetchImpl);
   const prs: Array<{ number: number; state: string; body: string; head?: string }> = [];
   const closed: number[] = [];
+  /** A pull request's last update moves with what it says, for those that change. */
+  const listed = () => prs.map((pr) => restPull(pr.number, {
+    state: pr.state === "OPEN" ? "open" : "closed",
+    merged_at: pr.state === "MERGED" ? "2026-01-02T00:00:00Z" : null,
+    body: pr.body,
+    updated_at: pr.state === "MERGED" ? "2026-01-03T00:00:00Z" : "2026-01-01T00:00:00Z",
+    head: { ref: `branch${pr.number}`, sha: pr.head ?? SHA },
+  }));
   const runGh = async (args: string[]): Promise<string> => {
-    if (args[0] === "pr" && args[1] === "list") {
-      return JSON.stringify(prs.map((pr) => ({
-        number: pr.number, url: `https://github.com/me/app/pull/${pr.number}`, state: pr.state, isDraft: false,
-        reviewDecision: "", mergeable: "MERGEABLE", statusCheckRollup: [], headRefOid: pr.head ?? SHA, baseRefOid: "b".repeat(40),
-        isCrossRepository: false, closingIssuesReferences: [], body: pr.body,
-      })));
-    }
+    if (args[0] === "api" && args[1]?.startsWith("repos/me/app/pulls?state=all")) return restPulls(args[1], listed());
     if (args[0] === "pr" && args[1] === "close") { closed.push(Number(args[2])); return ""; }
     if (args[0] === "api" && /pulls\?state=open&head=/.test(args[1] ?? "")) return "[]";
-    if (args[0] === "api" && args[1] === "graphql") return JSON.stringify({ data: { repository: {} } });
+    if (args[0] === "api" && args[1] === "graphql") return graphql(args, [], new Map(), listed());
+    if (args[0] === "api" && args[1] === "repos/me/app/commits?per_page=1") return "[]";
     if (args[0] === "label") return "";
     throw new Error(`unexpected gh ${args.join(" ")}`);
   };

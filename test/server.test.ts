@@ -9,7 +9,7 @@ import { stageOf } from "../lib/tracker";
 import { createThruline } from "../server";
 import { MIGRATIONS } from "../lib/flow";
 import { createInterruptions } from "../lib/interruptions";
-import { graphql } from "./graphql";
+import { graphql, restPull, restPulls, type FakeRestPull, type GraphqlPull } from "./graphql";
 
 interface FakeIssue {
   number: number;
@@ -22,7 +22,7 @@ interface FakeIssue {
 }
 
 /** An in-memory stand-in for the `gh` commands the plugin runs. */
-function fakeGh(issues: FakeIssue[] = [], prs: object[] = []) {
+function fakeGh(issues: FakeIssue[] = [], prs: FakeRestPull[] = [], details = new Map<number, GraphqlPull>()) {
   const calls: string[][] = [];
   const flag = (args: string[], name: string) =>
     args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
@@ -32,8 +32,10 @@ function fakeGh(issues: FakeIssue[] = [], prs: object[] = []) {
     const [area, verb, id] = args;
     const issue = issues.find((candidate) => candidate.number === Number(id));
     if (area === "label") return "";
-    if (area === "pr") return JSON.stringify(prs);
-    if (area === "api") return graphql(args, issues);
+    if (area === "pr") return "[]";
+    if (/^repos\/[^/]+\/[^/]+\/pulls\?state=all/.test(verb ?? "")) return restPulls(verb!, prs);
+    if (/^repos\/[^/]+\/[^/]+\/commits\?per_page=1$/.test(verb ?? "")) return JSON.stringify([{ sha: "tip" }]);
+    if (area === "api") return graphql(args, issues, details, prs);
     if (verb === "create") {
       const number = issues.length + 1;
       issues.push({
@@ -64,16 +66,16 @@ const project = { id: "proj_1", name: "app", gitRemoteUrl: "https://github.com/m
 const second = { id: "proj_2", name: "site", gitRemoteUrl: "https://github.com/me/site.git" };
 
 async function setup(
-  issues: FakeIssue[] = [], prs: object[] = [], extra: ReturnType<typeof makeThreadResponse>[] = [],
-  settings: Record<string, string> = {},
+  issues: FakeIssue[] = [], prs: FakeRestPull[] = [], extra: ReturnType<typeof makeThreadResponse>[] = [],
+  settings: Record<string, string> = {}, details = new Map<number, GraphqlPull>(),
 ) {
-  const gh = fakeGh(issues, prs);
-  // While `down`, every call fails. A call naming `hold.area` waits, after reading, until released.
-  const state: { down: boolean; hold: { area: string; until: Promise<void> } | null } = { down: false, hold: null };
+  const gh = fakeGh(issues, prs, details);
+  // While `down`, every call fails. A read of `hold.path` waits, after reading, until released.
+  const state: { down: boolean; hold: { path: string; until: Promise<void> } | null } = { down: false, hold: null };
   const run = async (args: string[]) => {
     if (state.down) throw new Error("GitHub: rate limited");
     const out = await gh.run(args);
-    if (state.hold && args[0] === state.hold.area) await state.hold.until;
+    if (state.hold && args[1]?.startsWith(state.hold.path)) await state.hold.until;
     return out;
   };
   const threads = [
@@ -473,24 +475,22 @@ describe("card status and chips", () => {
   });
 
   it("shows each thread's role, helpers included, and the pull request that closes the issue", async () => {
-    const raw = (number: number, state: string, repo = "me/app") => ({
-      number,
-      url: `https://github.com/me/app/pull/${number}`,
-      state,
-      isDraft: false,
-      headRefOid: "a".repeat(40),
-      baseRefOid: "b".repeat(40),
-      isCrossRepository: false,
-      reviewDecision: "",
-      statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }],
-      closingIssuesReferences: [{ number: 1, url: `https://github.com/${repo}/issues/1` }],
-    });
-    const prs = [raw(5, "MERGED"), raw(4, "OPEN"), raw(6, "CLOSED"), raw(7, "OPEN", "me/other")];
+    const sha = "a".repeat(40);
+    const raw = (number: number, patch: Partial<FakeRestPull> = {}) =>
+      restPull(number, { body: "Closes #1", head: { ref: `feature${number}`, sha }, ...patch });
+    const prs = [
+      raw(3, { state: "closed", merged_at: "2026-01-02T00:00:00Z" }),
+      raw(4),
+      raw(6, { state: "closed" }),
+      raw(7, { body: "Closes me/other#1" }),
+    ];
+    const failing = new Map([[4, { head: sha, checks: [{ name: "test", status: "COMPLETED", conclusion: "FAILURE" }] }]]);
     const grandchild = makeThreadResponse({ id: "thr_4", projectId: "proj_1", parentThreadId: "thr_2", status: "error" });
-    const { call, board } = await setup([open(1)], prs, [grandchild]);
+    const { call, board } = await setup([open(1)], prs, [grandchild], {}, failing);
     await call("track", { threadId: "thr_1" });
     await call("attach", { threadId: "thr_1", projectId: "proj_1", id: "1", role: "build" });
     const [card] = (await board()).cards;
+    // Neither the pull request closed without merging nor the one that closes another repository's issue.
     expect(card.pr).toMatchObject({ number: 4, state: "open", checks: "failing" });
     expect(card.threads).toMatchObject([
       { threadId: "thr_1", role: "build" },
@@ -526,7 +526,7 @@ describe("reading GitHub from the store", () => {
     expect(stages(await board())).toEqual(["ready", "talking"]);
 
     let release!: () => void;
-    state.hold = { area: "pr", until: new Promise<void>((resolve) => { release = resolve; }) };
+    state.hold = { path: "repos/me/app/pulls", until: new Promise<void>((resolve) => { release = resolve; }) };
     const reading = board(true);
     // Long enough for the sync to have read the issues as they were.
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -629,14 +629,15 @@ describe("stats", () => {
           { event: "closed", created_at: now },
         ]);
       }
-      if (path.startsWith("repos/me/app/pulls?state=closed")) {
-        const pr = { number: 9, created_at: now, merged_at: now, body: "Closes #1" };
-        return JSON.stringify([pr, { ...pr, number: 10, merged_at: null }]);
-      }
+      const pulls = [
+        restPull(9, { state: "closed", created_at: now, merged_at: now, updated_at: now, body: "Closes #1" }),
+        restPull(10, { state: "closed", created_at: now, updated_at: now, body: "Closes #1" }),
+      ];
+      if (path.startsWith("repos/me/app/pulls?state=all")) return restPulls(path, pulls);
       if (path === "repos/me/app/pulls/9") return JSON.stringify({ additions: 12, deletions: 3 });
       if (args[0] === "api" && args[1] === "graphql") {
         const states = args.find((arg) => arg.startsWith("query="))!.includes("states: [CLOSED]") ? "CLOSED" : "OPEN";
-        return graphql(args, states === "CLOSED" ? [{ number: 1, state: "CLOSED", stateReason: "COMPLETED", closedAt: now, labels: ["thruline:building", "size:M"] }] : []);
+        return graphql(args, states === "CLOSED" ? [{ number: 1, state: "CLOSED", stateReason: "COMPLETED", closedAt: now, labels: ["thruline:building", "size:M"] }] : [], new Map(), pulls);
       }
       return gh.run(args);
     };
@@ -665,11 +666,10 @@ describe("stats", () => {
     const merged = new Date().toISOString();
     const issues = Array.from({ length: 201 }, (_, i) => ({ number: i + 1, state: "OPEN", labels: ["thruline:building"] }));
     const run = async (args: string[]) => {
-      if (args[1]?.startsWith("repos/me/app/pulls?state=closed")) {
-        return JSON.stringify([{ number: 900, created_at: merged, merged_at: merged, body: "Closes #201" }]);
-      }
+      const pulls = [restPull(900, { state: "closed", created_at: merged, merged_at: merged, updated_at: merged, body: "Closes #201" })];
+      if (args[1]?.startsWith("repos/me/app/pulls?state=all")) return restPulls(args[1], pulls);
       const closedList = args.some((arg) => arg.startsWith("query=") && arg.includes("states: [CLOSED]"));
-      return graphql(args, closedList ? [] : issues);
+      return graphql(args, closedList ? [] : issues, new Map(), pulls);
     };
     const { bb, harness } = createFakePluginHost({
       pluginId: "thruline",

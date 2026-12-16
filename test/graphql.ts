@@ -16,16 +16,88 @@ export interface GraphqlIssue {
 
 export interface GraphqlPull {
   head: string;
+  /** What GitHub says it can do: "MERGEABLE" unless a test says otherwise. */
+  mergeable?: string;
   checks: Array<{ name: string; status: string; conclusion: string | null }>;
   reviews?: object[];
   comments?: object[];
   threads?: object[];
 }
 
+/** A pull request as REST lists it. */
+export interface FakeRestPull {
+  number: number;
+  html_url: string;
+  state: "open" | "closed";
+  merged_at: string | null;
+  draft: boolean;
+  body: string | null;
+  created_at: string;
+  updated_at: string;
+  head: { ref: string; sha: string; repo?: { full_name: string } | null };
+  base: { sha: string };
+}
+
+export const restPull = (number: number, patch: Partial<FakeRestPull> = {}): FakeRestPull => ({
+  number,
+  html_url: `https://github.com/me/app/pull/${number}`,
+  state: "open",
+  merged_at: null,
+  draft: false,
+  body: `Closes #${number}`,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+  head: { ref: `thruline/${number}`, sha: `head${number}` },
+  base: { sha: "base" },
+  ...patch,
+});
+
+/** GitHub's `repos/{repo}/pulls` list: newest update first, a page of `per_page`. */
+export function restPulls(path: string, pulls: readonly FakeRestPull[]): string {
+  const query = new URLSearchParams(path.split("?")[1]);
+  const size = Number(query.get("per_page") ?? 30);
+  const page = Number(query.get("page") ?? 1);
+  const wanted = pulls.filter((pull) => query.get("state") === "all" || query.get("state") === pull.state);
+  const ordered = query.get("sort") === "updated"
+    ? [...wanted].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.number - a.number)
+    : [...wanted].sort((a, b) => b.number - a.number);
+  return JSON.stringify(ordered.slice((page - 1) * size, page * size));
+}
+
+/** The answer to the query that looks pull requests up by branch and by closing reference. */
+function lookUp(query: string, repo: string, pulls: readonly FakeRestPull[]): string {
+  const node = (pull: FakeRestPull) => ({
+    number: pull.number,
+    url: pull.html_url,
+    state: pull.merged_at ? "MERGED" : pull.state === "open" ? "OPEN" : "CLOSED",
+    isDraft: pull.draft,
+    isCrossRepository: (pull.head.repo?.full_name ?? repo).toLowerCase() !== repo.toLowerCase(),
+    headRefOid: pull.head.sha,
+    baseRefOid: pull.base.sha,
+    headRefName: pull.head.ref,
+    body: pull.body,
+    createdAt: pull.created_at,
+    updatedAt: pull.updated_at,
+    mergedAt: pull.merged_at,
+  });
+  const newest = (found: FakeRestPull[]) =>
+    found.sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 10).map(node);
+  const found: Record<string, unknown> = {};
+  for (const [, alias, ref] of query.matchAll(/(b\d+): pullRequests\(headRefName: ("[^"]*")/g)) {
+    found[alias!] = { nodes: newest(pulls.filter((pull) => pull.head.ref === JSON.parse(ref!))) };
+  }
+  for (const [, alias, number] of query.matchAll(/(c\d+): issue\(number: (\d+)\)/g)) {
+    const closes = new RegExp(`\\b(?:closes|fixes|resolves) #${number}\\b`, "i");
+    found[alias!] = { closedByPullRequestsReferences: { nodes: newest(pulls.filter((pull) => closes.test(pull.body ?? ""))) } };
+  }
+  return JSON.stringify({ data: { repository: found } });
+}
+
 export function graphql(
   args: string[],
   issues: GraphqlIssue[],
   pulls: ReadonlyMap<number, GraphqlPull> = new Map(),
+  lookups: readonly FakeRestPull[] = [],
 ): string {
   // Whoever is signed in, whom every issue of the fixtures is assigned to.
   if (args[1] === "user") return JSON.stringify({ login: "tester" });
@@ -33,6 +105,7 @@ export function graphql(
     args.find((arg, i) => (args[i - 1] === "-f" || args[i - 1] === "-F") && arg.startsWith(`${name}=`))
       ?.slice(name.length + 1);
   const repo = `${value("owner")}/${value("name")}`;
+  if (value("query")!.includes("headRefName:")) return lookUp(value("query")!, repo, lookups);
   if (value("query")!.includes("pullRequest(number:")) {
     const asked = [...value("query")!.matchAll(/(p\d+): pullRequest\(number: (\d+)\)/g)];
     const found = Object.fromEntries(asked.map(([, alias, number]) => {
@@ -42,9 +115,13 @@ export function graphql(
         nodes: pull.checks.map((check) => ({ ...check, detailsUrl: `https://ci/${check.name}` })),
       };
       const page = (nodes: object[] = []) => ({ pageInfo: { hasNextPage: false, endCursor: "" }, nodes });
+      const failed = pull?.checks.some((check) => ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED"].includes(check.conclusion ?? ""));
+      const running = pull?.checks.some((check) => check.status !== "COMPLETED");
+      const state = !pull?.checks.length ? undefined : failed ? "FAILURE" : running ? "PENDING" : "SUCCESS";
       return [alias, pull && {
         headRefOid: pull.head,
-        commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] },
+        mergeable: pull.mergeable ?? "MERGEABLE",
+        commits: { nodes: [{ commit: { statusCheckRollup: { state, contexts } } }] },
         reviews: page(pull.reviews),
         comments: page(pull.comments),
         reviewThreads: page(pull.threads),

@@ -47,6 +47,7 @@ function world(issues: GraphqlIssue[] = [{ number: 1, state: "OPEN", labels: ["t
       return "";
     }
     if (area === "pr") return "[]";
+    if (path?.startsWith("repos/me/app/pulls?state=all")) return "[]";
     const found = issues.find((issue) => issue.number === Number(args[2]));
     if (area === "issue" && path === "edit") {
       const values = (name: string) => args.flatMap((arg, i) => (arg === name ? [args[i + 1]!] : []));
@@ -67,7 +68,7 @@ function world(issues: GraphqlIssue[] = [{ number: 1, state: "OPEN", labels: ["t
       if (found instanceof Error) throw found;
       return JSON.stringify(found);
     }
-    if (args.some((arg) => arg.includes("issue(number:"))) gh.views++;
+    if (args.some((arg) => arg.includes("issue(number:") && !arg.includes("headRefName:"))) gh.views++;
     if (gh.unlisted && args.some((arg) => arg.includes("states: [CLOSED]"))) {
       return graphql(args, issues.filter((issue) => issue.state === "OPEN"));
     }

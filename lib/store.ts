@@ -56,6 +56,10 @@ export const KEPT_MS = 30 * 24 * 60 * 60_000;
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
+/** The IDs of these issues and of their sub-issues, which are the units pull requests are built for. */
+export const unitIds = (issues: IssueData[]): string[] =>
+  issues.flatMap((issue) => [issue.id, ...issue.subIssues.filter((sub) => sub.local).map((sub) => sub.id)]);
+
 export interface Snapshot {
   open: IssueData[];
   closed: IssueData[];
@@ -168,12 +172,13 @@ export function createStore(
       let snapshot: Snapshot | null = null;
       let failure: unknown;
       try {
-        const [open, closed, pullRequests, projects] = await Promise.all([
+        // The pull requests are looked up from the issues, so these are read first.
+        const [open, closed, projects] = await Promise.all([
           trackerFor(repo).list(repo, "open", OPEN_LIMIT),
           trackerFor(repo).list(repo, "closed", 30),
-          codeHost.pullRequests(repo),
           trackerFor(repo).projects(repo, OPEN_LIMIT),
         ]);
+        const pullRequests = await codeHost.pullRequests(repo, unitIds([...open, ...closed]));
         snapshot = { open, closed, pullRequests, projects };
       } catch (error) {
         failure = error;

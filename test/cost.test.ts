@@ -183,6 +183,7 @@ describe("the costs call", () => {
       number: 1, title: "Dark mode", state: "OPEN" as const, labels: ["thruline:talking"], comments: [] as string[], body: "",
     }];
     const gh = async (args: string[]) => {
+      if (args[1]?.startsWith("repos/")) return "[]";
       if (args[0] === "api") return graphql(args, issues);
       if (args[0] === "pr") return "[]";
       return "";
