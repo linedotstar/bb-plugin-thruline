@@ -67,7 +67,7 @@ async function world(extra: Fake[] = []) {
   await call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" });
   const cli = (threadId: string, ...argv: string[]) => harness.behavior.runCli(argv, { threadId });
   const check = () => harness.behavior.runSchedule("check");
-  const card = async () => ((await call("board", { projectId: "proj_1", refresh: true })).cards as any[])[0];
+  const card = async () => ((await call("board", { refresh: true })).cards as any[])[0];
   /** Approves PROJ-1 and lets its Lead start the Build thread. */
   const build = async () => {
     await call("approve", { projectId: "proj_1", id: "PROJ-1" });

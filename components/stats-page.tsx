@@ -10,13 +10,13 @@ import {
 } from "../lib/stats";
 import { readRange, readSort, writeRange, writeSort } from "../lib/page-cache";
 import { Button } from "@/components/ui/button";
-import { fieldClass, message } from "@/components/shared";
+import { message } from "@/components/shared";
 
 export const PANEL = "board";
-/** Where the panel opens the stats of a project. */
-export const STATS_PATH = "stats/";
+/** Where the panel opens the stats, which are of all the work. Older links name a project after it; it is ignored. */
+export const STATS_PATH = "stats";
 
-export function ViewSwitch({ view, projectId }: { view: "list" | "stats"; projectId: string | undefined }) {
+export function ViewSwitch({ view }: { view: "list" | "stats" }) {
   const navigate = useBbNavigate();
   return (
     <div role="group" aria-label="View" className="flex gap-1">
@@ -26,10 +26,9 @@ export function ViewSwitch({ view, projectId }: { view: "list" | "stats"; projec
           size="sm"
           variant="ghost"
           aria-pressed={view === each}
-          disabled={!projectId}
           onClick={() => {
             if (each === view) return;
-            navigate.toPluginPanel(PANEL, { subPath: each === "stats" ? `${STATS_PATH}${projectId}` : projectId! });
+            navigate.toPluginPanel(PANEL, each === "stats" ? { subPath: STATS_PATH } : {});
           }}
         >
           {each === "list" ? "List" : "Stats"}
@@ -534,10 +533,8 @@ function Issues({ issues, costs }: { issues: StatsResult["issues"]; costs: CostS
   );
 }
 
-export function StatsPage({ projectId }: { projectId: string }) {
+export function StatsPage() {
   const rpc = useRpc<typeof rpcContract>();
-  const navigate = useBbNavigate();
-  const [projects, setProjects] = useState<Array<{ id: string; name: string }> | null>(null);
   const [range, setRange] = useState<StatsWindow>(() => readRange(localStorage, WINDOWS, "30"));
   const [stats, setStats] = useState<StatsResult | null>(null);
   const [costs, setCosts] = useState<CostStats | null>(null);
@@ -546,20 +543,12 @@ export function StatsPage({ projectId }: { projectId: string }) {
   // Numbers the calls, so a slow answer never replaces that of another window.
   const asked = useRef(0);
 
-  useEffect(() => {
-    localStorage.setItem("thruline:project", projectId);
-  }, [projectId]);
-
-  useEffect(() => {
-    rpc.call("projects").then((result) => setProjects(result.projects), (cause) => setError(message(cause)));
-  }, [rpc]);
-
   const read = useCallback(() => {
     const call = ++asked.current;
     setError(null);
     setLoading(true);
     // Alongside, and shown when it comes: a slow or absent Burn holds nothing up.
-    rpc.call("statsCosts", { projectId, window: range }).then(
+    rpc.call("statsCosts", { window: range }).then(
       (result) => {
         if (call === asked.current) setCosts(result.costs);
       },
@@ -567,7 +556,7 @@ export function StatsPage({ projectId }: { projectId: string }) {
         if (call === asked.current) setCosts(null);
       },
     );
-    rpc.call("stats", { projectId, window: range }).then(
+    rpc.call("stats", { window: range }).then(
       (result) => {
         if (call !== asked.current) return;
         setStats(result);
@@ -581,7 +570,7 @@ export function StatsPage({ projectId }: { projectId: string }) {
         setLoading(false);
       },
     );
-  }, [rpc, projectId, range]);
+  }, [rpc, range]);
 
   useEffect(() => {
     setStats(null);
@@ -592,19 +581,7 @@ export function StatsPage({ projectId }: { projectId: string }) {
   return (
     <div className="h-full min-h-0 flex-1 overflow-auto p-4">
       <div className="flex flex-wrap items-center gap-2">
-        <select
-          className={`${fieldClass} max-w-xs`}
-          aria-label="Project"
-          value={projectId}
-          onChange={(e) => navigate.toPluginPanel(PANEL, { subPath: `${STATS_PATH}${e.target.value}`, replace: true })}
-        >
-          {projects?.map((project) => (
-            <option key={project.id} value={project.id}>
-              {project.name}
-            </option>
-          ))}
-        </select>
-        <ViewSwitch view="stats" projectId={projectId} />
+        <ViewSwitch view="stats" />
         <select
           className="rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground"
           aria-label="Window"

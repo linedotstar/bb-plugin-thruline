@@ -26,7 +26,7 @@ import { createReads, execGh, mapLimited, type RunGh } from "./lib/gh";
 import { execGit, type RunGit } from "./lib/git";
 import { filingNote, designRules } from "./lib/roles";
 import {
-  CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, costStatsOf, isCompleted, periodOf, pullsOf, statsOf,
+  CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, costStatsOf, isCompleted, joinStatsInputs, periodOf, pullsOf, scopeStatsInput, statsOf,
   type StatsWindow,
 } from "./lib/stats";
 import { POLL_MS, SNAPSHOTS_MIGRATION, SOURCE_SNAPSHOTS_MIGRATION, conditionalReads, createStore, sourceKey, unitIds } from "./lib/store";
@@ -94,8 +94,11 @@ const subtask = z.object({
   url: z.string(),
   blocked,
 });
+// Where an item is: its repository, and the bb project that has it.
+const where = { repo: z.string(), projectId: z.string() };
 const card = z.object({
   id: z.string(),
+  ...where,
   title: z.string(),
   url: z.string(),
   stage: z.enum([...OPEN_STAGES, "done"]),
@@ -226,7 +229,6 @@ const interruptions = z.object({
   categories: z.array(z.object({ category: z.enum(CATEGORIES), count: z.number(), time: z.number() })),
 });
 const statsResult = z.object({
-  repo: z.string(),
   // There are closed issues beyond those read.
   more: z.boolean(),
   totals,
@@ -294,44 +296,41 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: z.object({ projects: z.array(z.object({ id: z.string(), name: z.string(), repo: z.string() })) }),
   },
-  // boardId is the project whose board shows the thread; null when every board does.
+  // The threads on the board, which is one for everyone.
   tracked: {
     input: z.null(),
-    output: z.object({ threads: z.array(z.object({ threadId: z.string(), boardId: z.string().nullable() })) }),
+    output: z.object({ threads: z.array(z.object({ threadId: z.string() })) }),
   },
   board: {
-    // `refresh` reads GitHub again first.
-    input: z.object({ projectId: z.string(), refresh: z.boolean().optional() }),
+    // `refresh` reads GitHub again first. There is one board: every project's repository, in one Queue.
+    input: z.object({ refresh: z.boolean().optional() }),
     output: z.object({
-      repo: z.string(),
       // When GitHub was last read, and why it could not be since.
       sync: z.object({ syncedAt: z.number(), error: z.string().nullable() }),
       // Why the GitHub projects of the issues could not be read.
       projectsError: z.string().nullable(),
       // Open issues in priority order, then closed ones.
       cards: z.array(card),
-      // Tracked threads with no issue yet.
-      inbox: z.array(threadRef),
+      // Tracked threads with no issue yet, with the repository they belong to when they have one.
+      inbox: z.array(threadRef.extend({ projectId: z.string(), repo: z.string().nullable() })),
       // Set-aside issues, in priority order.
-      aside: z.array(asideIssue),
+      aside: z.array(asideIssue.extend(where)),
       // Open issues with no stage that the user can import, newest first.
       issues: z.array(z.object({
-        id: z.string(), title: z.string(), url: z.string(), author: z.string(), createdAt: z.string(),
+        id: z.string(), title: z.string(), url: z.string(), author: z.string(), createdAt: z.string(), ...where,
       })),
       // Open issues that are not on the board, offered when attaching.
-      offBoard: z.array(z.object({ id: z.string(), title: z.string() })),
+      offBoard: z.array(z.object({ id: z.string(), title: z.string(), ...where })),
       // Recent threads that are not tracked.
       recent: z.array(threadRef),
-      // Other boards that hold tracked threads, so none of them go unnoticed.
-      elsewhere: z.array(z.object({ projectId: z.string(), name: z.string(), count: z.number() })),
     }),
   },
   // What the Burn plugin says each issue has cost; none without it.
   costs: {
-    input: z.object({ projectId: z.string() }),
+    input: z.null(),
     output: z.object({
-      repo: z.string(),
       costs: z.array(z.object({
+        repo: z.string(),
         id: z.string(),
         total: z.number(),
         estimated: z.boolean(),
@@ -341,12 +340,12 @@ export const rpcContract = defineRpcContract({
   },
   // How the work has gone, for the stats page.
   stats: {
-    input: z.object({ projectId: z.string(), window: z.enum(WINDOWS) }),
+    input: z.object({ window: z.enum(WINDOWS) }),
     output: statsResult,
   },
   // Apart from `stats`, so that a slow Burn never delays the page. Null without Burn, or with no thread to ask about.
   statsCosts: {
-    input: z.object({ projectId: z.string(), window: z.enum(WINDOWS) }),
+    input: z.object({ window: z.enum(WINDOWS) }),
     output: z.object({ costs: statsCostResult.nullable() }),
   },
   track: { input: z.object({ threadId: z.string() }), output: ok },
@@ -446,7 +445,8 @@ export const rpcContract = defineRpcContract({
   },
   // Gives an issue the priority of the target.
   reorder: {
-    input: z.object({ repo: repoName, id: issueId, target: issueId }),
+    // `targetRepo` is the target's repository when it is another one: the Queue is one order across them.
+    input: z.object({ repo: repoName, id: issueId, target: issueId, targetRepo: repoName.optional() }),
     output: ok,
   },
 });
@@ -929,46 +929,14 @@ export function createThruline(
     const unitsOfIssue = (repo: string, issue: IssueData) =>
       flow.units(repo, issue).map(({ id, size, sizable }) => ({ id, size, sizable }));
 
-    async function board(projectId: string, refresh = false) {
-      const all = await projects();
-      const project = all.find((candidate) => candidate.id === projectId);
-      if (!project) throw new Error("That project has no GitHub repository.");
-      const [{ open, closed, pullRequests: prs, projects: githubProjects, syncedAt, error }, threads] = await Promise.all([
-        store.read(project.repo, refresh),
-        // Cleaning up takes hidden threads too.
-        allThreads(true),
-      ]);
-      const live = new Map(
-        threads.filter((thread) => thread.visibility !== "hidden").map((thread) => [
-          thread.id,
-          {
-            thread,
-            updatedAt: thread.updatedAt,
-            state: threadState(thread),
-            ref: {
-              threadId: thread.id,
-              title: thread.title ?? thread.titleFallback ?? "Untitled thread",
-              state: threadState(thread),
-            },
-          },
-        ]),
-      );
-      const rows = trackedRows();
-      const trackedIds = new Set(rows.map((row) => row.thread_id));
-      // Untracked descendants of a linked thread follow its card.
-      const helpers = (parents: Set<string>) => {
-        const found = [];
-        // A Set visits entries added while it is being walked.
-        for (const parent of parents) {
-          for (const { thread, ref } of live.values()) {
-            if (thread.parentThreadId !== parent || thread.visibility === "hidden") continue;
-            if (parents.has(thread.id) || trackedIds.has(thread.id)) continue;
-            parents.add(thread.id);
-            found.push({ ...ref, role: "helper" as const });
-          }
-        }
-        return found;
-      };
+    /** What one repository adds to the board: its cards, and the issues the user may import or attach. */
+    function repoBoard(
+      project: { id: string; repo: string },
+      read: Awaited<ReturnType<typeof store.read>>,
+      context: BoardContext,
+    ) {
+      const { open, closed, pullRequests: prs, projects: githubProjects, syncedAt, error } = read;
+      const { live, rows, helpers, threads } = context;
       const archived = cleanup.archived(project.repo);
       /** `past` adds the archived threads of a Done row, after the live ones. */
       const linked = (id: string, past = false) => {
@@ -994,6 +962,13 @@ export function createThruline(
       const rank = new Map(queue.order(project.repo).map((id, index) => [id, index]));
       const approvals = new Set(queue.approved(project.repo).map((approval) => approval.issue));
       const ordered = [...issues].sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
+      // The place in the one Queue, for what has none yet; and the parent links the trackers hold, for what is tracked.
+      queue.rankGlobal(project.repo, ordered.filter((issue) => issue.onBoard && issue.open).map((issue) => issue.id));
+      for (const issue of open) {
+        for (const sub of issue.subIssues) {
+          if (sub.local) items.setParent({ repo: project.repo, id: sub.id }, { repo: project.repo, id: issue.id });
+        }
+      }
       /** The issue's sub-issues, once there is an approval for them to show. */
       const subtasksOf = (issue: IssueData, past: boolean) => {
         const approved = flow.lead.leadRow(project.repo, issue.id) !== undefined;
@@ -1045,38 +1020,117 @@ export function createThruline(
           drifted: !issue.open && issue.stage !== null && issue.stage !== "done" && !isLocal(project.repo, id),
         }];
       });
-      // A thread with no repository has nowhere else to appear, so every board shows it.
-      const inbox = rows.flatMap((row) => {
-        const found = row.issue === null && (row.repo === project.repo || row.repo === null)
-          ? live.get(row.thread_id)
-          : undefined;
-        return found ? [found.ref] : [];
-      });
-      const recent = [...live.values()]
-        .filter(({ thread }) =>
-          // Like the inbox, include threads whose project has no board of its own.
-          (thread.projectId === projectId || !all.some((other) => other.id === thread.projectId)) &&
-          !trackedIds.has(thread.id) &&
-          !thread.parentThreadId &&
-          !thread.originPluginId &&
-          thread.visibility !== "hidden")
-        .sort((a, b) => b.thread.updatedAt - a.thread.updatedAt)
-        .slice(0, 50)
-        .map(({ ref }) => ref);
-      const offBoard = issues.filter((issue) => !issue.onBoard).map(({ id, title }) => ({ id, title }));
+      const offBoard = issues.filter((issue) => !issue.onBoard).map(({ id, title }) => ({ id, title, repo: project.repo, projectId: project.id }));
       const hidden = flow.dismissed(project.repo);
       const importable = issues
         .filter((issue) => issue.stage === null && !issue.aside && !hidden.has(issue.id))
-        .map(({ id, title, url, author, createdAt }) => ({ id, title, url, author, createdAt }));
-      const elsewhere = all.flatMap((other) => {
-        if (other.repo === project.repo) return [];
-        const count = rows.filter((row) => row.repo === other.repo && live.has(row.thread_id)).length;
-        return count > 0 ? [{ projectId: other.id, name: other.name, count }] : [];
+        .map(({ id, title, url, author, createdAt }) => ({ id, title, url, author, createdAt, repo: project.repo, projectId: project.id }));
+      const aside = ordered.filter((issue) => issue.aside).map(({ id, title, url }) => ({ id, title, url, repo: project.repo, projectId: project.id }));
+      return {
+        syncedAt, error, projectsError: githubProjects.error, aside, offBoard, issues: importable,
+        cards: cards.map((card) => ({ ...card, repo: project.repo, projectId: project.id })),
+      };
+    }
+
+    interface BoardContext {
+      live: Map<string, { thread: Awaited<ReturnType<typeof allThreads>>[number]; updatedAt: number; state: ThreadRef["state"]; ref: ThreadRef }>;
+      rows: Row[];
+      helpers: (parents: Set<string>) => CardThread[];
+      threads: Awaited<ReturnType<typeof allThreads>>;
+    }
+
+    /** The one board: every bb project's repository, in one Queue. */
+    async function board(refresh = false, only?: { repo: string }) {
+      const all = await projects();
+      // Two bb projects of one repository show it once. A thread's banner asks for its own repository's.
+      const repos = [...new Map(all.filter((project) => !only || project.repo === only.repo)
+        .map((project) => [project.repo.toLowerCase(), project])).values()];
+      if (repos.length === 0) throw new Error("No bb project has a GitHub repository.");
+      const [settled, threads] = await Promise.all([
+        Promise.allSettled(repos.map((project) => store.read(project.repo, refresh))),
+        // Cleaning up takes hidden threads too.
+        allThreads(true),
+      ]);
+      const live = new Map(
+        threads.filter((thread) => thread.visibility !== "hidden").map((thread) => [
+          thread.id,
+          {
+            thread,
+            updatedAt: thread.updatedAt,
+            state: threadState(thread),
+            ref: {
+              threadId: thread.id,
+              title: thread.title ?? thread.titleFallback ?? "Untitled thread",
+              state: threadState(thread),
+            },
+          },
+        ]),
+      );
+      const rows = trackedRows();
+      const trackedIds = new Set(rows.map((row) => row.thread_id));
+      // Untracked descendants of a linked thread follow its card.
+      const helpers = (parents: Set<string>) => {
+        const found = [];
+        // A Set visits entries added while it is being walked.
+        for (const parent of parents) {
+          for (const { thread, ref } of live.values()) {
+            if (thread.parentThreadId !== parent || thread.visibility === "hidden") continue;
+            if (parents.has(thread.id) || trackedIds.has(thread.id)) continue;
+            parents.add(thread.id);
+            found.push({ ...ref, role: "helper" as const });
+          }
+        }
+        return found;
+      };
+      const context: BoardContext = { live, rows, helpers, threads };
+      const failures: string[] = [];
+      const parts = settled.flatMap((result, index) => {
+        const project = repos[index]!;
+        if (result.status === "rejected") {
+          failures.push(`${project.repo}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+          return [];
+        }
+        return [repoBoard(project, result.value, context)];
       });
-      const aside = ordered.filter((issue) => issue.aside).map(({ id, title, url }) => ({ id, title, url }));
-      const sync = { syncedAt, error };
-      const projectsError = githubProjects.error;
-      return { repo: project.repo, sync, projectsError, cards, inbox, aside, issues: importable, offBoard, recent, elsewhere };
+      // With nothing to show, the failure is the answer.
+      if (parts.length === 0) throw new Error(failures[0]);
+      const places = queue.places();
+      const position = (card: { repo: string; id: string }) => places.get(`${card.repo.toLowerCase()}#${card.id}`) ?? Infinity;
+      const all_cards = parts.flatMap((part) => part.cards);
+      // One Queue: open work by its place across repos; the finished after it, as each repo listed them.
+      const cards = [
+        ...all_cards.filter((card) => card.stage !== "done")
+          .map((card, index) => ({ card, index }))
+          .sort((a, b) => position(a.card) - position(b.card) || a.index - b.index)
+          .map(({ card }) => card),
+        ...all_cards.filter((card) => card.stage === "done"),
+      ];
+      // A thread with no issue yet is on the one board, whichever repository it belongs to.
+      const inbox = rows.flatMap((row) => {
+        const found = row.issue === null ? live.get(row.thread_id) : undefined;
+        const repo = row.repo ?? all.find((project) => project.id === row.project_id)?.repo ?? null;
+        return found ? [{ ...found.ref, projectId: row.project_id, repo }] : [];
+      });
+      const recent = [...live.values()]
+        .filter(({ thread }) =>
+          !trackedIds.has(thread.id) && !thread.parentThreadId && !thread.originPluginId && thread.visibility !== "hidden")
+        .sort((a, b) => b.thread.updatedAt - a.thread.updatedAt)
+        .slice(0, 50)
+        .map(({ ref }) => ref);
+      const errors = [...failures, ...parts.flatMap((part) => part.error === null ? [] : [part.error])];
+      const sync = {
+        // The oldest read: the board is no fresher than its stalest repository.
+        syncedAt: Math.min(...parts.map((part) => part.syncedAt)),
+        error: errors.length > 0 ? errors[0]! : null,
+      };
+      return {
+        sync, projectsError: parts.find((part) => part.projectsError !== null)?.projectsError ?? null,
+        cards, inbox,
+        aside: parts.flatMap((part) => part.aside),
+        issues: parts.flatMap((part) => part.issues),
+        offBoard: parts.flatMap((part) => part.offBoard),
+        recent,
+      };
     }
 
     async function requireProject(repo: string): Promise<void> {
@@ -1133,7 +1187,7 @@ export function createThruline(
         let error: string | null = null;
         if (project) {
           try {
-            const { cards, offBoard } = await board(project.id);
+            const { cards, offBoard } = await board(false, project);
             attachable = [...cards.filter((candidate) => candidate.stage !== "done"), ...offBoard]
               .map(({ id, title }) => ({ id, title }));
           } catch (cause) {
@@ -1155,7 +1209,7 @@ export function createThruline(
       }
       if (!project) return { kind: "none" };
       const { repo } = project;
-      const { cards } = await board(project.id);
+      const { cards } = await board(false, project);
       const holds = (id: string) =>
         // A banner says nothing about an issue closed as not planned.
         cards.find((candidate) =>
@@ -1175,7 +1229,7 @@ export function createThruline(
             id, title, url, stage: "done", threads: [], pr: null, handled: false, reviewPassed: false, blocker: null,
             approved: false, waiting: null, asking: null, blocked: null, projects: [],
             subIssueCount: issue.subIssues.length, subtasks: [], units: unitsOfIssue(repo, issue),
-            notPlanned: false, drifted: false, archivable: false, note: null,
+            notPlanned: false, drifted: false, archivable: false, note: null, repo, projectId: project.id,
           };
         }
       }
@@ -1217,72 +1271,93 @@ export function createThruline(
     /** A sub-issue elsewhere may share its number with an issue here. */
     const localSubIssueIds = (issue: IssueData) => issue.subIssues.filter((sub) => sub.local).map((sub) => sub.id);
 
-    /** Apart from `board`, so that a slow Burn never delays the list. */
-    async function costs(projectId: string) {
-      const repo = await repoFor(projectId);
-      if (!repo) throw new Error("That project has no GitHub repository.");
-      const { open, closed } = await store.read(repo, false);
-      const issues = [...open, ...closed].filter((issue) => issue.parent === null).map((issue) => ({
-        id: issue.id,
-        subIssueIds: localSubIssueIds(issue),
-      }));
-      try {
-        return { repo, costs: await issueCosts(issues, linkedThreads(repo), bb.sdk) };
-      } catch (error) {
-        // Burn is not installed or is off, or its answer changed.
-        bb.log.debug(`no costs: ${String(error)}`);
-        return { repo, costs: [] };
-      }
+    /** Each repository of a bb project once, with its place among them. */
+    async function repositories() {
+      const found = [...new Map((await projects()).map((project) => [project.repo.toLowerCase(), project.repo])).values()];
+      if (found.length === 0) throw new Error("No bb project has a GitHub repository.");
+      return found.map((repo, slot) => ({ repo, slot }));
     }
 
-    async function stats(projectId: string, window: StatsWindow) {
-      const repo = await repoFor(projectId);
-      if (!repo) throw new Error("That project has no GitHub repository.");
+    /** Names an issue across repositories: a Jira key is its own, anything else is qualified by its repository. */
+    const nameAcross = (repo: string) => (id: string) =>
+      kindFor(repo) === "jira" && !isLocal(repo, id) ? id : `${repo}#${id}`;
+
+    /** Apart from `board`, so that a slow Burn never delays the list. */
+    async function costs() {
+      const found = await Promise.all((await repositories()).map(async ({ repo }) => {
+        try {
+          const { open, closed } = await store.read(repo, false);
+          const issues = [...open, ...closed].filter((issue) => issue.parent === null).map((issue) => ({
+            id: issue.id,
+            subIssueIds: localSubIssueIds(issue),
+          }));
+          return (await issueCosts(issues, linkedThreads(repo), bb.sdk)).map((cost) => ({ ...cost, repo }));
+        } catch (error) {
+          // Burn is not installed or is off, or its answer changed; or one repository could not be read.
+          bb.log.debug(`no costs: ${String(error)}`);
+          return [];
+        }
+      }));
+      return { costs: found.flat() };
+    }
+
+    async function stats(window: StatsWindow) {
       const now = Date.now();
-      const [open, closed] = await Promise.all([
-        // All of them, however many the list shows: any may have a pull request that merged.
-        trackerFor(repo).list(repo, "open", Infinity),
-        // One more than is used, to tell whether there are more.
-        trackerFor(repo).list(repo, "closed", CLOSED_LIMIT + 1),
-      ]);
-      const issues = [...open, ...closed.slice(0, CLOSED_LIMIT)];
-      const pulls = await codeHost.mergedPulls(repo, unitIds(issues));
-      const { start, previousStart } = periodOf(window, now);
-      const completed = issues.filter((issue) => isCompleted(issue) && closedSince(issue, previousStart));
-      const histories = await mapLimited(completed, async (issue) =>
-        [issue.id, await trackerFor(repo).history(repo, issue.id)] as const);
-      const numbers = new Set(completed
-        .filter((issue) => closedSince(issue, start))
-        .flatMap((issue) => pullsOf(issue, pulls).map((pull) => pull.number)));
-      const lines = await mapLimited([...numbers], async (number) =>
-        [number, await codeHost.pullLines(repo, number)] as const);
-      const recorded = createInterruptions(db);
-      const found = statsOf(window, now, {
-        issues,
-        histories: new Map(histories),
-        approvals: recorded.approvals(repo),
-        reviews: reviewRecords(db, repo),
-        events: createEvents(db).history(repo),
-        interruptions: recorded.all(repo),
-        recordedSince: recorded.since(),
-        pulls,
-        lines: new Map(lines),
-      });
-      return { repo, more: closed.length > CLOSED_LIMIT, ...found };
+      const found = await Promise.all((await repositories()).map(async ({ repo, slot }) => {
+        const [open, closed] = await Promise.all([
+          // All of them, however many the list shows: any may have a pull request that merged.
+          trackerFor(repo).list(repo, "open", Infinity),
+          // One more than is used, to tell whether there are more.
+          trackerFor(repo).list(repo, "closed", CLOSED_LIMIT + 1),
+        ]);
+        const issues = [...open, ...closed.slice(0, CLOSED_LIMIT)];
+        const pulls = await codeHost.mergedPulls(repo, unitIds(issues));
+        const { start, previousStart } = periodOf(window, now);
+        const completed = issues.filter((issue) => isCompleted(issue) && closedSince(issue, previousStart));
+        const histories = await mapLimited(completed, async (issue) =>
+          [issue.id, await trackerFor(repo).history(repo, issue.id)] as const);
+        const numbers = new Set(completed
+          .filter((issue) => closedSince(issue, start))
+          .flatMap((issue) => pullsOf(issue, pulls).map((pull) => pull.number)));
+        const lines = await mapLimited([...numbers], async (number) =>
+          [number, await codeHost.pullLines(repo, number)] as const);
+        const recorded = createInterruptions(db);
+        const input = scopeStatsInput(nameAcross(repo), slot, {
+          issues,
+          histories: new Map(histories),
+          approvals: recorded.approvals(repo),
+          reviews: reviewRecords(db, repo),
+          events: createEvents(db).history(repo),
+          interruptions: recorded.all(repo),
+          recordedSince: recorded.since(),
+          pulls,
+          lines: new Map(lines),
+        });
+        return { input, more: closed.length > CLOSED_LIMIT };
+      }));
+      return { more: found.some((each) => each.more), ...statsOf(window, now, joinStatsInputs(found.map((each) => each.input))) };
     }
 
     /** Threads of completed issues, so each is asked about its tokens only once while the server runs. */
     const usage: UsageCache = new Map();
 
-    async function statsCosts(projectId: string, window: StatsWindow) {
-      const repo = await repoFor(projectId);
-      if (!repo) throw new Error("That project has no GitHub repository.");
+    async function statsCosts(window: StatsWindow) {
       const now = Date.now();
-      // As `stats` reads them, so that the two share one read when they run together.
-      const closed = (await trackerFor(repo).list(repo, "closed", CLOSED_LIMIT + 1)).slice(0, CLOSED_LIMIT);
       const { start, previousStart } = periodOf(window, now);
-      const completed = closed.filter((issue) => isCompleted(issue) && closedSince(issue, previousStart));
-      const linked = linkedThreads(repo);
+      const found = await Promise.all((await repositories()).map(async ({ repo }) => {
+        // As `stats` reads them, so that the two share one read when they run together.
+        const closed = (await trackerFor(repo).list(repo, "closed", CLOSED_LIMIT + 1)).slice(0, CLOSED_LIMIT);
+        const scope = nameAcross(repo);
+        const completed = closed.filter((issue) => isCompleted(issue) && closedSince(issue, previousStart))
+          .map((issue) => ({
+            ...issue, id: scope(issue.id), parent: null,
+            subIssues: issue.subIssues.map((sub) => ({ ...sub, id: scope(sub.id) })),
+          }));
+        const linked = linkedThreads(repo).map((thread) => ({ ...thread, issue: scope(thread.issue) }));
+        return { completed, linked };
+      }));
+      const completed = found.flatMap((each) => each.completed);
+      const linked = found.flatMap((each) => each.linked);
       const entries = completed.flatMap((issue) => {
         const subIssueIds = localSubIssueIds(issue);
         // The sub-issues on their own too, for what each unit cost.
@@ -1387,11 +1462,11 @@ export function createThruline(
       checkJira({ projectKey }) {
         return checkJira(projectKey);
       },
-      statsCosts({ projectId, window }) {
-        return statsCosts(projectId, window);
+      statsCosts({ window }) {
+        return statsCosts(window);
       },
-      stats({ projectId, window }) {
-        return stats(projectId, window);
+      stats({ window }) {
+        return stats(window);
       },
       threadCard({ threadId, projectId, tab }) {
         return cardOfThread(threadId, projectId, tab);
@@ -1403,20 +1478,14 @@ export function createThruline(
       async projects() {
         return { projects: await projects() };
       },
-      async tracked() {
-        const all = await projects();
-        return {
-          threads: trackedRows().map((row) => ({
-            threadId: row.thread_id,
-            boardId: all.find((project) => project.repo === row.repo)?.id ?? null,
-          })),
-        };
+      tracked() {
+        return { threads: trackedRows().map((row) => ({ threadId: row.thread_id })) };
       },
-      costs({ projectId }) {
-        return costs(projectId);
+      costs() {
+        return costs();
       },
-      board({ projectId, refresh }) {
-        return board(projectId, refresh);
+      board({ refresh }) {
+        return board(refresh);
       },
       async track({ threadId }) {
         await track(threadId);
@@ -1516,9 +1585,15 @@ export function createThruline(
         await flow.size(repo, issue, id, size);
         return { ok: true as const };
       },
-      async reorder({ repo, id, target }) {
+      async reorder({ repo, id, target, targetRepo }) {
         await requireProject(repo);
-        queue.move(repo, id, target);
+        if (targetRepo !== undefined && targetRepo.toLowerCase() !== repo.toLowerCase()) {
+          await requireProject(targetRepo);
+          queue.moveGlobal({ repo, id }, { repo: targetRepo, id: target });
+        } else {
+          queue.move(repo, id, target);
+          queue.moveGlobal({ repo, id }, { repo, id: target });
+        }
         changed();
         return { ok: true as const };
       },

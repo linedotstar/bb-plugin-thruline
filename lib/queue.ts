@@ -86,11 +86,10 @@ export function createQueue(db: ReturnType<BbPluginApi["storage"]["database"]>) 
     const same = (row: { repo: string; issue: string }, at: { repo: string; id: string }) =>
       row.repo.toLowerCase() === at.repo.toLowerCase() && row.issue === at.id;
     const moving = rows.findIndex((row) => same(row, from));
-    if (moving < 0) return;
-    const [row] = rows.splice(moving, 1);
-    const target = rows.findIndex((other) => same(other, to));
-    if (target < 0) return;
-    rows.splice(target, 0, row!);
+    const target = rows.findIndex((row) => same(row, to));
+    if (moving < 0 || target < 0) return;
+    // Taking the target's place, as `move` does: down passes it, up goes before it.
+    rows.splice(target, 0, ...rows.splice(moving, 1));
     const update = db.prepare("UPDATE line_items SET position = ? WHERE id = ?");
     db.transaction(() => rows.forEach((other, index) => update.run(index + 1, other.id)))();
   }

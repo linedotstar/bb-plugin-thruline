@@ -169,7 +169,7 @@ function world(issues: GraphqlIssue[] = [{ number: 1, state: "OPEN", labels: ["t
   };
   const patch = (id: string, change: Partial<Thread>) => Object.assign(threads.find((t) => t.id === id)!, change);
   const cards = async () =>
-    ((await harness.behavior.callRpc("board", { projectId: "proj_1", refresh: true })) as any).cards;
+    ((await harness.behavior.callRpc("board", { refresh: true })) as any).cards;
   const card = async () => (await cards())[0];
   const button = (confirmed?: string[], number = "1") =>
     harness.behavior.callRpc("archive", {

@@ -44,6 +44,9 @@ export type RowUnit = Pick<Unit, "id" | "size" | "sizable">;
 
 export interface IssueRow {
   id: string;
+  /** The repository and the bb project the issue is in: ids repeat between repositories. */
+  repo: string;
+  projectId: string;
   title: string;
   url: string;
   stage: Stage;
@@ -72,6 +75,8 @@ export interface IssueRow {
 }
 
 interface CardData extends Omit<Subtask, "name"> {
+  repo?: string;
+  projectId?: string;
   title: string;
   url: string;
   projects?: GithubProject[];
@@ -85,9 +90,9 @@ interface CardData extends Omit<Subtask, "name"> {
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
 export function rowOf(card: CardData): IssueRow {
-  const { title, url, projects = [], subtasks = [], units, notPlanned, drifted, archivable, note, ...work } = card;
+  const { repo = "", projectId = "", title, url, projects = [], subtasks = [], units, notPlanned, drifted, archivable, note, ...work } = card;
   const { id, stage, approved, waiting, threads, blocker, asking, blocked } = work;
-  const row = { id, title, url, stage, approved, waiting, asking, blocked, projects, units, notPlanned, drifted, archivable, note };
+  const row = { id, repo, projectId, title, url, stage, approved, waiting, asking, blocked, projects, units, notPlanned, drifted, archivable, note };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };
@@ -111,6 +116,9 @@ export function rowStatus(row: IssueRow): Status {
   }
   return statuses.sort((a, b) => URGENCY.indexOf(a.tone) - URGENCY.indexOf(b.tone))[0]!;
 }
+
+/** What names a row across repositories: issue ids repeat between them. */
+export const rowKey = (row: { repo: string; id: string }): string => `${row.repo.toLowerCase()}#${row.id}`;
 
 /** "1 of 3 merged"; an issue with one subtask has nothing to count. */
 // A closed sub-issue counts even when its pull request is too old to be listed.

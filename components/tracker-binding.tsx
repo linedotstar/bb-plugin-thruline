@@ -22,8 +22,14 @@ interface Check {
   problems: string[];
 }
 
-export function TrackerBinding({ projectId }: { projectId: string }) {
+/**
+ * Until sources are account-level, a repository still has its tracker here. The board is one for
+ * all of them, so the repository is picked in the dialog.
+ */
+export function TrackerBinding({ projects }: { projects: Array<{ id: string; name: string }> }) {
   const rpc = useRpc<typeof rpcContract>();
+  const [chosen, setChosen] = useState("");
+  const projectId = projects.find((project) => project.id === chosen)?.id ?? projects[0]?.id ?? "";
   const navigate = useBbNavigate();
   const [open, setOpen] = useState(false);
   const [binding, setBinding] = useState<Binding | null>(null);
@@ -35,7 +41,7 @@ export function TrackerBinding({ projectId }: { projectId: string }) {
   const [local, setLocal] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || projectId === "") return;
     setError(null);
     setCheck(null);
     rpc.call("creationSources", { projectId }).then((found) => setLocal(found.default === "local"), () => {});
@@ -86,6 +92,15 @@ export function TrackerBinding({ projectId }: { projectId: string }) {
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3 text-sm">
+            {projects.length > 1 ? (
+              <select className={fieldClass} aria-label="Repository" value={projectId} onChange={(e) => setChosen(e.target.value)}>
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+            ) : null}
             <div className="flex gap-4" role="radiogroup" aria-label="Issue tracker">
               {(["github", "jira"] as const).map((choice) => (
                 <label key={choice} className="flex items-center gap-1">

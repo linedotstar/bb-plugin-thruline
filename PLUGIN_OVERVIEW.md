@@ -4,7 +4,7 @@ Thruline takes work from a loose conversation to a reviewed pull request. Track 
 
 ## What you do
 
-You approve the design, clear real blockers and review the pull request. Reviews, failing checks and merge conflicts on a pull request go back to its Build thread. A priority list per project shows each issue's flow of work, and a stats page shows velocity and where the time goes.
+You approve the design, clear real blockers and review the pull request. Reviews, failing checks and merge conflicts on a pull request go back to its Build thread. One priority list across all your projects shows each issue's flow of work, and a stats page shows velocity and where the time goes.
 
 ## Requirements
 

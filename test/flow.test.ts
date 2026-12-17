@@ -219,7 +219,7 @@ function world(stage = "ready", count = 1) {
   };
   // Tests change the fake GitHub behind the plugin's back, so they read it again.
   const cards = async () =>
-    ((await harness.behavior.callRpc("board", { projectId: "proj_1", refresh: true })) as any).cards;
+    ((await harness.behavior.callRpc("board", { refresh: true })) as any).cards;
   const card = async () => (await cards())[0];
   const stageNow = (number = 1) =>
     issues[number - 1]!.labels.find((label) => label.startsWith("thruline:"))!.replace("thruline:", "");
@@ -1237,7 +1237,7 @@ describe("priority", () => {
     await w.reorder(1, 3);
     expect(await order(w)).toEqual(["2", "3", "1"]);
     const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
-    const board = (await next.harness.behavior.callRpc("board", { projectId: "proj_1" })) as any;
+    const board = (await next.harness.behavior.callRpc("board", {})) as any;
     expect(board.cards.map((c: { id: string }) => c.id)).toEqual(["2", "3", "1"]);
   });
 });
@@ -2180,7 +2180,7 @@ describe("upgrading a database with numeric issue IDs", () => {
     const { w, harness } = await upgraded(seed);
     for (const id of ["thr_1", "thr_3"]) w.threads.push(makeThreadResponse({ id, projectId: "proj_1" }));
     const environmentId = w.addEnvironment("proj_1");
-    const board = (await harness.behavior.callRpc("board", { projectId: "proj_1" })) as any;
+    const board = (await harness.behavior.callRpc("board", {})) as any;
     expect(board.cards.map((c: { id: string }) => c.id)).toEqual(["3", "1", "2"]);
     expect(board.cards[1].threads.map((t: { threadId: string }) => t.threadId).sort()).toEqual(["thr_1", "thr_3", "thr_design"]);
     await harness.behavior.runCli(["submit", "1", "--commit", SHA(2)], { threadId: "thr_1" });
@@ -2209,7 +2209,7 @@ describe("importing an issue written outside Thruline", () => {
     return w;
   };
   const listed = async (w: ReturnType<typeof world>) =>
-    ((await w.harness.behavior.callRpc("board", { projectId: "proj_1" })) as any).issues;
+    ((await w.harness.behavior.callRpc("board", {})) as any).issues;
   const call = (w: ReturnType<typeof world>, method: "design" | "readyAsIs", number = 1) =>
     w.harness.behavior.callRpc(method, { projectId: "proj_1", id: String(number) }) as Promise<any>;
   const dismiss = (w: ReturnType<typeof world>, number: number) =>
@@ -2223,7 +2223,7 @@ describe("importing an issue written outside Thruline", () => {
     expect(await listed(w)).toEqual([
       {
         id: "1", title: "Crash on start", url: "https://github.com/me/app/issues/1",
-        author: "someone", createdAt: "2026-02-03T04:05:06Z",
+        author: "someone", createdAt: "2026-02-03T04:05:06Z", repo: "me/app", projectId: "proj_1",
       },
       expect.objectContaining({ id: "2", author: "ghost" }),
     ]);
@@ -2332,7 +2332,7 @@ describe("importing an issue written outside Thruline", () => {
     await dismiss(w, 1);
     const next = await w.harness.lifecycle.reload(createThruline(w.runGh));
     await next.harness.behavior.runSchedule("check");
-    const board = (await next.harness.behavior.callRpc("board", { projectId: "proj_1" })) as any;
+    const board = (await next.harness.behavior.callRpc("board", {})) as any;
     expect(board.issues.map((i: { id: string }) => i.id)).toEqual(["2"]);
     // It can still be attached by hand.
     expect(board.offBoard.map((i: { id: string }) => i.id)).toEqual(["1", "2"]);
@@ -2520,7 +2520,7 @@ describe("setting aside and resuming", () => {
     w.harness.behavior.callRpc("setAside", { repo: "me/app", id: String(number) }) as Promise<{ failed: string[] }>;
   const resume = (w: World, number = 1) => w.harness.behavior.callRpc("resume", { repo: "me/app", id: String(number) });
   const board = (w: World) =>
-    w.harness.behavior.callRpc("board", { projectId: "proj_1", refresh: true }) as Promise<any>;
+    w.harness.behavior.callRpc("board", { refresh: true }) as Promise<any>;
   const bannerOf = (w: World, threadId: string) =>
     w.harness.behavior.callRpc("threadCard", { threadId }) as Promise<any>;
   const attachDesign = async (w: World) => {
