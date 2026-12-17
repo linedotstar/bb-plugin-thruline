@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardStatus } from "../lib/board";
 import { NO_PROJECT, projectGroups, rowOf } from "../lib/list";
 import { repoFromRemote, type PullRequest } from "../lib/codehost";
-import { bindRepo, githubDialect, kindFor } from "../lib/dialect";
+import { githubDialect } from "../lib/dialect";
+import { SOURCE_CONFIG_MIGRATIONS } from "../lib/sources";
 import { stageOf } from "../lib/tracker";
 import { createThruline } from "../server";
 import { MIGRATIONS } from "../lib/flow";
@@ -236,11 +237,12 @@ describe("filing and attaching from a thread", () => {
     expect(gh.issues).toMatchObject([{ title: "On GitHub" }]);
   });
 
-  it("refuses a source the project cannot make items in", async () => {
+  it("makes items in any tracker the person set up, and refuses an unknown source", async () => {
     const { gh, cli, call } = await setup();
-    expect((await cli("thr_1", "new", "--title", "x", "--source", "jira")).stderr).toContain("tracker is github");
+    // Jira is a source like any other, so it needs no binding; it needs its account.
+    expect((await cli("thr_1", "new", "--title", "x", "--source", "jira")).stderr).toContain("Choose a Jira project for new issues in Sources");
     expect((await cli("thr_1", "new", "--title", "x", "--source", "nope")).stderr).toContain("local, github or jira");
-    await expect(call("setDefaultSource", { projectId: "proj_1", source: "jira" })).rejects.toThrow("tracker is github");
+    await expect(call("setDefaultSource", { projectId: "proj_1", source: "jira" })).resolves.toEqual({ ok: true });
     expect(gh.issues).toHaveLength(0);
   });
 
@@ -375,7 +377,7 @@ describe("changing cards", () => {
 
   it("refuses repositories outside bb's projects", async () => {
     const { gh, call } = await setup();
-    await expect(call("reorder", { repo: "someone/else", id: "1", target: "2" })).rejects.toThrow("does not belong");
+    await expect(call("reorder", { repo: "someone/else", id: "1", target: "2" })).rejects.toThrow("No bb project for");
     expect(gh.calls).toEqual([]);
   });
 });
@@ -641,7 +643,7 @@ describe("stats", () => {
       if (path.startsWith("repos/me/app/pulls?state=all")) return restPulls(path, pulls);
       if (path === "repos/me/app/pulls/9") return JSON.stringify({ additions: 12, deletions: 3 });
       if (args[0] === "api" && args[1] === "graphql") {
-        const states = args.find((arg) => arg.startsWith("query="))!.includes("states: [CLOSED]") ? "CLOSED" : "OPEN";
+        const states = args.find((arg) => arg.startsWith("query="))!.includes("states: [CLOSED]") || args.some((arg) => arg.includes("state:closed")) ? "CLOSED" : "OPEN";
         return graphql(args, states === "CLOSED" ? [{ number: 1, state: "CLOSED", stateReason: "COMPLETED", closedAt: now, labels: ["thruline:building", "size:M"] }] : [], new Map(), pulls);
       }
       return gh.run(args);
@@ -687,7 +689,7 @@ describe("stats", () => {
   });
 });
 
-describe("the tracker of a board", () => {
+describe("sources", () => {
   const jiraSettings = { jiraSite: "https://Acme.atlassian.net/", jiraEmail: "a@b.c", jiraToken: "tok-123" };
 
   /** A Jira that knows the account and the project PROJ, which has a sub-task type unless `subtasks` is false. */
@@ -707,73 +709,132 @@ describe("the tracker of a board", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    bindRepo("me/app", "github");
   });
 
-  it("is GitHub for a repository with no binding, and never shows the token", async () => {
-    const { call } = await setup([], [], [], jiraSettings);
-    const binding = await call("trackerBinding", { projectId: "proj_1" });
-    expect(binding).toEqual({
-      kind: "github", projectKey: null, jira: { site: "https://acme.atlassian.net", email: "a@b.c", hasToken: true },
+  it("starts with GitHub on, Jira on once it is set up, and never shows the token", async () => {
+    const set = await setup([], [], [], jiraSettings);
+    const state = await set.call("sources", {});
+    expect(state).toEqual({
+      github: { enabled: true },
+      jira: {
+        enabled: true, jql: "", newProject: "", configured: true, site: "https://acme.atlassian.net", email: "a@b.c", hasToken: true,
+      },
+      defaults: { tracker: "github", repo: "" },
     });
-    expect(JSON.stringify(binding)).not.toContain("tok-123");
-    const unset = await (await setup()).call("trackerBinding", { projectId: "proj_1" });
-    expect(unset.jira).toEqual({ site: null, email: null, hasToken: false });
+    expect(JSON.stringify(state)).not.toContain("tok-123");
+    const unset = await (await setup()).call("sources", {});
+    expect(unset.jira).toMatchObject({ enabled: false, configured: false, site: null, email: null, hasToken: false });
   });
 
-  it("binds a repository to a Jira project, keeps it across a restart and unbinds it", async () => {
+  it("seeds the extra JQL from the old setting, once, and keeps what is saved", async () => {
     stubJira();
-    const { call, harness, bb } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
-    const before = await call("board", {});
-    expect(before.cards.map((card: { id: string }) => card.id)).toEqual(["1"]);
-    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "proj" })).resolves.toEqual({ ok: true });
-    expect(await call("trackerBinding", { projectId: "proj_1" })).toMatchObject({ kind: "jira", projectKey: "PROJ" });
-    // GitHub's issue is gone from the board, and the other repository is unaffected.
-    expect((await call("board", {})).cards).toEqual([]);
-    expect(await call("trackerBinding", { projectId: "proj_2" })).toMatchObject({ kind: "github", projectKey: null });
-    expect(bb.storage.database().prepare("SELECT * FROM repo_trackers").all())
-      .toEqual([{ repo: "me/app", kind: "jira", project_key: "PROJ" }]);
-
-    bindRepo("me/app", "github");
-    const next = (await harness.lifecycle.reload(createThruline(async () => "[]"))).harness;
-    expect(kindFor("me/app")).toBe("jira");
-    await next.behavior.callRpc("setTrackerBinding", { projectId: "proj_1", kind: "github" });
-    expect(kindFor("me/app")).toBe("github");
+    const { call } = await setup([], [], [], { ...jiraSettings, jiraJql: "labels = web" });
+    expect((await call("sources", {})).jira.jql).toBe("labels = web");
+    const saved = {
+      github: { enabled: true }, jira: { enabled: true, jql: "", newProject: "proj" },
+      defaults: { tracker: "jira", repo: "me/app" },
+    };
+    await call("setSources", saved);
+    expect(await call("sources", {})).toMatchObject({ jira: { jql: "", newProject: "PROJ" }, defaults: { tracker: "jira", repo: "me/app" } });
   });
 
-  it("forgets the snapshot of the old tracker", async () => {
-    stubJira();
-    const { call, bb } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
-    await call("board", {});
-    const snapshots = () => bb.storage.database().prepare("SELECT source FROM source_snapshots").all();
-    // The board reads every project's repository.
-    expect(snapshots()).toEqual([{ source: "github:me/app" }, { source: "github:me/site" }]);
-    await call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" });
-    expect(snapshots()).toEqual([{ source: "github:me/site" }]);
+  it("refuses an extra JQL with ORDER BY, a long one, a bad key and a bad repository", async () => {
+    const { call } = await setup();
+    const input = (jira: object, defaults: object = {}) => ({
+      github: { enabled: true }, jira: { enabled: true, jql: "", newProject: "", ...jira },
+      defaults: { tracker: "github", repo: "", ...defaults },
+    });
+    await expect(call("setSources", input({ jql: "a = b order by created" }))).rejects.toThrow("ORDER BY");
+    await expect(call("setSources", input({ jql: "x".repeat(2001) }))).rejects.toThrow();
+    await expect(call("setSources", input({ newProject: "p" }))).rejects.toThrow("two to ten capital letters");
+    await expect(call("setSources", input({}, { repo: "nope" }))).rejects.toThrow("owner/repo");
   });
 
-  it("refuses while there is work tied to the old tracker's issues", async () => {
-    stubJira();
-    const { call } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
-    await call("track", { threadId: "thr_1" });
-    await call("attach", { threadId: "thr_1", projectId: "proj_1", id: "1", role: "design" });
-    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" }))
-      .rejects.toThrow("Finish or dismiss the work on the board first.");
-    expect(kindFor("me/app")).toBe("github");
+  it("seeds the default Jira project from the old per-repository bindings", async () => {
+    const { bb } = await setup();
+    const db = bb.storage.database();
+    db.prepare("DELETE FROM source_config").run();
+    for (const [repo, key] of [["a/a", "PROJ"], ["b/b", "OTHER"], ["c/c", "OTHER"]]) {
+      db.prepare("INSERT INTO repo_trackers (repo, kind, project_key) VALUES (?, 'jira', ?)").run(repo, key);
+    }
+    db.prepare(SOURCE_CONFIG_MIGRATIONS[1]!).run();
+    expect(db.prepare("SELECT key, value FROM source_config").all()).toEqual([{ key: "jira.newProject", value: "OTHER" }]);
   });
 
-  it("refuses a Jira that does not check out, and a bad key", async () => {
-    stubJira();
+  it("lists a Jira issue that has no repository, and gives it one", async () => {
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url).pathname.replace("/rest/api/3", "");
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+      if (path === "/search/jql") {
+        return json({ isLast: true, issues: [{
+          key: "PROJ-7", fields: {
+            summary: "Export", created: "2026-01-01T00:00:00.000+0000", status: { name: "To Do", statusCategory: { key: "new" } },
+            creator: { displayName: "Ann" }, labels: [], issuelinks: [], subtasks: [], updated: "2026-01-01T00:00:00.000+0000",
+          },
+        }] });
+      }
+      if (path === "/issue/PROJ-7") {
+        return json({ key: "PROJ-7", fields: {
+          summary: "Export", created: "2026-01-01T00:00:00.000+0000", status: { name: "To Do", statusCategory: { key: "new" } },
+          creator: { displayName: "Ann" }, labels: [], issuelinks: [], subtasks: [], updated: "2026-01-01T00:00:00.000+0000",
+        } });
+      }
+      return json({});
+    });
     const { call } = await setup([], [], [], jiraSettings);
-    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "NOPE" }))
-      .rejects.toThrow("The project NOPE was not found or is not visible to this user.");
-    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "p" }))
-      .rejects.toThrow("two to ten capital letters");
-    await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira" })).rejects.toThrow("two to ten");
-    const unset = await setup();
-    await expect(unset.call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" }))
-      .rejects.toThrow("Jira is not set up");
-    expect(kindFor("me/app")).toBe("github");
+    const before = await call("board", {});
+    expect(before.needsRepo).toMatchObject([{ id: "PROJ-7", title: "Export" }]);
+    expect(before.cards).toEqual([]);
+    await expect(call("setItemRepo", { id: "PROJ-7", repo: "me/nowhere" })).rejects.toThrow("No bb project for me/nowhere");
+    await expect(call("setItemRepo", { id: "12", repo: "me/app" })).rejects.toThrow("Only a Jira item");
+    await call("setItemRepo", { id: "PROJ-7", repo: "me/app" });
+    const after = await call("board", {});
+    expect(after.needsRepo).toEqual([]);
+    expect(after.issues.map((found: { id: string; repo: string }) => [found.repo, found.id])).toEqual([["me/app", "PROJ-7"]]);
+  });
+
+  it("lists an assigned issue of a repository with no bb project, flagged, and keeps the others", async () => {
+    const orphan = (args: string[]) => args.some((arg) => arg.startsWith("query=") && arg.includes("search("));
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "thruline",
+      sdk: { projects: { list: async () => [project] as never }, threads: { list: async () => [] as never } },
+    });
+    const gh = fakeGh([open(1, ["thruline:talking"])]);
+    createThruline(async (args) => {
+      if (!orphan(args)) return gh.run(args);
+      const found = JSON.parse(graphql(args, gh.issues.map((issue) => issue as never))) as any;
+      found.data.search.nodes.push({ ...found.data.search.nodes[0], number: 41, title: "Rounding bug", repository: { nameWithOwner: "acme/billing" }, url: "https://github.com/acme/billing/issues/41" });
+      return JSON.stringify(found);
+    }, () => {})(bb);
+    const board = await harness.behavior.callRpc("board", {}) as any;
+    expect(board.cards.map((card: { id: string }) => card.id)).toEqual(["1"]);
+    expect(board.noProject).toMatchObject([{ repo: "acme/billing", id: "41", title: "Rounding bug" }]);
+    await expect(harness.behavior.callRpc("dismissIssue", { repo: "acme/billing", id: "41" }))
+      .rejects.toThrow("No bb project for acme/billing. Add one, then Refresh.");
+  });
+
+  it("lists assigned issues even when no bb project has a repository", async () => {
+    const { harness } = (() => {
+      const { bb, harness } = createFakePluginHost({
+        pluginId: "thruline",
+        sdk: { projects: { list: async () => [] as never }, threads: { list: async () => [] as never } },
+      });
+      const gh = fakeGh([open(1, ["thruline:talking"])]);
+      createThruline(async (args) => gh.run(args), () => {})(bb);
+      return { harness };
+    })();
+    const board = await harness.behavior.callRpc("board", {}) as any;
+    expect(board.cards).toEqual([]);
+    expect(board.noProject).toMatchObject([{ repo: "me/app", id: "1" }]);
+  });
+
+  it("shows nothing of a source that is turned off", async () => {
+    const { call } = await setup([open(1, ["thruline:talking"])]);
+    expect((await call("board", {})).cards).toHaveLength(1);
+    await call("setSources", {
+      github: { enabled: false }, jira: { enabled: false, jql: "", newProject: "" }, defaults: { tracker: "github", repo: "" },
+    });
+    expect((await call("board", { refresh: true })).cards).toEqual([]);
   });
 
   it("checks the connection and says what is wrong", async () => {

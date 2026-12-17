@@ -3,7 +3,7 @@
 // in, and whether it is set aside or abandoned, is the LineItem's. This wraps the
 // trackers so that every read overlays the item, and every write of that state
 // goes to the item first and then to the tracker as a mirror that may fail.
-import { kindFor } from "./dialect";
+import { trackerOfId } from "./dialect";
 import type { createLineItems, LineItem } from "./line-items";
 import type { IssueData, OwnedTracker, RawTrackerFor, Tracker, TrackedIssue, TrackerFor } from "./tracker";
 
@@ -14,6 +14,8 @@ export interface OwnedDeps {
   /** The tracker of local items. */
   local: Tracker;
   items: Items;
+  /** The trackers by kind, for creating in the one a source names. `trackerFor` is by issue. */
+  kinds?: Partial<Record<"github" | "jira", Tracker>>;
   log: { warn(message: string): void };
   /** A write changed what a repository's snapshot shows, whether or not the tracker took it. */
   outdate?(repo: string): void;
@@ -29,7 +31,7 @@ export function overlay(issue: TrackedIssue, item: LineItem | null): IssueData {
   return { ...(rest as Omit<TrackedIssue, "seed">), stage, aside, abandoned, onBoard: stage !== null || aside || abandoned };
 }
 
-export function ownedTrackers({ trackerFor, local, items, log, outdate }: OwnedDeps): TrackerFor {
+export function ownedTrackers({ trackerFor, local, items, kinds, log, outdate }: OwnedDeps): TrackerFor {
   const owned = new Map<Tracker, OwnedTracker>();
 
   function wrap(repoTracker: Tracker): OwnedTracker {
@@ -70,7 +72,7 @@ export function ownedTrackers({ trackerFor, local, items, log, outdate }: OwnedD
       const found = items.byRef({ repo, id: issue.id });
       if (found?.seeded) return found;
       if (!issue.seed.onBoard) return found;
-      return items.importIssue(kindFor(repo), repo, issue.id, issue.seed);
+      return items.importIssue(trackerOfId(issue.id), repo, issue.id, issue.seed);
     }
 
     const own = (repo: string, issue: TrackedIssue): IssueData => overlay(issue, itemOf(repo, issue));
@@ -89,7 +91,7 @@ export function ownedTrackers({ trackerFor, local, items, log, outdate }: OwnedD
       }
     }
 
-    const ensure = (repo: string, id: string) => items.ensure(kindFor(repo), { repo, id });
+    const ensure = (repo: string, id: string) => items.ensure(trackerOfId(id), { repo, id });
 
     async function setStage(repo: string, id: string, stage: Parameters<Tracker["setStage"]>[2]): Promise<void> {
       items.setStage(ensure(repo, id).id, stage);
@@ -129,8 +131,9 @@ export function ownedTrackers({ trackerFor, local, items, log, outdate }: OwnedD
         outdate?.(repo);
         return id;
       }
-      const id = await inner.create(repo, title, body, stage);
-      if (stage !== null) items.importIssue(kindFor(repo), repo, id, { stage, aside: false, abandoned: false });
+      const target = (source ? kinds?.[source] : undefined) ?? inner;
+      const id = await target.create(repo, title, body, stage);
+      if (stage !== null) items.importIssue(trackerOfId(id), repo, id, { stage, aside: false, abandoned: false });
       return id;
     }
 

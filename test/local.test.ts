@@ -104,7 +104,7 @@ describe("local items", () => {
     const { items } = setup();
     items.createLocal(REPO, "Title", "Old");
     const run = (input: Parameters<typeof runIssue>[1]) =>
-      runIssue({ jira: undefined as never, kindFor: () => "github", items, callerRepo: async () => REPO }, input);
+      runIssue({ jira: undefined as never, items, callerRepo: async () => REPO }, input);
     expect(await run({ action: "edit", issue: "l1", body: "New" })).toBe("L1 updated.");
     expect(await run({ action: "show", issue: "L1" })).toContain("L1  Title");
     expect(await run({ action: "show", issue: "L1" })).toMatch(/---\n\nNew$/);

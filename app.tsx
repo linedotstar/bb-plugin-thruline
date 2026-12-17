@@ -30,7 +30,7 @@ import {
   chipClass, message, type Act,
 } from "@/components/shared";
 import { ThreadBanner } from "@/components/thread-banner";
-import { TrackerBinding } from "@/components/tracker-binding";
+import { SourcesButton } from "@/components/sources";
 import { DESIGN_TAB } from "@/components/thread-card";
 
 // The server says when GitHub changed. Reading this often also keeps the open
@@ -83,6 +83,10 @@ type Board = {
   issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string } & Where>;
   offBoard: Array<{ id: string; title: string } & Where>;
   recent: ThreadRef[];
+  // Absent from a board saved before sources were account-level.
+  needsRepo?: Array<{ id: string; title: string; url: string; author: string; createdAt: string }>;
+  noProject?: Array<{ repo: string; id: string; title: string; url: string; author: string; createdAt: string }>;
+  sourceErrors?: Array<{ source: "github" | "jira"; error: string }>;
 };
 
 function useTrackButton() {
@@ -221,6 +225,65 @@ function ImportCard({ issue, act }: { issue: Board["issues"][number]; act: Act }
         </Button>
         <Button size="sm" variant="ghost" disabled={pending} onClick={() => void run(() => rpc.call("dismissIssue", { repo, id }))}>
           Dismiss
+        </Button>
+      </div>
+    </li>
+  );
+}
+
+// An assigned Jira issue that has no repository yet: it is built in the repository chosen here.
+function ChooseRepoCard({ issue, projects, act }: {
+  issue: NonNullable<Board["needsRepo"]>[number];
+  projects: Array<{ id: string; name: string; repo: string }>;
+  act: Act;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const repos = [...new Set(projects.map((project) => project.repo))];
+  return (
+    <li className={cardClass}>
+      <p className="line-clamp-2 font-medium">
+        <IssueTitle url={issue.url} id={issue.id} title={issue.title} />
+      </p>
+      <p className="text-xs text-muted-foreground">
+        {issue.author} · {age(issue.createdAt, Date.now())}
+      </p>
+      <label className="flex items-center gap-1 text-xs text-muted-foreground">
+        choose repo
+        <select
+          className="max-w-56 rounded-md border border-border bg-background px-1 py-0.5 text-foreground"
+          aria-label={`Repository for ${issue.id}`}
+          value=""
+          onChange={(e) => {
+            const repo = e.target.value;
+            if (repo) void act(() => rpc.call("setItemRepo", { id: issue.id, repo }));
+          }}
+        >
+          <option value="">▾</option>
+          {repos.map((repo) => (
+            <option key={repo} value={repo}>
+              {repo}
+            </option>
+          ))}
+        </select>
+      </label>
+    </li>
+  );
+}
+
+// An assigned issue in a repository with no bb project: listed, and not buildable until there is one.
+function NoProjectCard({ issue, refetch }: { issue: NonNullable<Board["noProject"]>[number]; refetch: (refresh?: boolean) => void }) {
+  return (
+    <li className={cardClass}>
+      <p className="line-clamp-2 font-medium">
+        <IssueTitle url={issue.url} id={`${issue.repo}#${issue.id}`} title={issue.title} />
+      </p>
+      <p className="text-xs text-destructive">No bb project for {issue.repo}</p>
+      <p className="text-xs text-muted-foreground">
+        Add a bb project for it (<code>gh repo clone {issue.repo}</code>, then add the folder as a project), then Refresh.
+      </p>
+      <div>
+        <Button size="sm" variant="outline" onClick={() => refetch(true)}>
+          Refresh
         </Button>
       </div>
     </li>
@@ -694,7 +757,7 @@ const BOARD = "all";
 
 function ListPage() {
   const rpc = useRpc<typeof rpcContract>();
-  const [projects, setProjects] = useState<Array<{ id: string; name: string }> | null>(null);
+  const [projects, setProjects] = useState<Array<{ id: string; name: string; repo: string }> | null>(null);
   // The last board and costs read, so the page paints at once.
   const [board, setBoard] = useState<Board | null>(() => readBoard<Board>(localStorage, BOARD, isBoard)?.value ?? null);
   const [spent, setSpent] = useState<Spent | null>(() => readCosts<Spent>(localStorage, BOARD, isSpent)?.value ?? null);
@@ -870,7 +933,7 @@ function ListPage() {
         <Button size="sm" variant="ghost" onClick={() => refetch(true)}>
           Refresh
         </Button>
-        {projects && projects.length > 0 ? <TrackerBinding projects={projects} /> : null}
+        {projects && projects.length > 0 ? <SourcesButton projects={projects} /> : null}
         {inProjects ? (
           <div className="ml-auto flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
             <label className="flex items-center gap-1">
@@ -911,12 +974,17 @@ function ListPage() {
           {board.sync.error} Showing what was read {age(new Date(board.sync.syncedAt).toISOString(), Date.now())} ago.
         </p>
       ) : null}
+      {(board?.sourceErrors ?? []).map(({ source, error: why }) => (
+        <p key={source} role="alert" className="mt-3 text-sm text-destructive">
+          {source === "jira" ? "Jira" : "GitHub"} could not be read: {why}
+        </p>
+      ))}
       {board?.projectsError ? (
         <p role="alert" className="mt-3 text-sm text-destructive">
           {board.projectsError}
         </p>
       ) : null}
-      {projects?.length === 0 ? (
+      {projects?.length === 0 && !board?.noProject?.length ? (
         <p className="mt-4 text-sm text-muted-foreground">Add a project with a GitHub remote to use Thruline.</p>
       ) : !board ? (
         error ? null : <p className="mt-4 text-sm text-muted-foreground">Loading…</p>
@@ -938,13 +1006,22 @@ function ListPage() {
                 ))
               : queueList(shown, "")}
           </Section>
-          <Section title="Inbox" count={board.inbox.length + board.aside.length + board.issues.length}>
+          <Section
+            title="Inbox"
+            count={board.inbox.length + board.aside.length + board.issues.length + (board.needsRepo?.length ?? 0) + (board.noProject?.length ?? 0)}
+          >
             <ul className="space-y-2">
               {board.inbox.map((thread) => (
                 <InboxCard key={thread.threadId} thread={thread} board={board} act={act} />
               ))}
               {board.aside.map((issue) => (
                 <AsideCard key={rowKey(issue)} issue={issue} act={act} />
+              ))}
+              {(board.noProject ?? []).map((issue) => (
+                <NoProjectCard key={`${issue.repo}#${issue.id}`} issue={issue} refetch={refetch} />
+              ))}
+              {(board.needsRepo ?? []).map((issue) => (
+                <ChooseRepoCard key={issue.id} issue={issue} projects={projects ?? []} act={act} />
               ))}
               {board.issues.map((issue) => (
                 <ImportCard key={rowKey(issue)} issue={issue} act={act} />

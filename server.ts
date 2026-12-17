@@ -14,7 +14,8 @@ import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { COST_ROLES, issueCosts, issueTokens, type LinkedThread, type UsageCache } from "./lib/cost";
 import { botName, createEvents } from "./lib/events";
 import { MIGRATIONS, SUBTASK_WORKTREE_MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
-import { IDENTITY_MIGRATIONS, LINE_ITEM_MIGRATIONS, createLineItems } from "./lib/line-items";
+import { IDENTITY_MIGRATIONS, ISSUE_TABLES, LINE_ITEM_MIGRATIONS, SOURCE_BY_ID_MIGRATIONS, createLineItems } from "./lib/line-items";
+import { MAX_JQL, SOURCE_CONFIG_MIGRATIONS, createSourceConfig, sourcesProblem } from "./lib/sources";
 import { localTracker } from "./lib/local-tracker";
 import { ownedTrackers } from "./lib/owned";
 import { publish } from "./lib/publish";
@@ -29,8 +30,8 @@ import {
   CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, costStatsOf, isCompleted, joinStatsInputs, periodOf, pullsOf, scopeStatsInput, statsOf,
   type StatsWindow,
 } from "./lib/stats";
-import { POLL_MS, SNAPSHOTS_MIGRATION, SOURCE_SNAPSHOTS_MIGRATION, conditionalReads, createStore, sourceKey, unitIds } from "./lib/store";
-import { PROJECT_KEY, bindRepo, dialectFor, isIssueId, isLocal, issueLabel, kindFor, localDialect, type TrackerKind } from "./lib/dialect";
+import { OPEN_LIMIT, POLL_MS, SNAPSHOTS_MIGRATION, SOURCE_SNAPSHOTS_MIGRATION, conditionalReads, createStore, sourceKey, unitIds } from "./lib/store";
+import { PROJECT_KEY, dialectFor, githubDialect, isIssueId, isLocal, issueLabel, jiraDialect, localDialect } from "./lib/dialect";
 import { looksQualified } from "./lib/identity";
 import {
   JiraError, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraConfig,
@@ -39,7 +40,7 @@ import { MAX_BODY, MAX_TITLE, runIssue } from "./lib/issue-cli";
 import { createTrackers, githubTracker, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
-/** Which tracker each repository's issues are in. No row means GitHub. */
+/** The old per-repository tracker binding. Kept, and read once to seed the default Jira project for new issues. */
 const REPO_TRACKERS_MIGRATION = "CREATE TABLE repo_trackers (repo TEXT PRIMARY KEY, kind TEXT NOT NULL, project_key TEXT)";
 const MAX_FINDINGS = 30_000;
 const MAX_REPLY = 30_000;
@@ -291,6 +292,19 @@ const statsCostResult = z.object({
   unread: z.number(),
 });
 
+const issueSummary = z.object({ id: z.string(), title: z.string(), url: z.string(), author: z.string(), createdAt: z.string() });
+const sourcesInput = z.object({
+  github: z.object({ enabled: z.boolean() }),
+  jira: z.object({ enabled: z.boolean(), jql: z.string().max(MAX_JQL), newProject: z.string().max(40) }),
+  defaults: z.object({ tracker: z.enum(["github", "jira", "local"]), repo: z.string().max(200) }),
+});
+const sourcesState = sourcesInput.extend({
+  // What the Jira account is set up with: the settings, never the token.
+  jira: sourcesInput.shape.jira.extend({
+    configured: z.boolean(), site: z.string().nullable(), email: z.string().nullable(), hasToken: z.boolean(),
+  }),
+});
+
 export const rpcContract = defineRpcContract({
   projects: {
     input: z.null(),
@@ -323,6 +337,12 @@ export const rpcContract = defineRpcContract({
       offBoard: z.array(z.object({ id: z.string(), title: z.string(), ...where })),
       // Recent threads that are not tracked.
       recent: z.array(threadRef),
+      // Assigned Jira issues with no repository yet: each needs one chosen before it can be designed.
+      needsRepo: z.array(issueSummary),
+      // Assigned GitHub issues in a repository that has no bb project, which cannot be built until one is added.
+      noProject: z.array(issueSummary.extend({ repo: z.string() })),
+      // A source that could not be read, with why; the others still show.
+      sourceErrors: z.array(z.object({ source: z.enum(["github", "jira"]), error: z.string() })),
     }),
   },
   // What the Burn plugin says each issue has cost; none without it.
@@ -421,19 +441,12 @@ export const rpcContract = defineRpcContract({
     input: z.object({ repo: repoName, issue: issueId, id: issueId, size }),
     output: ok,
   },
-  trackerBinding: {
-    input: z.object({ projectId: z.string() }),
-    output: z.object({
-      kind: z.enum(["github", "jira"]),
-      projectKey: z.string().nullable(),
-      // Never the token.
-      jira: z.object({ site: z.string().nullable(), email: z.string().nullable(), hasToken: z.boolean() }),
-    }),
-  },
-  setTrackerBinding: {
-    input: z.object({ projectId: z.string(), kind: z.enum(["github", "jira"]), projectKey: z.string().max(40).optional() }),
-    output: ok,
-  },
+  // What Thruline reads to find work, and what new items default to. Never the Jira token.
+  sources: { input: z.object({}), output: sourcesState },
+  setSources: { input: sourcesInput, output: ok },
+  // Gives an item that has no repository one: a Jira item is made at the repository of a bb project.
+  setItemRepo: { input: z.object({ id: issueId, repo: repoName }), output: ok },
+  // Whether the Jira account works and, when a project key is given, that it exists and can have sub-tasks.
   checkJira: {
     input: z.object({ projectKey: z.string().max(40).optional() }),
     output: z.object({
@@ -484,17 +497,57 @@ export function createThruline(
              AND (source = 'local' OR stage = 'done' OR closed_at IS NOT NULL)
          )`,
       ).all({ repo }) as Array<{ issue: string | number }>).map((row) => String(row.issue));
-    // Tracked is read lazily: the settings and the tables exist once the first read runs.
-    const scopeOf = (setting: "githubScope" | "jiraScope") => async () =>
-      (await settings.get())[setting].trim().toLowerCase() === "all" ? "all" as const : "mine" as const;
-    const jiraIssues = jiraTracker(jira, projectKeyOf, reads, Date.now, {
-      mode: scopeOf("jiraScope"),
-      extra: async () => (await settings.get()).jiraJql,
-      tracked: trackedIds,
+    const sourceConfig = createSourceConfig(db);
+    /** The Jira keys Thruline works on, in any repository: always read, assigned or not. */
+    const trackedJiraIds = (): string[] =>
+      (db.prepare(
+        `SELECT issue FROM (
+           SELECT issue FROM threads WHERE tracked = 1 AND issue IS NOT NULL
+           UNION SELECT issue FROM line_items WHERE source = 'jira' AND issue IS NOT NULL
+         ) WHERE issue NOT IN (
+           SELECT issue FROM line_items WHERE issue IS NOT NULL AND (stage = 'done' OR closed_at IS NOT NULL)
+         )`,
+      ).all() as Array<{ issue: string | number }>).map((row) => String(row.issue)).filter((id) => jiraDialect.isId(id));
+    /** The repository an issue key was given, or null while it has none. */
+    const repoOfKey = (key: string): string | null =>
+      (db.prepare("SELECT repo FROM line_items WHERE issue = ? AND repo IS NOT NULL ORDER BY rowid LIMIT 1").get(key) as
+        | { repo: string }
+        | undefined)?.repo ?? null;
+    /** What the sources are set to; Jira is on by default once its site, email and token are set. */
+    async function sourcesNow() {
+      const settled = await settings.get();
+      sourceConfig.seedJql(settled.jiraJql);
+      return sourceConfig.read((await readJiraConfig()) !== null);
+    }
+    // What each source last failed with, so that the board says which one, and the others still show.
+    const sourceErrors = new Map<"github" | "jira", string>();
+    const jiraIssues = jiraTracker(jira, reads, Date.now, {
+      extra: async () => (await sourcesNow()).jira.jql,
+      tracked: trackedJiraIds,
+      repoOf: repoOfKey,
+      newProject: async () => (await sourcesNow()).jira.newProject || null,
     });
-    const rawTrackerFor = createTrackers({
-      github: githubTracker(run, reads, rest, { mode: scopeOf("githubScope"), tracked: trackedIds }),
-      jira: jiraIssues,
+    const githubIssues = githubTracker(run, reads, rest, { tracked: trackedIds });
+    // A source turned off, or not set up, shows nothing of its own; the issues Thruline tracks are still read by key.
+    const gatedGithub: typeof githubIssues = {
+      ...githubIssues,
+      list: async (repo, state, limit) => ((await sourcesNow()).github.enabled ? githubIssues.list(repo, state, limit) : []),
+      assigned: async (state) => ((await sourcesNow()).github.enabled ? githubIssues.assigned(state) : []),
+    };
+    const gatedJira: typeof jiraIssues = {
+      ...jiraIssues,
+      async list(repo, state, limit) {
+        if (!(await sourcesNow()).jira.enabled || !(await readJiraConfig())) return [];
+        return jiraIssues.list(repo, state, limit);
+      },
+      async unplaced(state, limit) {
+        if (!(await sourcesNow()).jira.enabled || !(await readJiraConfig())) return [];
+        return jiraIssues.unplaced(state, limit);
+      },
+    };
+    const rawTrackerFor = createTrackers({ github: gatedGithub, jira: gatedJira }, (kind, error) => {
+      if (error === null) sourceErrors.delete(kind);
+      else sourceErrors.set(kind, error);
     });
     const codeHost = githubCodeHost(run, reads, (repo) => new Set(
       (db.prepare("SELECT issue FROM builds WHERE repo = ?").all(repo) as Array<{ issue: string }>)
@@ -519,25 +572,26 @@ export function createThruline(
       // Global identity, and snapshots by source. Additive: nothing is dropped or rewritten.
       SOURCE_SNAPSHOTS_MIGRATION,
       ...IDENTITY_MIGRATIONS,
+      // Account-level sources, and a tracker that follows from an issue's id and not from its repository.
+      ...SOURCE_CONFIG_MIGRATIONS,
+      ...SOURCE_BY_ID_MIGRATIONS,
     ]);
     // Thruline owns the stage of every issue; the trackers only mirror it.
     const items = createLineItems(db);
     const trackerFor = ownedTrackers({
-      trackerFor: rawTrackerFor, local: localTracker(items), items, log: bb.log, outdate: (repo) => store.outdate(repo),
+      trackerFor: rawTrackerFor, local: localTracker(items), items, kinds: { github: gatedGithub, jira: gatedJira }, log: bb.log, outdate: (repo) => store.outdate(repo),
     });
     const store = createStore(
       trackerFor, codeHost, db,
-      (repo) => sourceKey(kindFor(repo), repo),
+      // One snapshot per repository: what the account-wide reads give for it, whichever tracker.
+      (repo) => sourceKey("github", repo),
       (repo) => (["github", "jira", "local"] as const).map((kind) => sourceKey(kind, repo)),
     );
     try {
-      for (const { repo, kind } of db.prepare("SELECT repo, kind FROM repo_trackers").all() as Array<{ repo: string; kind: TrackerKind }>) {
-        bindRepo(repo, kind);
-      }
       items.loadLocals();
       items.backfillIdentity();
     } catch {
-      // A database migrated only part way, as the upgrade tests leave one, has no bindings.
+      // A database migrated only part way, as the upgrade tests leave one, has no items yet.
     }
     const settings = bb.settings.define({
       buildProvider: {
@@ -591,7 +645,7 @@ export function createThruline(
       jiraSite: {
         type: "string",
         label: "Jira site URL",
-        description: "For boards bound to Jira, such as https://acme.atlassian.net.",
+        description: "The site Thruline reads your assigned Jira issues from, such as https://acme.atlassian.net. Turn Jira on or off, and set its extra JQL, in Sources.",
         default: "",
       },
       jiraEmail: {
@@ -607,23 +661,11 @@ export function createThruline(
         secret: true,
         default: "",
       },
-      jiraScope: {
-        type: "string",
-        label: "Jira issues to read",
-        description: "\"mine\" (default) reads the issues assigned to you, plus those Thruline tracks; \"all\" reads every issue of the bound project.",
-        default: "mine",
-      },
       jiraJql: {
         type: "string",
-        label: "Jira extra JQL",
-        description: "Optional JQL condition ANDed into what is read, such as `sprint in openSprints()`. Do not add ORDER BY.",
+        label: "Jira extra JQL (moved to Sources)",
+        description: "Edit this in Sources. What is set here is used once, to fill in the extra JQL there.",
         default: "",
-      },
-      githubScope: {
-        type: "string",
-        label: "GitHub issues to read",
-        description: "\"mine\" (default) reads the issues assigned to the signed-in `gh` user, plus those Thruline tracks; \"all\" reads every issue of the repository.",
-        default: "mine",
       },
       jiraCloudId: {
         type: "string",
@@ -641,13 +683,6 @@ export function createThruline(
       const token = jiraToken.trim();
       const cloudId = jiraCloudId.trim();
       return site && email && token ? { site, email, token, ...(cloudId && { cloudId }) } : null;
-    }
-
-    /** The Jira project a repository is bound to, or null. */
-    function projectKeyOf(repo: string): string | null {
-      const row = db.prepare("SELECT project_key AS key FROM repo_trackers WHERE repo = ? AND kind = 'jira'")
-        .get(repo.toLowerCase()) as { key: string | null } | undefined;
-      return row?.key ?? null;
     }
 
     const changed = () => bb.realtime.publish(CHANGED, {});
@@ -710,14 +745,14 @@ export function createThruline(
     }
 
     /**
-     * Where a new item of the repository goes: the one chosen, else the project's default. An item is
-     * local, or in the project's own tracker; it is not made in another one.
+     * Where a new item of the repository goes: the one chosen, else the project's default, which is
+     * the default tracker of Sources unless the project keeps its new items local.
      */
     function sourceFor(repo: string, chosen?: ItemSource): ItemSource {
-      const tracker = kindFor(repo);
-      const source = chosen ?? items.defaultSource(repo, tracker);
-      if (source !== "local" && source !== tracker) throw new Error(`This project's tracker is ${tracker}, so its items are local or ${tracker}.`);
-      return source;
+      if (chosen) return chosen;
+      const wanted = sourceConfig.get("defaults.tracker");
+      if (wanted === "local") return "local";
+      return items.defaultSource(repo, wanted === "jira" ? "jira" : "github");
     }
 
     /**
@@ -1045,7 +1080,7 @@ export function createThruline(
       // Two bb projects of one repository show it once. A thread's banner asks for its own repository's.
       const repos = [...new Map(all.filter((project) => !only || project.repo === only.repo)
         .map((project) => [project.repo.toLowerCase(), project])).values()];
-      if (repos.length === 0) throw new Error("No bb project has a GitHub repository.");
+      // With no bb project there is no repository board, but the assigned issues still show, flagged.
       const [settled, threads] = await Promise.all([
         Promise.allSettled(repos.map((project) => store.read(project.repo, refresh))),
         // Cleaning up takes hidden threads too.
@@ -1093,7 +1128,7 @@ export function createThruline(
         return [repoBoard(project, result.value, context)];
       });
       // With nothing to show, the failure is the answer.
-      if (parts.length === 0) throw new Error(failures[0]);
+      if (parts.length === 0 && repos.length > 0) throw new Error(failures[0]);
       const places = queue.places();
       const position = (card: { repo: string; id: string }) => places.get(`${card.repo.toLowerCase()}#${card.id}`) ?? Infinity;
       const all_cards = parts.flatMap((part) => part.cards);
@@ -1120,11 +1155,26 @@ export function createThruline(
       const errors = [...failures, ...parts.flatMap((part) => part.error === null ? [] : [part.error])];
       const sync = {
         // The oldest read: the board is no fresher than its stalest repository.
-        syncedAt: Math.min(...parts.map((part) => part.syncedAt)),
+        syncedAt: parts.length > 0 ? Math.min(...parts.map((part) => part.syncedAt)) : Date.now(),
         error: errors.length > 0 ? errors[0]! : null,
       };
+      // What no repository's board holds: Jira issues with no repository, and issues of repositories with no bb project.
+      const [needsRepo, noProject] = only ? [[], []] : await Promise.all([
+        gatedJira.unplaced("open", OPEN_LIMIT).then(
+          (found) => found.map(({ id, title, url, author, createdAt }) => ({ id, title, url, author, createdAt })),
+          (cause) => { sourceErrors.set("jira", cause instanceof Error ? cause.message : String(cause)); return []; },
+        ),
+        gatedGithub.assigned("open").then(
+          (found) => found
+            .filter((issue) => !all.some((project) => project.repo.toLowerCase() === issue.repo.toLowerCase()))
+            .map(({ repo, id, title, url, author, createdAt }) => ({ repo, id, title, url, author, createdAt })),
+          (cause) => { sourceErrors.set("github", cause instanceof Error ? cause.message : String(cause)); return []; },
+        ),
+      ]);
       return {
         sync, projectsError: parts.find((part) => part.projectsError !== null)?.projectsError ?? null,
+        needsRepo, noProject,
+        sourceErrors: [...sourceErrors].map(([source, error]) => ({ source, error })),
         cards, inbox,
         aside: parts.flatMap((part) => part.aside),
         issues: parts.flatMap((part) => part.issues),
@@ -1135,7 +1185,7 @@ export function createThruline(
 
     async function requireProject(repo: string): Promise<void> {
       if (!(await projects()).some((project) => project.repo === repo)) {
-        throw new Error("That repository does not belong to a bb project.");
+        throw new Error(`No bb project for ${repo}. Add one, then Refresh.`);
       }
     }
 
@@ -1280,7 +1330,7 @@ export function createThruline(
 
     /** Names an issue across repositories: a Jira key is its own, anything else is qualified by its repository. */
     const nameAcross = (repo: string) => (id: string) =>
-      kindFor(repo) === "jira" && !isLocal(repo, id) ? id : `${repo}#${id}`;
+      jiraDialect.isId(id) && !isLocal(repo, id) ? id : `${repo}#${id}`;
 
     /** Apart from `board`, so that a slow Burn never delays the list. */
     async function costs() {
@@ -1416,46 +1466,63 @@ export function createThruline(
       }
     }
 
-    /** Whether Thruline has work on the repository that is tied to issue IDs of its tracker. */
-    function hasLinkedWork(repo: string): boolean {
-      const lower = repo.toLowerCase();
-      return ["builds", "leads"].some((table) =>
-        db.prepare(`SELECT 1 FROM ${table} WHERE lower(repo) = ? LIMIT 1`).get(lower) !== undefined) ||
-        db.prepare("SELECT 1 FROM threads WHERE lower(repo) = ? AND tracked = 1 AND issue IS NOT NULL LIMIT 1").get(lower) !== undefined;
-    }
-
     bb.rpc.register(rpcContract, {
-      async trackerBinding({ projectId }) {
-        const repo = await repoFor(projectId);
-        if (!repo) throw new Error("That project has no GitHub repository.");
+      async sources() {
         const { jiraSite, jiraEmail, jiraToken } = await settings.get();
+        const state = await sourcesNow();
         return {
-          kind: kindFor(repo),
-          projectKey: projectKeyOf(repo),
-          jira: { site: normaliseSite(jiraSite), email: jiraEmail.trim() || null, hasToken: jiraToken.trim() !== "" },
+          ...state,
+          jira: {
+            ...state.jira,
+            configured: (await readJiraConfig()) !== null,
+            site: normaliseSite(jiraSite),
+            email: jiraEmail.trim() || null,
+            hasToken: jiraToken.trim() !== "",
+          },
         };
       },
-      async setTrackerBinding({ projectId, kind, projectKey }) {
-        const repo = await repoFor(projectId);
-        if (!repo) throw new Error("That project has no GitHub repository.");
-        const key = kind === "jira" ? (projectKey ?? "").trim().toUpperCase() : null;
-        if (kind === "jira" && !PROJECT_KEY.test(key!)) {
-          throw new Error("A Jira project key is two to ten capital letters or digits, such as PROJ.");
+      async setSources(input) {
+        const problem = sourcesProblem(input);
+        if (problem) throw new Error(problem);
+        const before = await sourcesNow();
+        // A project for new issues has to exist where Jira can see it, which the dialog's Verify checks.
+        sourceConfig.write(input);
+        // What a source reads changed, so it is read again whole.
+        if (before.jira.jql.trim() !== input.jira.jql.trim() || before.jira.enabled !== input.jira.enabled) {
+          jiraIssues.refresh("");
         }
-        if (kind === kindFor(repo) && key === projectKeyOf(repo)) return { ok: true as const };
-        if (hasLinkedWork(repo)) throw new Error("Finish or dismiss the work on the board first.");
-        if (kind === "jira") {
-          const checked = await checkJira(key!);
-          if (!checked.ok) throw new Error(checked.problems.join(" "));
-          db.prepare("INSERT OR REPLACE INTO repo_trackers (repo, kind, project_key) VALUES (?, 'jira', ?)")
-            .run(repo.toLowerCase(), key);
+        for (const { repo } of await projects()) {
+          trackerFor(repo).refresh(repo);
+          store.outdate(repo);
+        }
+        changed();
+        return { ok: true as const };
+      },
+      async setItemRepo({ id, repo }) {
+        await requireProject(repo);
+        const key = jiraDialect.parseId(id);
+        if (key === null) throw new Error("Only a Jira item gets its repository chosen: a GitHub issue has its own.");
+        const found = db.prepare("SELECT repo FROM line_items WHERE issue = ? AND repo IS NOT NULL ORDER BY rowid LIMIT 1").get(key) as
+          | { repo: string }
+          | undefined;
+        if (found && found.repo.toLowerCase() === repo.toLowerCase()) return { ok: true as const };
+        if (found) {
+          // Threads and worktrees are made in the repository, so it cannot change under them.
+          const lower = found.repo.toLowerCase();
+          const worked = ["threads", "builds", "reviews", "leads"].some((table) =>
+            db.prepare(`SELECT 1 FROM ${table} WHERE lower(repo) = ? AND issue = ? LIMIT 1`).get(lower, key) !== undefined);
+          if (worked) throw new Error(`${key} has threads in ${found.repo}: finish or dismiss that work before choosing another repository.`);
+          db.transaction(() => {
+            for (const table of ISSUE_TABLES) db.prepare(`UPDATE ${table} SET repo = ? WHERE lower(repo) = ? AND issue = ?`).run(repo, lower, key);
+            db.prepare("UPDATE line_items SET repo = ? WHERE lower(repo) = ? AND issue = ?").run(repo, lower, key);
+          })();
+          store.outdate(found.repo);
         } else {
-          db.prepare("DELETE FROM repo_trackers WHERE repo = ?").run(repo.toLowerCase());
+          // Read once, so that the stage its labels say is kept, as the first read of the board would.
+          const issue = await rawTrackerFor(repo).view(repo, key);
+          items.importIssue("jira", repo, key, issue.seed);
         }
-        trackerFor(repo).refresh(repo);
-        bindRepo(repo, kind);
-        trackerFor(repo).refresh(repo);
-        store.forget(repo);
+        store.outdate(repo);
         changed();
         return { ok: true as const };
       },
@@ -1499,7 +1566,7 @@ export function createThruline(
       async creationSources({ projectId }) {
         const repo = await repoFor(projectId);
         if (!repo) throw new Error("That project has no GitHub repository.");
-        return { default: sourceFor(repo), tracker: kindFor(repo) };
+        return { default: sourceFor(repo), tracker: sourceConfig.get("defaults.tracker") === "jira" ? "jira" as const : "github" as const };
       },
       async setDefaultSource({ projectId, source }) {
         const repo = await repoFor(projectId);
@@ -1627,7 +1694,7 @@ export function createThruline(
     const issueArgument = async (value: string, ctx: { threadId?: string; projectId?: string }): Promise<string> => {
       const repo = await callerRepo(ctx);
       const local = localDialect.parseId(value);
-      const id = local !== null && isLocal(repo, local) ? local : dialectFor(repo).parseId(value);
+      const id = local !== null && isLocal(repo, local) ? local : githubDialect.parseId(value) ?? jiraDialect.parseId(value);
       if (id !== null && !looksQualified(value)) return id;
       // Otherwise the global name of an item: its display id (`owner/repo#12`), its slug or a tracker key.
       const found = items.resolve(value, repo);
@@ -1720,7 +1787,7 @@ export function createThruline(
             },
             async run(input, ctx) {
               return reply(runIssue(
-                { jira: jiraIssues, kindFor, items, callerRepo: () => callerRepo(ctx) },
+                { jira: jiraIssues, items, callerRepo: () => callerRepo(ctx) },
                 { action: input.positionals.action, issue: input.positionals.issue, ...input.options },
               ));
             },
@@ -1741,8 +1808,10 @@ export function createThruline(
               const id = await issueArgument(input.positionals.issue, ctx);
               const repo = await callerRepo(ctx);
               return reply((async () => {
+                const kind = sourceConfig.get("defaults.tracker") === "jira" ? "jira" as const : "github" as const;
+                const published = kind === "jira" ? gatedJira : gatedGithub;
                 const created = await publish(
-                  { items, tracker: rawTrackerFor(repo), kind: kindFor(repo), log: bb.log, outdate: (name) => store.outdate(name) },
+                  { items, tracker: published, kind, log: bb.log, outdate: (name) => store.outdate(name) },
                   repo, id,
                 );
                 return `${issueLabel(id)} is published as ${dialectFor(repo).qualified(repo, created)}.`;

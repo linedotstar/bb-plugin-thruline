@@ -232,7 +232,7 @@ describe("the stats costs call", () => {
       labels: ["thruline:building", "size:M"], comments: [] as string[], body: "",
     };
     const gh = async (args: string[]) => {
-      const closed = args.some((arg) => arg.startsWith("query=") && arg.includes("states: [CLOSED]"));
+      const closed = args.some((arg) => (arg.startsWith("query=") && arg.includes("states: [CLOSED]")) || arg.includes("state:closed"));
       return args[0] === "api" ? graphql(args, closed ? [issue] : []) : "[]";
     };
     const { bb, harness } = createFakePluginHost({

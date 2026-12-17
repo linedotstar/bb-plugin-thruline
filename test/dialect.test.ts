@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bindRepo, dialectFor, githubDialect, isIssueId, issueLabel, jiraDialect, kindFor, trackerNameOf } from "../lib/dialect";
+import { compareAnyIds, dialectFor, githubDialect, isIssueId, issueLabel, issuesClosedByAny, jiraDialect, kindOfId, localDialect, trackerNameOf } from "../lib/dialect";
 import { createTrackers, type Tracker } from "../lib/tracker";
 
 describe("issue IDs", () => {
@@ -22,14 +22,44 @@ describe("the GitHub dialect", () => {
   });
 });
 
-describe("the tracker of a repository", () => {
-  it("is GitHub unless it is bound to another", () => {
-    expect(kindFor("me/app")).toBe("github");
+describe("the tracker of an issue", () => {
+  it("follows from its id, whichever repository it is in", () => {
+    expect(["12", "PROJ-12", "L3", "L1-5"].map((id) => kindOfId("me/app", id))).toEqual(["github", "jira", "local", "jira"]);
+    expect(dialectFor("me/app", "12")).toBe(githubDialect);
+    expect(dialectFor("me/app", "PROJ-12")).toBe(jiraDialect);
+    expect(dialectFor("me/app", "L3")).toBe(localDialect);
+    // With no issue named, GitHub's way is the default one.
     expect(dialectFor("me/app")).toBe(githubDialect);
-    const github = {} as Tracker;
-    expect(createTrackers({ github, jira: {} as Tracker })("me/app")).toBe(github);
-    bindRepo("me/app", "github");
-    expect(kindFor("ME/APP")).toBe("github");
+  });
+
+  it("creates through the tracker of the id, and lists both", async () => {
+    const calls: string[] = [];
+    const fake = (name: string, issues: string[]) => ({
+      view: async (_: string, id: string) => { calls.push(`${name}:view:${id}`); return {} as never; },
+      list: async () => issues.map((id) => ({ id }) as never),
+      refresh: () => { calls.push(`${name}:refresh`); },
+      blocked: (_: string, waits: string[]) => (waits.length ? { by: waits.map((n) => ({ name: n, url: "", local: true })), unread: false } : null),
+    }) as unknown as Tracker;
+    const tracker = createTrackers({ github: fake("github", ["1"]), jira: fake("jira", ["PROJ-1"]) })("me/app");
+    await tracker.view("me/app", "12");
+    await tracker.view("me/app", "PROJ-12");
+    expect(calls).toEqual(["github:view:12", "jira:view:PROJ-12"]);
+    expect((await tracker.list("me/app", "open", 10)).map((issue) => issue.id)).toEqual(["1", "PROJ-1"]);
+    expect(tracker.blocked("me/app", ["#2", "PROJ-3"])!.by.map((link) => link.name)).toEqual(["#2", "PROJ-3"]);
+  });
+
+  it("keeps GitHub's issues when Jira cannot be read, and says so", async () => {
+    const reports: Array<[string, string | null]> = [];
+    const ok = { list: async () => [{ id: "1" }], refresh: () => {} } as unknown as Tracker;
+    const down = { list: async () => { throw new Error("Jira is down"); }, refresh: () => {} } as unknown as Tracker;
+    const tracker = createTrackers({ github: ok, jira: down }, (kind, error) => reports.push([kind, error]))("me/app");
+    expect((await tracker.list("me/app", "open", 10)).map((issue) => issue.id)).toEqual(["1"]);
+    expect(reports).toEqual([["github", null], ["jira", "Jira is down"]]);
+  });
+
+  it("reads closing lines of every tracker, and orders ids across them", () => {
+    expect(issuesClosedByAny("me/app", "Closes #3\n\nResolves PROJ-9")).toEqual(["3", "PROJ-9"]);
+    expect(["PROJ-2", "10", "L1", "9", "PROJ-10"].sort(compareAnyIds)).toEqual(["9", "10", "PROJ-2", "PROJ-10", "L1"]);
   });
 });
 
@@ -70,17 +100,6 @@ describe("the Jira dialect", () => {
     ]) expect(jiraDialect.issuesClosedBy("me/app", body)).toEqual([]);
     expect(jiraDialect.issuesClosedBy("me/app", null)).toEqual([]);
     expect(jiraDialect.referencedIssue("me/app", { number: 3, url: "https://github.com/me/app/issues/3" })).toBeNull();
-  });
-
-  it("is used for a bound repository", () => {
-    bindRepo("Me/Jira", "jira");
-    try {
-      expect(kindFor("me/jira")).toBe("jira");
-      expect(dialectFor("ME/JIRA")).toBe(jiraDialect);
-    } finally {
-      bindRepo("me/jira", "github");
-    }
-    expect(kindFor("me/jira")).toBe("github");
   });
 });
 
