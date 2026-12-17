@@ -51,6 +51,14 @@ export function conditionalReads(run: RunGh, db: ReturnType<BbPluginApi["storage
 /** The last snapshot of each repository, so that a restart does not start from nothing. */
 export const SNAPSHOTS_MIGRATION =
   "CREATE TABLE snapshots (repo TEXT PRIMARY KEY, body TEXT NOT NULL, synced_at INTEGER NOT NULL)";
+/**
+ * Snapshots keyed by source rather than by repository: `<tracker>:<repo>` for now, which account
+ * level sources replace. Added at the end of the migrations; `snapshots` stays, unused.
+ */
+export const SOURCE_SNAPSHOTS_MIGRATION =
+  "CREATE TABLE source_snapshots (source TEXT PRIMARY KEY, body TEXT NOT NULL, synced_at INTEGER NOT NULL)";
+/** The source a repository's issues are read from. */
+export const sourceKey = (kind: string, repo: string): string => `${kind}:${repo.toLowerCase()}`;
 /** How long a stored snapshot is kept without its repository being read. */
 export const KEPT_MS = 30 * 24 * 60 * 60_000;
 
@@ -119,49 +127,53 @@ export function createStore(
   trackerFor: (repo: string) => Pick<OwnedTracker, "list" | "projects" | "refresh">,
   codeHost: Pick<ReturnType<typeof githubCodeHost>, "pullRequests" | "refresh">,
   db: Database,
+  sourceOf: (repo: string) => string = (repo) => sourceKey("github", repo),
+  allSources: (repo: string) => string[] = (repo) => [sourceOf(repo)],
 ) {
+  // Keyed by source: what the poller loops over.
   const repositories = new Map<string, Repository>();
 
   /** Starts the repository from its stored snapshot, if there is a usable one. */
-  function load(repo: string, entry: Repository): void {
+  function load(source: string, entry: Repository): void {
     try {
-      const row = db.prepare("SELECT body, synced_at AS syncedAt FROM snapshots WHERE repo = ?").get(repo) as
+      const row = db.prepare("SELECT body, synced_at AS syncedAt FROM source_snapshots WHERE source = ?").get(source) as
         | { body: string; syncedAt: number }
         | undefined;
       if (!row) return;
       const snapshot = parse(row.body);
       if (!snapshot) {
-        db.prepare("DELETE FROM snapshots WHERE repo = ?").run(repo);
+        db.prepare("DELETE FROM source_snapshots WHERE source = ?").run(source);
         return;
       }
       Object.assign(entry, { snapshot, syncedAt: row.syncedAt, stored: true });
       // Read now, so it is kept.
-      db.prepare("UPDATE snapshots SET synced_at = ? WHERE repo = ?").run(Date.now(), repo);
+      db.prepare("UPDATE source_snapshots SET synced_at = ? WHERE source = ?").run(Date.now(), source);
     } catch {
       // The database is only a starting point.
     }
   }
 
-  function save(repo: string, snapshot: Snapshot): void {
+  function save(source: string, snapshot: Snapshot): void {
     try {
       const now = Date.now();
-      db.prepare("INSERT OR REPLACE INTO snapshots (repo, body, synced_at) VALUES (?, ?, ?)")
-        .run(repo, stored(snapshot), now);
-      db.prepare("DELETE FROM snapshots WHERE synced_at < ? AND repo != ?").run(now - KEPT_MS, repo);
+      db.prepare("INSERT OR REPLACE INTO source_snapshots (source, body, synced_at) VALUES (?, ?, ?)")
+        .run(source, stored(snapshot), now);
+      db.prepare("DELETE FROM source_snapshots WHERE synced_at < ? AND source != ?").run(now - KEPT_MS, source);
     } catch {
       // Not keeping it costs only the next start.
     }
   }
 
   function of(repo: string): Repository {
-    let found = repositories.get(repo);
+    const source = sourceOf(repo);
+    let found = repositories.get(source);
     if (!found) {
       found = {
         snapshot: null, version: 0, syncedAt: 0, error: null, failures: 0, triedAt: 0,
         writes: 0, included: 0, viewedAt: -Infinity, running: null, stored: false,
       };
-      load(repo, found);
-      repositories.set(repo, found);
+      load(source, found);
+      repositories.set(source, found);
     }
     return found;
   }
@@ -184,7 +196,7 @@ export function createStore(
         failure = error;
       }
       // Forgotten while this was reading: it belongs to a tracker the repository no longer uses.
-      if (repositories.get(repo) !== entry) return;
+      if (repositories.get(sourceOf(repo)) !== entry) return;
       // Written to while this was reading, so it may show what was there before.
       if (entry.writes !== writes) continue;
       entry.triedAt = Date.now();
@@ -195,7 +207,7 @@ export function createStore(
       }
       if (!entry.snapshot || serial(entry.snapshot) !== serial(snapshot)) {
         entry.version++;
-        save(repo, snapshot);
+        save(sourceOf(repo), snapshot);
       }
       Object.assign(entry, {
         snapshot, syncedAt: entry.triedAt, included: writes, error: null, failures: 0, stored: false,
@@ -266,7 +278,14 @@ export function createStore(
 
   /** Drops what is known of the repository, so that nothing of another tracker's issues is shown. */
   function forget(repo: string): void {
-    repositories.delete(repo);
+    for (const source of allSources(repo)) {
+      repositories.delete(source);
+      try {
+        db.prepare("DELETE FROM source_snapshots WHERE source = ?").run(source);
+      } catch {
+        // The database is only a starting point.
+      }
+    }
     try {
       db.prepare("DELETE FROM snapshots WHERE repo = ?").run(repo);
     } catch {

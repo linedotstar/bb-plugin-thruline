@@ -25,7 +25,13 @@ an issue filed with `gh issue create` lands in the Inbox, where `attach` or **At
 
 ## The list
 
-1. **Queue**: open issues in priority order. A row waiting on you is highlighted and keeps its place,
+There is one list, for all your work: the repositories of every bb project in one Queue, with no project
+dropdown or filter. A row shows its id, title, flow and action, and not its repository (two issues of
+different repositories with the same number are told apart by their titles). Each issue still belongs to
+one repository, and its threads, branch and worktree go there. An issue that is a sub-issue shows only
+under its parent.
+
+1. **Queue**: open issues in priority order, across repositories. A row waiting on you is highlighted and keeps its place,
    with its action (Approve design, Open PR, Open thread) to the right of the graph of the issue or
    sub-issue it concerns. Text under the button says what the graph cannot, such as why a thread failed.
    A Ready design that is not approved always offers **Approve design**. Drag a row, or use its arrows,
@@ -55,7 +61,7 @@ best-effort basis, so this is not a bill. Without Burn, or with nothing spent, n
 
 ## Stats
 
-**List | Stats** in the Thruline panel switches to the figures for the project's repository, over 7 days,
+**List | Stats** in the Thruline panel switches to the figures for all the work, over 7 days,
 30 days (the default) or all time. Totals also show the window of the same length before, except for all.
 They are read from GitHub only while the page is open, on opening it, changing the window and **Refresh**.
 
@@ -467,6 +473,12 @@ An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or
 while set aside), a unit's size is its `size:S`, `size:M` or `size:L` label, and its subtasks are its GitHub
 sub-issues. Sub-issue rows show only in Building, Your
 review and Done.
+Every item has a global identity: `owner/repo#123` for GitHub, `PROJ-123` for Jira, `local-<n>` for local
+items, and a stored, unique slug (`owner-repo-123`, lower case, with a short hash appended on a clash) for
+branch names, CLI arguments and file names. The slug is never parsed back. `bb thruline` commands take the
+display id, the slug or, as before, the bare number of the calling thread's repository. The plugin database
+also keeps, per item, its tracker's issue type, a cache of its tracker's parent link and its place among
+siblings. Snapshots of what the trackers say are kept per source (`github:<repo>` for now), not per repository.
 The plugin database records the priority order, the approved issues not yet started, which threads are
 tracked, which issues you dismissed, the stage a set-aside issue was in and the threads stopped then, which issue each one belongs to, each issue's and subtask's worktree, which sub-issues were approved, open
 questions, what is with a Design thread and unsent messages, what was sent about each pull request and answered, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click

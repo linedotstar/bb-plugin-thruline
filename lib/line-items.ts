@@ -5,6 +5,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Size, Stage } from "./board";
 import { markLocal, unmarkLocal } from "./dialect";
+import { MAX_DEPTH, parseGithubDisplay, uniqueSlug } from "./identity";
 import type { IssueSeed } from "./tracker";
 
 export type LineItemSource = "local" | "github" | "jira";
@@ -38,6 +39,11 @@ export interface LineItem {
   closeReason: "completed" | "not planned" | null;
   /** The id of the issue published for a local item, recorded before the item is moved onto it. */
   publishedId: string | null;
+  /** Unique across repos; null until first asked for. */
+  slug: string | null;
+  parentId: string | null;
+  position: number | null;
+  homeProject: string | null;
 }
 
 export interface LocalComment {
@@ -131,6 +137,28 @@ export const LINE_ITEM_MIGRATIONS: string[] = [
   `CREATE TABLE repo_sources (repo TEXT PRIMARY KEY, source TEXT NOT NULL)`,
 ];
 
+/**
+ * Global identity and place of an item, added to `line_items` (which already is the table of work
+ * items: source is the tracker, repo may be null). Statements are only ever appended, and this list
+ * goes last of all of them.
+ */
+export const IDENTITY_MIGRATIONS: string[] = [
+  // Stored, unique, for branch names, CLI arguments and file names; never parsed back.
+  `ALTER TABLE line_items ADD COLUMN slug TEXT`,
+  `CREATE UNIQUE INDEX line_items_slug ON line_items (slug) WHERE slug IS NOT NULL`,
+  // The per-repo id the item had before ids were global.
+  `ALTER TABLE line_items ADD COLUMN legacy_id TEXT`,
+  `UPDATE line_items SET legacy_id = issue WHERE issue IS NOT NULL`,
+  // The tracker's own issue type, as text; not interpreted yet.
+  `ALTER TABLE line_items ADD COLUMN kind TEXT`,
+  // A cache of the tracker's own parent link, refreshed on each sync.
+  `ALTER TABLE line_items ADD COLUMN parent_id TEXT`,
+  // Order among the items of one parent; the top level is the one global Queue.
+  `ALTER TABLE line_items ADD COLUMN position INTEGER`,
+  // The bb project of the item's Design and Lead threads, where it is not its repo's.
+  `ALTER TABLE line_items ADD COLUMN home_project TEXT`,
+];
+
 interface Row {
   id: string;
   source: LineItemSource;
@@ -147,6 +175,10 @@ interface Row {
   closed_at: number | null;
   close_reason: "completed" | "not planned" | null;
   published_id: string | null;
+  slug: string | null;
+  parent_id: string | null;
+  position: number | null;
+  home_project: string | null;
 }
 
 const toItem = (row: Row): LineItem => ({
@@ -165,6 +197,10 @@ const toItem = (row: Row): LineItem => ({
   closedAt: row.closed_at,
   closeReason: row.close_reason,
   publishedId: row.published_id,
+  slug: row.slug,
+  parentId: row.parent_id,
+  position: row.position,
+  homeProject: row.home_project,
 });
 
 export function createLineItems(db: Database, now: () => number = Date.now) {
@@ -345,7 +381,71 @@ export function createLineItems(db: Database, now: () => number = Date.now) {
     else db.prepare("DELETE FROM repo_sources WHERE repo = ?").run(repo.toLowerCase());
   }
 
+  const slugTaken = (slug: string) =>
+    db.prepare("SELECT 1 FROM line_items WHERE slug = ?").get(slug) !== undefined;
+
+  /** The item's slug, made and stored on first use. */
+  function slugOf(item: LineItem): string {
+    if (item.slug) return item.slug;
+    const key = item.key;
+    const slug = uniqueSlug(item.source, key?.repo ?? "", key?.id ?? item.id, slugTaken);
+    db.prepare("UPDATE line_items SET slug = ? WHERE id = ? AND slug IS NULL").run(slug, item.id);
+    return get(item.id)!.slug ?? slug;
+  }
+
+  /** Gives every item a slug and a legacy id. Safe to run again. */
+  function backfillIdentity(): void {
+    const rows = db.prepare("SELECT * FROM line_items WHERE slug IS NULL ORDER BY created_at, rowid").all() as Row[];
+    db.transaction(() => {
+      for (const row of rows) slugOf(toItem(row));
+      db.prepare("UPDATE line_items SET legacy_id = issue WHERE legacy_id IS NULL AND issue IS NOT NULL").run();
+    })();
+  }
+
+  /**
+   * The item a slug, a display id (`owner/repo#12`), a local `local-<n>` or a tracker key names, or
+   * null. A bare number or `L<n>` belongs to the caller's repo and is not this function's.
+   */
+  function resolve(value: string, callerRepo?: string): { repo: string; id: string } | null {
+    const text = value.trim();
+    const github = parseGithubDisplay(text);
+    if (github) return github;
+    const bySlug = db.prepare("SELECT * FROM line_items WHERE slug = ?").get(text.toLowerCase()) as Row | undefined
+      ?? db.prepare("SELECT * FROM line_items WHERE slug = ?").get(text) as Row | undefined;
+    if (bySlug?.repo && bySlug.issue) return { repo: bySlug.repo, id: bySlug.issue };
+    const local = /^local-(\d+)$/i.exec(text);
+    if (local && callerRepo) {
+      const own = byRef({ repo: callerRepo, id: `L${local[1]}` });
+      if (own?.source === "local") return { repo: callerRepo, id: `L${local[1]}` };
+    }
+    if (/^[A-Za-z][A-Za-z0-9_]+-[1-9]\d*$/.test(text)) {
+      const key = text.toUpperCase();
+      const found = db.prepare("SELECT repo, issue FROM line_items WHERE source = 'jira' AND issue = ? AND repo IS NOT NULL")
+        .all(key) as Array<{ repo: string; issue: string }>;
+      const own = found.find((row) => row.repo.toLowerCase() === callerRepo?.toLowerCase()) ?? found[0];
+      if (own) return { repo: own.repo, id: own.issue };
+    }
+    return null;
+  }
+
+  /** Records that `child` is under `parent` in its tracker, for items that exist. A loop or a too deep chain is ignored. */
+  function setParent(child: LineItemRef, parent: LineItemRef | null): void {
+    const item = byRef(child);
+    if (!item) return;
+    const parentItem = parent ? byRef(parent) : null;
+    if (parent && !parentItem) return;
+    if (parentItem) {
+      let depth = 1;
+      for (let up: LineItem | null = parentItem; up; up = up.parentId ? get(up.parentId) : null, depth++) {
+        if (up.id === item.id || depth >= MAX_DEPTH) return;
+      }
+    }
+    db.prepare("UPDATE line_items SET parent_id = ? WHERE id = ? AND parent_id IS NOT ?")
+      .run(parentItem?.id ?? null, item.id, parentItem?.id ?? null);
+  }
+
   return {
+    slugOf, backfillIdentity, resolve, setParent,
     defaultSource, setDefaultSource, get, byRef, importIssue, createLocal, locals, loadLocals, setBody, setTitle, setSize, addComment, comments, closeLocal,
     recordPublished, relink, setStage, setAside, resume, abandon, ensure,
   };

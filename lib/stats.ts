@@ -716,3 +716,50 @@ export function calloutsOf(stats: Stats, costs: CostStats | null): Callout[] {
 
   return found.slice(0, 3);
 }
+
+/**
+ * Makes the ids of one repository's stats input unique across repositories, so that inputs of
+ * several can be put together: issue ids go through `scope`, and a pull request number `n`
+ * becomes `n * PR_SLOTS + slot`, since it is only compared with others, never shown.
+ */
+export const PR_SLOTS = 1024;
+
+export function scopeStatsInput(scope: (id: string) => string, slot: number, input: StatsInput): StatsInput {
+  const pr = (number: number) => number * PR_SLOTS + slot;
+  const keyed = <T>(map: ReadonlyMap<string, T>) => new Map([...map].map(([id, value]) => [scope(id), value]));
+  return {
+    issues: input.issues.map((issue) => ({
+      ...issue,
+      id: scope(issue.id),
+      parent: issue.parent === null ? null : scope(issue.parent),
+      subIssues: issue.subIssues.map((sub) => ({ ...sub, id: scope(sub.id) })),
+    })),
+    histories: keyed(input.histories),
+    approvals: keyed(input.approvals),
+    pulls: input.pulls.map((pull) => ({ ...pull, number: pr(pull.number), issues: pull.issues.map(scope) })),
+    lines: new Map([...input.lines].map(([number, lines]) => [pr(number), lines])),
+    reviews: input.reviews.map((review) => ({ ...review, unit: scope(review.unit) })),
+    events: input.events.map((event) => ({
+      ...event, unit: scope(event.unit), pr: event.pr === null ? null : pr(event.pr),
+    })),
+    interruptions: input.interruptions.map((row) => ({
+      ...row, issue: scope(row.issue), parent: row.parent === null ? null : scope(row.parent),
+    })),
+    recordedSince: input.recordedSince,
+  };
+}
+
+/** The inputs of several repositories, scoped, as one. */
+export function joinStatsInputs(inputs: StatsInput[]): StatsInput {
+  return {
+    issues: inputs.flatMap((input) => input.issues),
+    histories: new Map(inputs.flatMap((input) => [...input.histories])),
+    approvals: new Map(inputs.flatMap((input) => [...input.approvals])),
+    pulls: inputs.flatMap((input) => input.pulls),
+    lines: new Map(inputs.flatMap((input) => [...input.lines])),
+    reviews: inputs.flatMap((input) => input.reviews),
+    events: inputs.flatMap((input) => input.events),
+    interruptions: inputs.flatMap((input) => input.interruptions),
+    recordedSince: Math.min(...inputs.map((input) => input.recordedSince)),
+  };
+}

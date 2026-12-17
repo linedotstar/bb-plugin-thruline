@@ -56,5 +56,43 @@ export function createQueue(db: ReturnType<BbPluginApi["storage"]["database"]>) 
   const unapprove = (repo: string, id: string) =>
     db.prepare("DELETE FROM approvals WHERE repo = ? AND issue = ?").run(repo, id).changes > 0;
 
-  return { order, rank, move, approved, approvedRepos, approve, unapprove };
+  // The order of the Queue across repos: `position` of the items with no parent.
+  /** Gives the items that have no place in the Queue yet one at the bottom, in the order given. */
+  function rankGlobal(repo: string, ids: string[]): void {
+    const give = db.prepare(
+      `UPDATE line_items SET position = (SELECT COALESCE(MAX(position), 0) + 1 FROM line_items WHERE parent_id IS NULL)
+       WHERE repo = ? COLLATE NOCASE AND issue = ? AND position IS NULL AND parent_id IS NULL`,
+    );
+    db.transaction(() => {
+      for (const id of ids) give.run(repo, id);
+    })();
+  }
+
+  /** Each item's place in the Queue, by `repo#id`, for those that have one. */
+  function places(): Map<string, number> {
+    const rows = db.prepare(
+      "SELECT repo, issue, position FROM line_items WHERE position IS NOT NULL AND repo IS NOT NULL AND issue IS NOT NULL",
+    ).all() as Array<{ repo: string; issue: string; position: number }>;
+    return new Map(rows.map((row) => [`${row.repo.toLowerCase()}#${row.issue}`, row.position]));
+  }
+
+  /** Gives an item the target's place in the Queue, whatever repo each is in; the ones between shift by one. */
+  function moveGlobal(from: { repo: string; id: string }, to: { repo: string; id: string }): void {
+    rankGlobal(from.repo, [from.id]);
+    rankGlobal(to.repo, [to.id]);
+    const rows = db.prepare(
+      "SELECT id, repo, issue FROM line_items WHERE position IS NOT NULL AND parent_id IS NULL ORDER BY position, rowid",
+    ).all() as Array<{ id: string; repo: string; issue: string }>;
+    const same = (row: { repo: string; issue: string }, at: { repo: string; id: string }) =>
+      row.repo.toLowerCase() === at.repo.toLowerCase() && row.issue === at.id;
+    const moving = rows.findIndex((row) => same(row, from));
+    const target = rows.findIndex((row) => same(row, to));
+    if (moving < 0 || target < 0) return;
+    // Taking the target's place, as `move` does: down passes it, up goes before it.
+    rows.splice(target, 0, ...rows.splice(moving, 1));
+    const update = db.prepare("UPDATE line_items SET position = ? WHERE id = ?");
+    db.transaction(() => rows.forEach((other, index) => update.run(index + 1, other.id)))();
+  }
+
+  return { order, rank, move, approved, approvedRepos, approve, unapprove, rankGlobal, places, moveGlobal };
 }

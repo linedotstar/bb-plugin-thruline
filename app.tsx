@@ -12,7 +12,7 @@ import {
 import type { PullRequest } from "./lib/codehost";
 import type { IssueCost } from "./lib/cost";
 import {
-  NO_PROJECT, age, costChip, inProject, needsYou, progress, projectGroups, projectsOf, rowOf, rowStatus, subtaskStatus,
+  NO_PROJECT, age, costChip, inProject, needsYou, progress, projectGroups, projectsOf, rowKey, rowOf, rowStatus, subtaskStatus,
   type IssueRow, type Need, type Subtask,
 } from "./lib/list";
 import {
@@ -27,7 +27,7 @@ import { DesignTab } from "@/components/design-tab";
 import { PANEL, STATS_PATH, StatsPage, ViewSwitch } from "@/components/stats-page";
 import {
   AbandonButton, ArchiveButton, InboxActions, IssueTitle, LinkChip, NeedAction, ResumeButton, SetAsideButton, SizeControl,
-  chipClass, fieldClass, message, type Act,
+  chipClass, message, type Act,
 } from "@/components/shared";
 import { ThreadBanner } from "@/components/thread-banner";
 import { TrackerBinding } from "@/components/tracker-binding";
@@ -41,13 +41,12 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 // A saved board must hold everything the page reads from it.
 const isBoard = (value: unknown) =>
   isObject(value) &&
-  typeof value.repo === "string" &&
   isObject(value.sync) && typeof value.sync.syncedAt === "number" && Number.isFinite(value.sync.syncedAt) &&
-  (["cards", "inbox", "aside", "issues", "offBoard", "recent", "elsewhere"] as const).every(
+  (["cards", "inbox", "aside", "issues", "offBoard", "recent"] as const).every(
     (key) => Array.isArray(value[key]) && value[key].every(isObject),
   );
 const isSpent = (value: unknown) =>
-  isObject(value) && typeof value.repo === "string" && Array.isArray(value.costs) && value.costs.every(isObject);
+  isObject(value) && Array.isArray(value.costs) && value.costs.every(isObject);
 
 /**
  * The shape check above cannot know every field the page reads. If something
@@ -71,27 +70,27 @@ class CacheGuard extends Component<{ children: ReactNode }, { tries: number; fai
     return <Fragment key={this.state.tries}>{this.props.children}</Fragment>;
   }
 }
-type Spent = { repo: string; costs: IssueCost[] };
-type Projects = Array<{ id: string; name: string; repo: string }>;
+type Spent = { costs: Array<IssueCost & { repo: string }> };
+type Where = { repo: string; projectId: string };
+type InboxThread = ThreadRef & { projectId: string; repo: string | null };
+// The one board: every project's repository in one Queue.
 type Board = {
-  repo: string;
   sync: { syncedAt: number; error: string | null };
   projectsError: string | null;
   cards: Card[];
-  inbox: ThreadRef[];
-  aside: AsideIssue[];
-  issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string }>;
-  offBoard: Array<{ id: string; title: string }>;
+  inbox: InboxThread[];
+  aside: Array<AsideIssue & Where>;
+  issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string } & Where>;
+  offBoard: Array<{ id: string; title: string } & Where>;
   recent: ThreadRef[];
-  elsewhere: Array<{ projectId: string; name: string; count: number }>;
 };
 
 function useTrackButton() {
   const rpc = useRpc<typeof rpcContract>();
-  const [boards, setBoards] = useState<ReadonlyMap<string, string | null>>(new Map());
+  const [boards, setBoards] = useState<ReadonlySet<string>>(new Set());
   const refetch = useCallback(() => {
     rpc.call("tracked").then(
-      (result) => setBoards(new Map(result.threads.map((t) => [t.threadId, t.boardId]))),
+      (result) => setBoards(new Set(result.threads.map((t) => t.threadId))),
       (cause) => console.error("thruline:", message(cause)),
     );
   }, [rpc]);
@@ -159,10 +158,12 @@ const prLabel = (pr: PullRequest) => `PR #${pr.number} ${pr.state}`;
 
 const cardClass = "space-y-2 rounded-lg border border-border bg-card p-3 text-sm";
 
-function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board: Board; projectId: string; act: Act }) {
+function InboxCard({ thread, board, act }: { thread: InboxThread; board: Board; act: Act }) {
+  // Only an issue of the thread's own repository can be attached: ids repeat between repositories.
+  const mine = (where: Where) => thread.repo !== null && where.repo.toLowerCase() === thread.repo.toLowerCase();
   const attachable = [
-    ...board.cards.filter((card) => card.stage !== "done"),
-    ...board.offBoard,
+    ...board.cards.filter((card) => card.stage !== "done" && mine(card)),
+    ...board.offBoard.filter(mine),
   ];
   return (
     <li className={cardClass}>
@@ -171,12 +172,13 @@ function InboxCard({ thread, board, projectId, act }: { thread: ThreadRef; board
       <div className="flex flex-wrap gap-1">
         <ThreadChip thread={thread} label="Thread" />
       </div>
-      <InboxActions thread={thread} projectId={projectId} attachable={attachable} act={act} />
+      <InboxActions thread={thread} projectId={thread.projectId} attachable={attachable} act={act} />
     </li>
   );
 }
 
-function AsideCard({ issue, repo, act }: { issue: AsideIssue; repo: string; act: Act }) {
+function AsideCard({ issue, act }: { issue: AsideIssue & Where; act: Act }) {
+  const { repo } = issue;
   return (
     <li className={cardClass}>
       <p className="line-clamp-2 font-medium">
@@ -192,12 +194,8 @@ function AsideCard({ issue, repo, act }: { issue: AsideIssue; repo: string; act:
 }
 
 // An open issue written outside Thruline. Nothing happens to it until a button is pressed.
-function ImportCard({ issue, repo, projectId, act }: {
-  issue: Board["issues"][number];
-  repo: string;
-  projectId: string;
-  act: Act;
-}) {
+function ImportCard({ issue, act }: { issue: Board["issues"][number]; act: Act }) {
+  const { repo, projectId } = issue;
   const rpc = useRpc<typeof rpcContract>();
   const [pending, setPending] = useState(false);
   const run = async (work: () => Promise<unknown>) => {
@@ -449,35 +447,33 @@ function Actions({ needs, steps, row, projectId, repo, act }: {
   );
 }
 
-/** Priority controls of a queue row. */
+/** Priority controls of a queue row. Rows are named by `rowKey`: ids repeat between repositories. */
 interface Ordering {
-  /** The project group the row is in, or "" when the queue is not grouped. */
+  /** The GitHub project group the row is in, or "" when the queue is not grouped. */
   group: string;
   previous: string | undefined;
   next: string | undefined;
   dragging: string | null;
-  onDrag: (id: string | null) => void;
-  reorder: (id: string, target: string) => void;
+  onDrag: (key: string | null) => void;
+  reorder: (key: string, target: string) => void;
 }
 
 function IssueItem({
   row,
-  projectId,
-  repo,
   act,
   cost,
   ordering,
   also,
 }: {
   row: IssueRow;
-  projectId: string;
-  repo: string;
   act: Act;
   cost: IssueCost | undefined;
   ordering?: Ordering;
   /** The other projects of a row shown under one of them. */
   also?: string[];
 }) {
+  const { repo, projectId } = row;
+  const key = rowKey(row);
   const [open, setOpen] = useState(false);
   const [over, setOver] = useState(false);
   // Open rows always show their flow; Done rows say it in words until expanded.
@@ -505,7 +501,7 @@ function IssueItem({
     const unit = row.units?.find((candidate) => candidate.id === id);
     return unit ? <SizeControl unit={unit} issue={row.id} repo={repo} act={act} /> : null;
   };
-  const droppable = ordering && ordering.dragging !== null && ordering.dragging !== row.id;
+  const droppable = ordering && ordering.dragging !== null && ordering.dragging !== key;
   return (
     <li
       data-issue={row.url}
@@ -514,7 +510,7 @@ function IssueItem({
       onDragStart={(event: DragEvent) => {
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData("text/plain", `${issueLabel(row.id)} ${row.title}`);
-        ordering?.onDrag(row.id);
+        ordering?.onDrag(key);
       }}
       onDragEnd={() => ordering?.onDrag(null)}
       onDragOver={(event) => {
@@ -530,7 +526,7 @@ function IssueItem({
         event.preventDefault();
         setOver(false);
         ordering.onDrag(null);
-        ordering.reorder(ordering.dragging!, row.id);
+        ordering.reorder(ordering.dragging!, key);
       }}
     >
       <div className="flex flex-wrap items-center gap-2">
@@ -575,12 +571,12 @@ function IssueItem({
             {([["up", "↑", ordering.previous], ["down", "↓", ordering.next]] as const).map(([way, arrow, target]) => (
               <Button
                 key={way}
-                id={`thruline-${way}-${ordering.group}-${row.id}`}
+                id={`thruline-${way}-${ordering.group}-${key}`}
                 size="sm"
                 variant="ghost"
                 aria-label={`Move ${issueLabel(row.id)} ${way}`}
                 disabled={target === undefined}
-                onClick={() => ordering.reorder(row.id, target!)}
+                onClick={() => ordering.reorder(key, target!)}
               >
                 {arrow}
               </Button>
@@ -693,128 +689,89 @@ function Recent({ threads, act }: { threads: ThreadRef[]; act: Act }) {
   );
 }
 
-function ListPage({ subPath }: { subPath: string }) {
+// The cache key of the one board.
+const BOARD = "all";
+
+function ListPage() {
   const rpc = useRpc<typeof rpcContract>();
-  const navigate = useBbNavigate();
-  const [projects, setProjects] = useState<Projects | null>(null);
-  const [projectId, setProjectId] = useState(() => localStorage.getItem("thruline:project") ?? "");
-  // The last board and costs read for the project, so the page paints at once.
-  const [board, setBoard] = useState<Board | null>(() => (projectId ? readBoard<Board>(localStorage, projectId, isBoard)?.value ?? null : null));
-  const [spent, setSpent] = useState<Spent | null>(() => (projectId ? readCosts<Spent>(localStorage, projectId, isSpent)?.value ?? null : null));
-  // When the board on screen was read, and the project whose live read has come in.
-  const [savedAt, setSavedAt] = useState<number | null>(() => (projectId ? readBoard<Board>(localStorage, projectId, isBoard)?.savedAt ?? null : null));
-  // The project the board on screen belongs to.
-  const [shownFor, setShownFor] = useState<string | null>(() => (projectId && readBoard<Board>(localStorage, projectId, isBoard) ? projectId : null));
-  const [liveFor, setLiveFor] = useState<string | null>(null);
+  const [projects, setProjects] = useState<Array<{ id: string; name: string }> | null>(null);
+  // The last board and costs read, so the page paints at once.
+  const [board, setBoard] = useState<Board | null>(() => readBoard<Board>(localStorage, BOARD, isBoard)?.value ?? null);
+  const [spent, setSpent] = useState<Spent | null>(() => readCosts<Spent>(localStorage, BOARD, isSpent)?.value ?? null);
+  // When the board on screen was read, and whether the live read has come in.
+  const [savedAt, setSavedAt] = useState<number | null>(() => readBoard<Board>(localStorage, BOARD, isBoard)?.savedAt ?? null);
+  const [live, setLive] = useState(false);
   // Numbers the costs calls, so a slow answer never replaces a newer one.
   const asked = useRef(0);
-  // The project on screen, so an answer for one left behind is only cached.
-  const current = useRef<string | undefined>(undefined);
   const answered = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState<{ id: string; group: string } | null>(null);
   const [grouping, setGrouping] = useState(() => localStorage.getItem("thruline:group") !== "off");
   const [chosenFilter, setFilter] = useState(() => localStorage.getItem("thruline:github-project") ?? "");
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => (projectId ? readCollapsed(localStorage, projectId) : new Set()));
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => readCollapsed(localStorage, BOARD));
   const page = useRef<HTMLDivElement>(null);
-  // The project whose scroll position has been put back, and where the page is now.
-  const restored = useRef<string | null>(null);
+  // Whether the scroll position has been put back, and where the page is now.
+  const restored = useRef(false);
   const top = useRef(0);
   const scrollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // The move button to focus again once its row has moved.
   const refocus = useRef<string | null>(null);
-  const selected = projects?.find((p) => p.id === projectId)?.id ?? projects?.[0]?.id;
-  const choose = (id: string) => {
-    localStorage.setItem("thruline:project", id);
-    setProjectId(id);
-    navigate.toPluginPanel(PANEL, { replace: true });
-  };
-
-  // A thread's Tracked button links to board/<projectId>.
-  useEffect(() => {
-    if (!subPath) return;
-    localStorage.setItem("thruline:project", subPath);
-    setProjectId(subPath);
-  }, [subPath]);
 
   useEffect(() => {
-    // With no saved choice, open the board holding the most recently tracked thread.
-    Promise.all([rpc.call("projects"), rpc.call("tracked")]).then(
-      ([result, tracked]) => {
-        const busiest = tracked.threads.find((thread) => thread.boardId)?.boardId;
-        if (busiest) setProjectId((current) => current || busiest);
-        setProjects(result.projects);
+    rpc.call("projects").then((result) => setProjects(result.projects), (cause) => setError(message(cause)));
+  }, [rpc]);
+
+  const refetch = useCallback((refresh = false) => {
+    rpc.call("board", { refresh }).then(
+      (result) => {
+        writeBoard(localStorage, BOARD, result, Date.now());
+        setBoard(result);
+        setLive(true);
+        setSavedAt(null);
+        setError(null);
+        // Asked once the board is in, and never waited for.
+        const call = ++asked.current;
+        rpc.call("costs").then(
+          (costs) => {
+            if (call < answered.current) return;
+            answered.current = call;
+            writeCosts(localStorage, BOARD, costs, Date.now());
+            setSpent(costs);
+          },
+          (cause) => console.debug("thruline:", message(cause)),
+        );
       },
       (cause) => setError(message(cause)),
     );
   }, [rpc]);
 
-  current.current = selected;
-  const refetch = useCallback((refresh = false) => {
-    if (!selected) return;
-    rpc.call("board", { projectId: selected, refresh }).then(
-      (result) => {
-        writeBoard(localStorage, selected, result, Date.now());
-        if (current.current !== selected) return;
-        setBoard(result);
-        setShownFor(selected);
-        setLiveFor(selected);
-        setSavedAt(null);
-        setError(null);
-        // Asked once the board is in, and never waited for.
-        const call = ++asked.current;
-        rpc.call("costs", { projectId: selected }).then(
-          (costs) => {
-            if (call < answered.current) return;
-            answered.current = call;
-            writeCosts(localStorage, selected, costs, Date.now());
-            if (current.current === selected) setSpent(costs);
-          },
-          (cause) => console.debug("thruline:", message(cause)),
-        );
-      },
-      (cause) => {
-        if (current.current === selected) setError(message(cause));
-      },
-    );
-  }, [rpc, selected]);
-
   useEffect(() => {
-    // Until the live read comes in, show what this project showed last.
-    setLiveFor(null);
-    if (selected) {
-      setShownFor(selected);
-      setBoard(readBoard<Board>(localStorage, selected, isBoard)?.value ?? null);
-      setSavedAt(readBoard<Board>(localStorage, selected, isBoard)?.savedAt ?? null);
-      setSpent(readCosts<Spent>(localStorage, selected, isSpent)?.value ?? null);
-      setCollapsed(readCollapsed(localStorage, selected));
-    }
     refetch();
     const timer = setInterval(() => refetch(), POLL_MS);
     return () => clearInterval(timer);
-  }, [refetch, selected]);
+  }, [refetch]);
   useRealtime("changed", () => refetch());
 
-  // Put the scroll position back once this project has something to scroll.
+  // Put the scroll position back once there is something to scroll.
   useEffect(() => {
-    if (!board || !selected || shownFor !== selected || restored.current === selected) return;
-    restored.current = selected;
-    top.current = readScroll(localStorage, selected);
+    if (!board || restored.current) return;
+    restored.current = true;
+    top.current = readScroll(localStorage, BOARD);
     if (page.current) page.current.scrollTop = top.current;
-  }, [board, selected, shownFor]);
+  }, [board]);
   const onScroll = () => {
-    if (!selected || restored.current !== selected || !page.current) return;
+    if (!restored.current || !page.current) return;
     top.current = page.current.scrollTop;
     clearTimeout(scrollTimer.current);
-    scrollTimer.current = setTimeout(() => writeScroll(localStorage, selected, top.current), 200);
+    scrollTimer.current = setTimeout(() => writeScroll(localStorage, BOARD, top.current), 200);
   };
-  // Leaving the project or the page saves where it was without waiting on the timer.
+  // Leaving the page saves where it was without waiting on the timer.
   useEffect(
     () => () => {
       clearTimeout(scrollTimer.current);
-      if (selected && restored.current === selected) writeScroll(localStorage, selected, top.current);
+      if (restored.current) writeScroll(localStorage, BOARD, top.current);
     },
-    [selected],
+    [],
   );
 
   const act: Act = async (work) => {
@@ -834,17 +791,21 @@ function ListPage({ subPath }: { subPath: string }) {
     refocus.current = null;
   }, [board]);
 
-  const reorder = (id: string, target: string) => {
+  const reorder = (key: string, targetKey: string) => {
     if (!board) return;
     const cards = [...board.cards];
-    const from = cards.findIndex((card) => card.id === id);
-    const to = cards.findIndex((card) => card.id === target);
+    const from = cards.findIndex((card) => rowKey(card) === key);
+    const to = cards.findIndex((card) => rowKey(card) === targetKey);
     if (from < 0 || to < 0) return;
+    const [moved, target] = [cards[from]!, cards[to]!];
     cards.splice(to, 0, ...cards.splice(from, 1));
     const focused = document.activeElement?.id;
     if (focused?.startsWith("thruline-")) refocus.current = focused;
     setBoard({ ...board, cards });
-    void act(() => rpc.call("reorder", { repo: board.repo, id, target })).then((done) => {
+    const sameRepo = moved.repo.toLowerCase() === target.repo.toLowerCase();
+    void act(() => rpc.call("reorder", {
+      repo: moved.repo, id: moved.id, target: target.id, ...(sameRepo ? {} : { targetRepo: target.repo }),
+    })).then((done) => {
       if (!done) refetch();
     });
   };
@@ -872,29 +833,27 @@ function ListPage({ subPath }: { subPath: string }) {
   const toggleGroup = (id: string) => {
     const next = new Set(collapsed);
     if (!next.delete(id)) next.add(id);
-    if (selected) writeCollapsed(localStorage, selected, next);
+    writeCollapsed(localStorage, BOARD, next);
     setCollapsed(next);
   };
 
   // Issue numbers repeat between repositories.
-  const costs = new Map(spent && spent.repo === board?.repo ? spent.costs.map((cost) => [cost.id, cost]) : []);
+  const costs = new Map(spent ? spent.costs.map((cost) => [rowKey(cost), cost]) : []);
 
-  // Priority is one order per repository; moving a row only passes rows of its own list.
+  // The Queue is one order across repositories; moving a row only passes rows of its own list.
   const queueList = (list: IssueRow[], group: string) => (
     <ol className="space-y-2">
       {list.map((row, index) => (
         <IssueItem
-          key={row.id}
+          key={rowKey(row)}
           row={row}
-          projectId={selected!}
-          repo={board!.repo}
           act={act}
-          cost={costs.get(row.id)}
+          cost={costs.get(rowKey(row))}
           also={group ? row.projects.filter((project) => project.id !== group).map((project) => project.title) : undefined}
           ordering={{
             group,
-            previous: list[index - 1]?.id,
-            next: list[index + 1]?.id,
+            previous: list[index - 1] && rowKey(list[index - 1]!),
+            next: list[index + 1] && rowKey(list[index + 1]!),
             dragging: dragging?.group === group ? dragging.id : null,
             onDrag: (id) => setDragging(id === null ? null : { id, group }),
             reorder,
@@ -907,23 +866,11 @@ function ListPage({ subPath }: { subPath: string }) {
   return (
     <div ref={page} onScroll={onScroll} className="h-full min-h-0 flex-1 overflow-auto p-4">
       <div className="flex flex-wrap items-center gap-2">
-        <select
-          className={`${fieldClass} max-w-xs`}
-          aria-label="Project"
-          value={selected ?? ""}
-          onChange={(e) => choose(e.target.value)}
-        >
-          {projects?.map((project) => (
-            <option key={project.id} value={project.id}>
-              {project.name}
-            </option>
-          ))}
-        </select>
-        <ViewSwitch view="list" projectId={selected} />
+        <ViewSwitch view="list" />
         <Button size="sm" variant="ghost" onClick={() => refetch(true)}>
           Refresh
         </Button>
-        {selected ? <TrackerBinding projectId={selected} /> : null}
+        {projects && projects.length > 0 ? <TrackerBinding projects={projects} /> : null}
         {inProjects ? (
           <div className="ml-auto flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
             <label className="flex items-center gap-1">
@@ -954,7 +901,7 @@ function ListPage({ subPath }: { subPath: string }) {
           {error}
         </p>
       ) : null}
-      {board && liveFor !== selected && savedAt !== null ? (
+      {board && !live && savedAt !== null ? (
         <p className="mt-3 text-xs text-muted-foreground">
           Saved {age(new Date(savedAt).toISOString(), Date.now())} ago{error ? "" : ", updating…"}
         </p>
@@ -975,14 +922,6 @@ function ListPage({ subPath }: { subPath: string }) {
         error ? null : <p className="mt-4 text-sm text-muted-foreground">Loading…</p>
       ) : (
         <>
-          {board.elsewhere.map((other) => (
-            <p key={other.projectId} className="mt-3 text-sm text-muted-foreground">
-              {other.count} tracked {other.count === 1 ? "thread" : "threads"} on {other.name}.{" "}
-              <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={() => choose(other.projectId)}>
-                Show
-              </button>
-            </p>
-          ))}
           <Section title="Queue" count={shown.length} note={waiting > 0 ? `${waiting} waiting on you` : null}>
             {shown.length === 0 ? <Empty>{queue.length === 0 ? "No open issues." : "No issues match the filter."}</Empty> : null}
             {grouping && inProjects
@@ -1002,13 +941,13 @@ function ListPage({ subPath }: { subPath: string }) {
           <Section title="Inbox" count={board.inbox.length + board.aside.length + board.issues.length}>
             <ul className="space-y-2">
               {board.inbox.map((thread) => (
-                <InboxCard key={thread.threadId} thread={thread} board={board} projectId={selected!} act={act} />
+                <InboxCard key={thread.threadId} thread={thread} board={board} act={act} />
               ))}
               {board.aside.map((issue) => (
-                <AsideCard key={issue.id} issue={issue} repo={board.repo} act={act} />
+                <AsideCard key={rowKey(issue)} issue={issue} act={act} />
               ))}
               {board.issues.map((issue) => (
-                <ImportCard key={issue.id} issue={issue} repo={board.repo} projectId={selected!} act={act} />
+                <ImportCard key={rowKey(issue)} issue={issue} act={act} />
               ))}
             </ul>
             <Recent threads={board.recent} act={act} />
@@ -1019,7 +958,7 @@ function ListPage({ subPath }: { subPath: string }) {
             </summary>
             <ul className="mt-2 space-y-2">
               {done.map((row) => (
-                <IssueItem key={row.id} row={row} projectId={selected!} repo={board.repo} act={act} cost={costs.get(row.id)} />
+                <IssueItem key={rowKey(row)} row={row} act={act} cost={costs.get(rowKey(row))} />
               ))}
             </ul>
           </details>
@@ -1029,11 +968,11 @@ function ListPage({ subPath }: { subPath: string }) {
   );
 }
 
-/** The list, or the stats of the project its path names. */
+/** The list, or the stats; both are of all the work. A path that names a project, from an older link, shows the list. */
 function Panel({ subPath }: { subPath: string }) {
-  return subPath.startsWith(STATS_PATH)
-    ? <StatsPage projectId={decodeURIComponent(subPath.slice(STATS_PATH.length))} />
-    : <CacheGuard><ListPage subPath={subPath} /></CacheGuard>;
+  return subPath === STATS_PATH || subPath.startsWith(`${STATS_PATH}/`)
+    ? <StatsPage />
+    : <CacheGuard><ListPage /></CacheGuard>;
 }
 
 export default definePluginApp((app) => {
@@ -1058,7 +997,7 @@ export default definePluginApp((app) => {
         ? {
             label: "Tracked",
             icon: "Check",
-            run: () => navigate.toPluginPanel(PANEL, { subPath: data.boards.get(thread.id) ?? "" }),
+            run: () => navigate.toPluginPanel(PANEL),
           }
         : { label: "Track", icon: "Columns", run: () => data.track(thread.id) },
   });

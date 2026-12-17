@@ -33,6 +33,10 @@ function fakeGh(issues: FakeIssue[] = [], prs: FakeRestPull[] = [], details = ne
     const issue = issues.find((candidate) => candidate.number === Number(id));
     if (area === "label") return "";
     if (area === "pr") return "[]";
+    // The second project's repository has no issues of its own: the fixtures are `me/app`'s.
+    if (area === "api" && (args.includes("name=site") || verb?.startsWith("repos/me/site/"))) {
+      return verb?.includes("/pulls?") ? "[]" : verb?.startsWith("repos/") ? JSON.stringify([{ sha: "tip" }]) : graphql(args, [], new Map(), []);
+    }
     if (/^repos\/[^/]+\/[^/]+\/pulls\?state=all/.test(verb ?? "")) return restPulls(verb!, prs);
     if (/^repos\/[^/]+\/[^/]+\/commits\?per_page=1$/.test(verb ?? "")) return JSON.stringify([{ sha: "tip" }]);
     if (area === "api") return graphql(args, issues, details, prs);
@@ -99,7 +103,7 @@ async function setup(
   createThruline(run, (round) => { poll = round; })(bb);
   const call = <T = any>(method: string, input: unknown = null) =>
     harness.behavior.callRpc(method, input) as Promise<T>;
-  const board = (refresh?: boolean) => call("board", { projectId: "proj_1", refresh });
+  const board = (refresh?: boolean) => call("board", { refresh });
   const cli = (threadId: string, ...argv: string[]) =>
     harness.behavior.runCli(argv, { threadId, projectId: threads.find((t) => t.id === threadId)?.projectId });
   return { gh, call, board, cli, harness, state, poll, bb };
@@ -139,13 +143,12 @@ describe("tracking", () => {
     expect(result.recent.map((t: { threadId: string }) => t.threadId).sort()).toEqual(["thr_1", "thr_3"]);
   });
 
-  it("says when tracked threads are on another board", async () => {
+  it("shows a tracked thread of any project on the one board, with its repository", async () => {
     const { call, board } = await setup();
     await call("track", { threadId: "thr_1" });
-    expect((await board()).elsewhere).toEqual([]);
-    const other = await call("board", { projectId: "proj_2" });
-    expect(other.inbox).toEqual([]);
-    expect(other.elsewhere).toEqual([{ projectId: "proj_1", name: "app", count: 1 }]);
+    const result = await board();
+    expect(result.inbox).toMatchObject([{ threadId: "thr_1", projectId: "proj_1", repo: "me/app" }]);
+    expect(result).not.toHaveProperty("elsewhere");
   });
 
   it("tracks and dismisses a thread", async () => {
@@ -177,7 +180,7 @@ describe("promote and attach", () => {
   it("attaches to an existing issue, adding it to the board", async () => {
     const { gh, call, board } = await setup([open(1)]);
     await call("track", { threadId: "thr_1" });
-    expect((await board()).offBoard).toEqual([{ id: "1", title: "Issue 1" }]);
+    expect((await board()).offBoard).toEqual([{ id: "1", title: "Issue 1", repo: "me/app", projectId: "proj_1" }]);
     await call("attach", { threadId: "thr_1", projectId: "proj_1", id: "1", role: "design" });
     expect(gh.issues[0]!.labels).toEqual(["thruline:talking"]);
     expect(gh.issues[0]!.comments[0]).toContain("thr_1");
@@ -191,7 +194,7 @@ describe("promote and attach", () => {
     await call("promote", { threadId: "thr_3", projectId: "proj_1", title: "Loose idea", body: "" });
     expect(gh.issues).toHaveLength(1);
     expect((await board()).cards[0].threads).toMatchObject([{ threadId: "thr_3" }]);
-    expect((await call("tracked")).threads).toEqual([{ threadId: "thr_3", boardId: "proj_1" }]);
+    expect((await call("tracked")).threads).toEqual([{ threadId: "thr_3" }]);
   });
 
   it("refuses to promote an untracked thread", async () => {
@@ -214,7 +217,7 @@ describe("filing and attaching from a thread", () => {
     expect(listed.inbox).toEqual([]);
     expect(listed.issues).toEqual([]);
     expect(listed.cards).toMatchObject([{ id: "1", stage: "talking", threads: [{ threadId: "thr_1", role: "design" }, { threadId: "thr_2" }] }]);
-    expect((await call("tracked")).threads).toEqual([{ threadId: "thr_1", boardId: "proj_1" }]);
+    expect((await call("tracked")).threads).toEqual([{ threadId: "thr_1" }]);
   });
 
   it("files a local item when --source says so or the project's default does", async () => {
@@ -260,7 +263,7 @@ describe("filing and attaching from a thread", () => {
     const listed = await board();
     expect(listed.issues).toMatchObject([{ id: "2" }]);
     expect(listed.cards).toMatchObject([{ id: "1" }]);
-    expect((await call("tracked")).threads).toEqual([{ threadId: "thr_1", boardId: "proj_1" }]);
+    expect((await call("tracked")).threads).toEqual([{ threadId: "thr_1" }]);
   });
 
   it("refuses what cannot be filed", async () => {
@@ -385,7 +388,9 @@ describe("GitHub projects", () => {
   });
   const listed = (cards: Parameters<typeof rowOf>[0][], filter = "") =>
     projectGroups(cards.map(rowOf), filter).map((group) => [group.title, group.rows.map((row) => row.id)]);
-  const projectReads = (calls: string[][]) => calls.filter((args) => args.join(" ").includes("projectItems(")).length;
+  // Of `me/app`: the other project's repository has none.
+  const projectReads = (calls: string[][]) =>
+    calls.filter((args) => args.join(" ").includes("projectItems(") && args.includes("name=app")).length;
 
   it("groups an issue under each of its open projects, and those in none last", async () => {
     const { board } = await setup([
@@ -575,13 +580,13 @@ describe("reading GitHub from the store", () => {
     await board();
     const published = () => harness.inspection.realtimeSignals.length;
     await poll();
-    // The board read it first; the poller still announces it, once.
-    expect(published()).toBe(1);
-    await poll();
-    expect(published()).toBe(1);
-    gh.issues[0]!.title = "Renamed";
+    // The board reads every project's repository, and the poller announces each once.
+    expect(published()).toBe(2);
     await poll();
     expect(published()).toBe(2);
+    gh.issues[0]!.title = "Renamed";
+    await poll();
+    expect(published()).toBe(3);
 
     vi.setSystemTime(Date.now() + 3 * 60_000);
     const calls = gh.calls.length;
@@ -654,11 +659,12 @@ describe("stats", () => {
       .run("me/app", "1", "question", "?", 0, 60_000);
     // The issue closed before the database was made.
     db.prepare("UPDATE recording SET since = 0").run();
-    const found = await harness.behavior.callRpc("stats", { projectId: "proj_1", window: "7" }) as any;
+    const found = await harness.behavior.callRpc("stats", { window: "7" }) as any;
     expect(found.rework).toMatchObject({ units: 1, firstPass: 1, pulls: 1, comments: 1 });
     expect(found.interruptions).toMatchObject({ issues: 1, total: 1 });
-    expect(found).toMatchObject({ repo: "me/app", more: false, totals: { issues: 1, pulls: 1, points: 2 } });
-    expect(found.issues).toMatchObject([{ id: "1", size: "M", added: 12, removed: 3 }]);
+    expect(found).toMatchObject({ more: false, totals: { issues: 1, pulls: 1, points: 2 } });
+    // Named across repositories, as the one stats page counts them all.
+    expect(found.issues).toMatchObject([{ id: "me/app#1", size: "M", added: 12, removed: 3 }]);
     expect(found.issues[0].cycle).toBeGreaterThan(3_500_000);
   });
 
@@ -676,7 +682,7 @@ describe("stats", () => {
       sdk: { projects: { list: async () => [project] as never } },
     });
     createThruline(run, () => {})(bb);
-    const found = await harness.behavior.callRpc("stats", { projectId: "proj_1", window: "7" }) as any;
+    const found = await harness.behavior.callRpc("stats", { window: "7" }) as any;
     expect(found.totals.pulls).toBe(1);
   });
 });
@@ -718,12 +724,12 @@ describe("the tracker of a board", () => {
   it("binds a repository to a Jira project, keeps it across a restart and unbinds it", async () => {
     stubJira();
     const { call, harness, bb } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
-    const before = await call("board", { projectId: "proj_1" });
+    const before = await call("board", {});
     expect(before.cards.map((card: { id: string }) => card.id)).toEqual(["1"]);
     await expect(call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "proj" })).resolves.toEqual({ ok: true });
     expect(await call("trackerBinding", { projectId: "proj_1" })).toMatchObject({ kind: "jira", projectKey: "PROJ" });
     // GitHub's issue is gone from the board, and the other repository is unaffected.
-    expect((await call("board", { projectId: "proj_1" })).cards).toEqual([]);
+    expect((await call("board", {})).cards).toEqual([]);
     expect(await call("trackerBinding", { projectId: "proj_2" })).toMatchObject({ kind: "github", projectKey: null });
     expect(bb.storage.database().prepare("SELECT * FROM repo_trackers").all())
       .toEqual([{ repo: "me/app", kind: "jira", project_key: "PROJ" }]);
@@ -738,11 +744,12 @@ describe("the tracker of a board", () => {
   it("forgets the snapshot of the old tracker", async () => {
     stubJira();
     const { call, bb } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
-    await call("board", { projectId: "proj_1" });
-    const snapshots = () => bb.storage.database().prepare("SELECT repo FROM snapshots").all();
-    expect(snapshots()).toEqual([{ repo: "me/app" }]);
+    await call("board", {});
+    const snapshots = () => bb.storage.database().prepare("SELECT source FROM source_snapshots").all();
+    // The board reads every project's repository.
+    expect(snapshots()).toEqual([{ source: "github:me/app" }, { source: "github:me/site" }]);
     await call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" });
-    expect(snapshots()).toEqual([]);
+    expect(snapshots()).toEqual([{ source: "github:me/site" }]);
   });
 
   it("refuses while there is work tied to the old tracker's issues", async () => {

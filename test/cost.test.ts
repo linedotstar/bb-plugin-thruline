@@ -211,16 +211,15 @@ describe("the costs call", () => {
 
   it("reports the board's repository, archived threads included", async () => {
     const call = await setup(fakeSdk({ thr_1: { familyCost: 1.5 } }));
-    expect(await call("costs", { projectId: "proj_1" })).toEqual({
-      repo: "me/app",
-      costs: [{ id: "1", total: 1.5, estimated: false, roles: [{ role: "design", total: 1.5 }] }],
+    expect(await call("costs", null)).toEqual({
+      costs: [{ repo: "me/app", id: "1", total: 1.5, estimated: false, roles: [{ role: "design", total: 1.5 }] }],
     });
   });
 
   it("is empty without Burn, and the board still works", async () => {
     const call = await setup(null);
-    expect(await call("costs", { projectId: "proj_1" })).toEqual({ repo: "me/app", costs: [] });
-    expect((await call("board", { projectId: "proj_1" })).cards).toMatchObject([{ id: "1" }]);
+    expect(await call("costs", null)).toEqual({ costs: [] });
+    expect((await call("board", {})).cards).toMatchObject([{ id: "1" }]);
   });
 });
 
@@ -250,7 +249,7 @@ describe("the stats costs call", () => {
     bb.storage.database().prepare(
       "INSERT INTO threads (thread_id, project_id, repo, issue, role, tracked, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     ).run("thr_1", "proj_1", "me/app", "1", "design", 1, 0);
-    return () => harness.behavior.callRpc("statsCosts", { projectId: "proj_1", window: "7" });
+    return () => harness.behavior.callRpc("statsCosts", { window: "7" });
   }
 
   it("reads the cost and tokens of completed issues", async () => {
