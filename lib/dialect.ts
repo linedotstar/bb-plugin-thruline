@@ -198,3 +198,8 @@ export const isIssueId = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{
 /** An ID in text for people when there is no repository to ask: "#12", "PROJ-12". */
 export const issueLabel = (id: string): string =>
   /^\d+$/.test(id) ? githubDialect.display(id) : LOCAL_KEY.test(id) ? localDialect.display(id) : id;
+
+/** The tracker an issue URL belongs to: a Jira issue URL contains `/browse/`, a GitHub one doesn't. */
+export function trackerNameOf(url: string): string {
+  return url.includes("/browse/") ? "Jira" : "GitHub";
+}

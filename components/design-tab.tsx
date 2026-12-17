@@ -1,7 +1,7 @@
 // The design of a thread's issue in the side panel: its description and
 // subtasks, to read, approve or send back.
 import { useCallback, useEffect, useState } from "react";
-import { issueLabel } from "../lib/dialect";
+import { issueLabel, trackerNameOf } from "../lib/dialect";
 import type { ReactNode } from "react";
 import { Markdown, useBbNavigate, useComposer, useRpc, type ExperimentalThreadTabProps } from "@get-bb/plugin-sdk/app";
 import type { Design, ThreadCard, rpcContract } from "../server";
@@ -107,7 +107,7 @@ function IssueDesign({ threadId, data, act, error }: {
         </Button>
         {card.url === "" ? null : (
           <a href={card.url} target="_blank" rel="noreferrer" className="text-xs underline underline-offset-2">
-            GitHub ↗
+            {trackerNameOf(card.url)} ↗
           </a>
         )}
       </div>
@@ -147,7 +147,7 @@ function IssueDesign({ threadId, data, act, error }: {
       ) : failed ? null : (
         <p className="mt-3 text-muted-foreground">Loading…</p>
       )}
-      {stale ? <Problem>The design changed on GitHub since you read it. Reread it, then approve.</Problem> : null}
+      {stale ? <Problem>The design changed on {trackerNameOf(card.url)} since you read it. Reread it, then approve.</Problem> : null}
       {error ? <Problem>{error}</Problem> : null}
       <div className="mt-4 flex flex-wrap items-center gap-2">
         {approvals.map(({ subtask }) => (
