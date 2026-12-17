@@ -1080,7 +1080,7 @@ export function createThruline(
       // Two bb projects of one repository show it once. A thread's banner asks for its own repository's.
       const repos = [...new Map(all.filter((project) => !only || project.repo === only.repo)
         .map((project) => [project.repo.toLowerCase(), project])).values()];
-      if (repos.length === 0) throw new Error("No bb project has a GitHub repository.");
+      // With no bb project there is no repository board, but the assigned issues still show, flagged.
       const [settled, threads] = await Promise.all([
         Promise.allSettled(repos.map((project) => store.read(project.repo, refresh))),
         // Cleaning up takes hidden threads too.
@@ -1128,7 +1128,7 @@ export function createThruline(
         return [repoBoard(project, result.value, context)];
       });
       // With nothing to show, the failure is the answer.
-      if (parts.length === 0) throw new Error(failures[0]);
+      if (parts.length === 0 && repos.length > 0) throw new Error(failures[0]);
       const places = queue.places();
       const position = (card: { repo: string; id: string }) => places.get(`${card.repo.toLowerCase()}#${card.id}`) ?? Infinity;
       const all_cards = parts.flatMap((part) => part.cards);
@@ -1155,7 +1155,7 @@ export function createThruline(
       const errors = [...failures, ...parts.flatMap((part) => part.error === null ? [] : [part.error])];
       const sync = {
         // The oldest read: the board is no fresher than its stalest repository.
-        syncedAt: Math.min(...parts.map((part) => part.syncedAt)),
+        syncedAt: parts.length > 0 ? Math.min(...parts.map((part) => part.syncedAt)) : Date.now(),
         error: errors.length > 0 ? errors[0]! : null,
       };
       // What no repository's board holds: Jira issues with no repository, and issues of repositories with no bb project.

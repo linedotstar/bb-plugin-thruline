@@ -984,7 +984,7 @@ function ListPage() {
           {board.projectsError}
         </p>
       ) : null}
-      {projects?.length === 0 ? (
+      {projects?.length === 0 && !board?.noProject?.length ? (
         <p className="mt-4 text-sm text-muted-foreground">Add a project with a GitHub remote to use Thruline.</p>
       ) : !board ? (
         error ? null : <p className="mt-4 text-sm text-muted-foreground">Loading…</p>

@@ -813,6 +813,21 @@ describe("sources", () => {
       .rejects.toThrow("No bb project for acme/billing. Add one, then Refresh.");
   });
 
+  it("lists assigned issues even when no bb project has a repository", async () => {
+    const { harness } = (() => {
+      const { bb, harness } = createFakePluginHost({
+        pluginId: "thruline",
+        sdk: { projects: { list: async () => [] as never }, threads: { list: async () => [] as never } },
+      });
+      const gh = fakeGh([open(1, ["thruline:talking"])]);
+      createThruline(async (args) => gh.run(args), () => {})(bb);
+      return { harness };
+    })();
+    const board = await harness.behavior.callRpc("board", {}) as any;
+    expect(board.cards).toEqual([]);
+    expect(board.noProject).toMatchObject([{ repo: "me/app", id: "1" }]);
+  });
+
   it("shows nothing of a source that is turned off", async () => {
     const { call } = await setup([open(1, ["thruline:talking"])]);
     expect((await call("board", {})).cards).toHaveLength(1);

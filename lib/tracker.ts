@@ -725,8 +725,8 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
   }
 
 
-  /** The most issues one account-wide read takes in, whichever repositories they are in. */
-  const ACCOUNT_CAP = 500;
+  /** Open issues are read whole; a closed read takes the newest `limit`, as the closed lists do. */
+  const capOf = (state: "open" | "closed", limit: number) => (state === "open" ? Infinity : limit);
 
   /** Pull requests are dropped; GraphQL's search is asked for issues only. */
   interface AccountRead {
@@ -743,19 +743,20 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
   /** How long the last account-wide read stands for the issues of repositories that have no board. */
   const ASSIGNED_MS = 5 * 60_000;
 
-  function readAccount(state: "open" | "closed"): Promise<AccountRead> {
-    return reads.cached(`github:assigned:${state}`, async () => {
-      const read = await readAccountNow(state);
+  function readAccount(state: "open" | "closed", limit = 100): Promise<AccountRead> {
+    const cap = capOf(state, limit);
+    return reads.cached(`github:assigned:${state}:${cap}`, async () => {
+      const read = await readAccountNow(state, cap);
       lastRead.set(state, { at: Date.now(), read });
       return read;
     });
   }
 
-  async function readAccountNow(state: "open" | "closed"): Promise<AccountRead> {
+  async function readAccountNow(state: "open" | "closed", cap: number): Promise<AccountRead> {
     return (async () => {
       if (rest) {
         const found: RestIssue[] = [];
-        for (let page = 1; found.length < ACCOUNT_CAP; page++) {
+        for (let page = 1; found.length < cap; page++) {
           const out = await run(["api", `issues?filter=assigned&state=${state}&per_page=${REST_PAGE}&page=${page}`]);
           let raw: RestIssue[];
           try { raw = JSON.parse(out) as RestIssue[]; } catch { raw = null as never; }
@@ -763,7 +764,7 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
           found.push(...raw.filter((issue) => !issue.pull_request));
           if (raw.length < REST_PAGE) return { rest: found, graphql: [] };
         }
-        if (found.length > 0) return { rest: found.slice(0, ACCOUNT_CAP), graphql: [] };
+        if (found.length > 0) return { rest: found.slice(0, cap), graphql: [] };
       }
       const nodes: AccountRead["graphql"] = [];
       let cursor: string | null = null;
@@ -775,13 +776,13 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
             nodes { ... on Issue { repository { nameWithOwner } ${ISSUE_FIELDS} } }
           } }`,
           "-f", `q=is:issue assignee:@me state:${state} archived:false sort:created-desc`,
-          "-F", `size=${Math.min(100, ACCOUNT_CAP - nodes.length)}`,
+          "-F", `size=${Math.min(100, cap - nodes.length)}`,
           ...(cursor ? ["-f", `cursor=${cursor}`] : []),
         ]);
         const { search } = (JSON.parse(out) as { data: { search: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: AccountRead["graphql"] } } }).data;
         nodes.push(...search.nodes.filter((node) => node?.repository));
         cursor = search.pageInfo.hasNextPage ? search.pageInfo.endCursor : null;
-      } while (cursor && nodes.length < ACCOUNT_CAP);
+      } while (cursor && nodes.length < cap);
       return { rest: null, graphql: nodes };
     })();
   }
@@ -803,7 +804,7 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
 
   /** The account's assigned issues that are in this repository. */
   async function listOfAccount(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
-    const read = await readAccount(state);
+    const read = await readAccount(state, limit);
     if (read.rest) {
       const mine = read.rest.filter((issue) => inRepo(repo, issue.repository?.full_name)).slice(0, limit);
       const converted = await convertRest(repo, mine);

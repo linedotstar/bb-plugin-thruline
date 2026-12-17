@@ -202,4 +202,23 @@ describe("the account-wide list of assigned issues", () => {
     expect((await tracker.list("me/app", "closed", 10)).map((found) => found.id)).toEqual(["3"]);
     expect(calls).toContain("issues?filter=assigned&state=closed&per_page=100&page=1");
   });
+
+  it("reads every open assigned issue, however many, and only the newest closed ones asked for", async () => {
+    const many = Array.from({ length: 650 }, (_, i) => dated(issue(i + 1), "me/app"));
+    const calls: string[] = [];
+    const tracker = githubTracker(async (args) => {
+      const path = args[1]!;
+      const bare = path.split("?")[0]!;
+      if (bare.endsWith("blocked_by") || bare.endsWith("sub_issues")) return "[]";
+      calls.push(path);
+      const query = new URLSearchParams(path.split("?")[1]);
+      const page = Number(query.get("page"));
+      return JSON.stringify(many.slice((page - 1) * 100, page * 100));
+    }, createReads(), true, { tracked: () => [] });
+    expect(await tracker.assigned("open")).toHaveLength(650);
+    expect(calls.filter((call) => call.startsWith("issues?"))).toHaveLength(7);
+    calls.length = 0;
+    await tracker.list("me/app", "closed", 120);
+    expect(calls.filter((call) => call.startsWith("issues?"))).toHaveLength(2);
+  });
 });
