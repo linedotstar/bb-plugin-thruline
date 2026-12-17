@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bindRepo, dialectFor, githubDialect, isIssueId, issueLabel, jiraDialect, kindFor } from "../lib/dialect";
+import { bindRepo, dialectFor, githubDialect, isIssueId, issueLabel, jiraDialect, kindFor, trackerNameOf } from "../lib/dialect";
 import { createTrackers, type Tracker } from "../lib/tracker";
 
 describe("issue IDs", () => {
@@ -81,5 +81,12 @@ describe("the Jira dialect", () => {
       bindRepo("me/jira", "github");
     }
     expect(kindFor("me/jira")).toBe("github");
+  });
+});
+
+describe("trackerNameOf", () => {
+  it("names Jira for a /browse/ URL and GitHub otherwise", () => {
+    expect(trackerNameOf("https://acme.atlassian.net/browse/LEAD-114")).toBe("Jira");
+    expect(trackerNameOf("https://github.com/o/r/issues/114")).toBe("GitHub");
   });
 });
