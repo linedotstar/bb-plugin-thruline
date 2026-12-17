@@ -739,8 +739,8 @@ describe("the tracker of a board", () => {
     stubJira();
     const { call, bb } = await setup([open(1, ["thruline:talking"])], [], [], jiraSettings);
     await call("board", { projectId: "proj_1" });
-    const snapshots = () => bb.storage.database().prepare("SELECT repo FROM snapshots").all();
-    expect(snapshots()).toEqual([{ repo: "me/app" }]);
+    const snapshots = () => bb.storage.database().prepare("SELECT source FROM source_snapshots").all();
+    expect(snapshots()).toEqual([{ source: "github:me/app" }]);
     await call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" });
     expect(snapshots()).toEqual([]);
   });

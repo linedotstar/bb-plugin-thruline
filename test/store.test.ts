@@ -5,7 +5,7 @@ import { githubCodeHost } from "../lib/codehost";
 import { restPull, restPulls, graphql, type FakeRestPull } from "./graphql";
 import { MIGRATIONS } from "../lib/flow";
 import { createReads } from "../lib/gh";
-import { SNAPSHOTS_MIGRATION, conditionalReads, createStore } from "../lib/store";
+import { SNAPSHOTS_MIGRATION, SOURCE_SNAPSHOTS_MIGRATION, conditionalReads, createStore } from "../lib/store";
 
 const RESPONSES = MIGRATIONS.find((migration) => migration.includes("CREATE TABLE responses"))!;
 
@@ -444,7 +444,7 @@ describe("looking pull requests up from the issues", () => {
 function database() {
   const { bb } = createFakePluginHost({ pluginId: "thruline" });
   const db = bb.storage.database();
-  bb.storage.migrate(db, [SNAPSHOTS_MIGRATION]);
+  bb.storage.migrate(db, [SNAPSHOTS_MIGRATION, SOURCE_SNAPSHOTS_MIGRATION]);
   return db;
 }
 
@@ -530,7 +530,7 @@ describe("the stored snapshot", () => {
   it("falls back to a live read when the row does not parse", async () => {
     const { server, db, make } = stores();
     await make().read("me/app", false);
-    db.prepare("UPDATE snapshots SET body = ? WHERE repo = ?").run("{nope", "me/app");
+    db.prepare("UPDATE source_snapshots SET body = ? WHERE source = ?").run("{nope", "github:me/app");
     server.issues = [issue(3)];
     expect((await make().read("me/app", false)).open).toEqual([issue(3)]);
   });
@@ -543,7 +543,7 @@ describe("the stored snapshot", () => {
     };
     server.pulls = new Map([["#1", pull]]);
     await make().read("me/app", false);
-    const good = JSON.parse((db.prepare("SELECT body FROM snapshots").get() as { body: string }).body);
+    const good = JSON.parse((db.prepare("SELECT body FROM source_snapshots").get() as { body: string }).body);
     const without = (field: string) => ({
       ...good,
       open: good.open.map((entry: Record<string, unknown>) =>
@@ -556,7 +556,7 @@ describe("the stored snapshot", () => {
       { ...good, pullRequests: [["#1", { number: 1 }]] },
       { ...good, version: 0 },
     ]) {
-      db.prepare("UPDATE snapshots SET body = ?").run(JSON.stringify(bad));
+      db.prepare("UPDATE source_snapshots SET body = ?").run(JSON.stringify(bad));
       server.issues = [issue(9)];
       expect((await make().read("me/app", false)).open).toEqual([issue(9)]);
     }
@@ -575,8 +575,8 @@ describe("the stored snapshot", () => {
 
   it("drops snapshots of repositories not read in 30 days when saving", async () => {
     const { db, make } = stores();
-    db.prepare("INSERT INTO snapshots (repo, body, synced_at) VALUES (?, ?, ?)").run("old/repo", "[]", 1);
+    db.prepare("INSERT INTO source_snapshots (source, body, synced_at) VALUES (?, ?, ?)").run("github:old/repo", "[]", 1);
     await make().read("me/app", false);
-    expect(db.prepare("SELECT repo FROM snapshots").all()).toEqual([{ repo: "me/app" }]);
+    expect(db.prepare("SELECT source FROM source_snapshots").all()).toEqual([{ source: "github:me/app" }]);
   });
 });

@@ -14,7 +14,7 @@ import { githubCodeHost, repoFromRemote } from "./lib/codehost";
 import { COST_ROLES, issueCosts, issueTokens, type LinkedThread, type UsageCache } from "./lib/cost";
 import { botName, createEvents } from "./lib/events";
 import { MIGRATIONS, SUBTASK_WORKTREE_MIGRATIONS, createFlow, reviewRecords } from "./lib/flow";
-import { LINE_ITEM_MIGRATIONS, createLineItems } from "./lib/line-items";
+import { IDENTITY_MIGRATIONS, LINE_ITEM_MIGRATIONS, createLineItems } from "./lib/line-items";
 import { localTracker } from "./lib/local-tracker";
 import { ownedTrackers } from "./lib/owned";
 import { publish } from "./lib/publish";
@@ -29,8 +29,9 @@ import {
   CATEGORIES, CLOSED_LIMIT, PHASES, WINDOWS, closedSince, costStatsOf, isCompleted, periodOf, pullsOf, statsOf,
   type StatsWindow,
 } from "./lib/stats";
-import { POLL_MS, SNAPSHOTS_MIGRATION, conditionalReads, createStore, unitIds } from "./lib/store";
+import { POLL_MS, SNAPSHOTS_MIGRATION, SOURCE_SNAPSHOTS_MIGRATION, conditionalReads, createStore, sourceKey, unitIds } from "./lib/store";
 import { PROJECT_KEY, bindRepo, dialectFor, isIssueId, isLocal, issueLabel, kindFor, localDialect, type TrackerKind } from "./lib/dialect";
+import { looksQualified } from "./lib/identity";
 import {
   JiraError, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraConfig,
 } from "./lib/jira";
@@ -515,18 +516,26 @@ export function createThruline(
       ...LINE_ITEM_MIGRATIONS,
       // New statements go at the end of this list: migrations are numbered by position.
       ...SUBTASK_WORKTREE_MIGRATIONS,
+      // Global identity, and snapshots by source. Additive: nothing is dropped or rewritten.
+      SOURCE_SNAPSHOTS_MIGRATION,
+      ...IDENTITY_MIGRATIONS,
     ]);
     // Thruline owns the stage of every issue; the trackers only mirror it.
     const items = createLineItems(db);
     const trackerFor = ownedTrackers({
       trackerFor: rawTrackerFor, local: localTracker(items), items, log: bb.log, outdate: (repo) => store.outdate(repo),
     });
-    const store = createStore(trackerFor, codeHost, db);
+    const store = createStore(
+      trackerFor, codeHost, db,
+      (repo) => sourceKey(kindFor(repo), repo),
+      (repo) => (["github", "jira", "local"] as const).map((kind) => sourceKey(kind, repo)),
+    );
     try {
       for (const { repo, kind } of db.prepare("SELECT repo, kind FROM repo_trackers").all() as Array<{ repo: string; kind: TrackerKind }>) {
         bindRepo(repo, kind);
       }
       items.loadLocals();
+      items.backfillIdentity();
     } catch {
       // A database migrated only part way, as the upgrade tests leave one, has no bindings.
     }
@@ -1544,8 +1553,14 @@ export function createThruline(
       const repo = await callerRepo(ctx);
       const local = localDialect.parseId(value);
       const id = local !== null && isLocal(repo, local) ? local : dialectFor(repo).parseId(value);
-      if (id === null) throw new PluginCliError(`"${value}" is not an issue ID.`);
-      return id;
+      if (id !== null && !looksQualified(value)) return id;
+      // Otherwise the global name of an item: its display id (`owner/repo#12`), its slug or a tracker key.
+      const found = items.resolve(value, repo);
+      if (found === null) throw new PluginCliError(`"${value}" is not an issue ID.`);
+      if (found.repo.toLowerCase() !== repo.toLowerCase()) {
+        throw new PluginCliError(`"${value}" is in ${found.repo}: run this from a thread of that repository.`);
+      }
+      return found.id;
     };
     const positionals = [{ name: "issue", description: "GitHub issue number", required: true }] as const;
     const textPositionals = [...positionals, { name: "text", description: "The text, in quotes", required: true }] as const;
