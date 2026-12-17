@@ -3,10 +3,10 @@ import { describe, expect, it } from "vitest";
 import { MAX_BODY, MAX_TITLE, runIssue, type IssueCliInput } from "../lib/issue-cli";
 import { setup } from "./fake-jira";
 
-function cli(issues = [{ key: "PROJ-1", summary: "Parent", labels: ["thruline:ready"] }], kind: "jira" | "github" = "jira") {
+function cli(issues = [{ key: "PROJ-1", summary: "Parent", labels: ["thruline:ready"] }]) {
   const made = setup(issues);
   const run = (input: IssueCliInput) =>
-    runIssue({ jira: made.tracker, kindFor: () => kind, callerRepo: async () => "me/app" }, input);
+    runIssue({ jira: made.tracker, callerRepo: async () => "me/app" }, input);
   return { ...made, run };
 }
 const failure = async (work: Promise<unknown>) => {
@@ -81,16 +81,14 @@ describe("bb thruline issue", () => {
     expect(await failure(run({ action: "split", issue: "PROJ-1" }))).toContain("--tasks-stdin");
   });
 
-  it("checks --repo, the tracker and the project", async () => {
+  it("checks --repo and the key", async () => {
     const { run } = cli();
     expect(await failure(run({ action: "show", issue: "PROJ-1", repo: "other/app" }))).toContain("works on me/app");
     await run({ action: "show", issue: "PROJ-1", repo: "ME/App" });
-    const github = cli(undefined, "github");
-    expect(await failure(github.run({ action: "show", issue: "PROJ-1" }))).toBe("This repository's issues are on GitHub: use `gh issue ...`.");
-    expect(await failure(run({ action: "show", issue: "OTHER-1" }))).toContain("not in the Jira project PROJ");
+    // A key of any Jira project is read; a GitHub number is not Jira's.
     expect(await failure(run({ action: "show", issue: "12" }))).toContain('"12" is not an issue key');
+    expect(await failure(run({ action: "show", issue: "12" }))).toContain("gh issue");
     expect(await failure(run({ action: "show" }))).toContain("Give an issue key");
-    expect(await failure(run({ action: "create", title: "t", parent: "OTHER-1" }))).toContain("not in the Jira project PROJ");
   });
 
   it("limits the text", async () => {

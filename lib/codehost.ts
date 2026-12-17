@@ -2,7 +2,7 @@
 // pull request closes is the tracker's to say.
 import { z } from "zod";
 import { mapLimited, type Reads, type RunGh } from "./gh";
-import { dialectFor, githubDialect, isLocal, kindFor, type TrackerKind } from "./dialect";
+import { githubDialect, isLocal, issuesClosedByAny } from "./dialect";
 
 export interface PullRequest {
   number: number;
@@ -335,7 +335,6 @@ interface Indexed extends Omit<Summary, "body" | "state"> {
 
 /** What is known of a repository's pull requests: those of the issues asked about, and those updated since. */
 interface Index {
-  kind: TrackerKind;
   prs: Map<number, Indexed>;
   /** The issues looked up by branch and by closing reference. */
   looked: Set<string>;
@@ -510,9 +509,8 @@ export function githubCodeHost(
 
   function indexOf(repo: string): Index {
     let index = indexes.get(repo);
-    // What an issue closes depends on the tracker, so a rebound repository starts again.
-    if (!index || index.kind !== kindFor(repo)) {
-      index = { kind: kindFor(repo), prs: new Map(), looked: new Set(), watermark: null, chain: Promise.resolve() };
+    if (!index) {
+      index = { prs: new Map(), looked: new Set(), watermark: null, chain: Promise.resolve() };
       indexes.set(repo, index);
     }
     return index;
@@ -529,7 +527,7 @@ export function githubCodeHost(
     const issues = new Set([
       ...(index.prs.get(found.number)?.issues ?? []),
       ...also,
-      ...dialectFor(repo).issuesClosedBy(repo, body),
+      ...issuesClosedByAny(repo, body),
       // A fork's branch is not ours to name.
       ...(found.fork ? [] : branchIssue(found.ref)),
     ]);
@@ -573,7 +571,7 @@ export function githubCodeHost(
     const batches = Array.from({ length: Math.ceil(ids.length / SEED_BATCH) }, (_, i) => ids.slice(i * SEED_BATCH, (i + 1) * SEED_BATCH));
     await mapLimited(batches, async (batch) => {
       const lookups = batch.map((id, i) => {
-        const closing = kindFor(repo) === "github" && githubDialect.isId(id) && !isLocal(repo, id);
+        const closing = githubDialect.isId(id) && !isLocal(repo, id);
         return `b${i}: pullRequests(headRefName: ${JSON.stringify(`thruline/${id}`)}, first: 10, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ${GRAPHQL_PULL} } }` +
           (closing
             ? `\n c${i}: issue(number: ${id}) { closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { ${GRAPHQL_PULL} } } }`

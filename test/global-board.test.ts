@@ -21,6 +21,10 @@ function setup(
     if (args[0] === "label" || args[0] === "pr") return args[0] === "pr" ? "[]" : "";
     if (/\/pulls\?state=all/.test(args[1] ?? "")) return restPulls(args[1]!, [restPull(1)].slice(1));
     if (/\/commits\?per_page=1$/.test(args[1] ?? "")) return JSON.stringify([{ sha: "tip" }]);
+    // The account-wide read names no repository: it is every repository's issues, each in its own.
+    if (args.some((arg) => arg.startsWith("query=") && arg.includes("search("))) {
+      return graphql(args, Object.entries(perRepo).flatMap(([name, list]) => list.map((found) => ({ ...found, repo: `acme/${name}` }))));
+    }
     if (args[0] === "api" && (args[1] === "graphql" || args[1] === "user")) return graphql(args, perRepo[repo ?? ""] ?? []);
     if (args[0] === "api" && /\/events/.test(args[1] ?? "")) return "[]";
     throw new Error(`unexpected gh ${args.join(" ")}`);

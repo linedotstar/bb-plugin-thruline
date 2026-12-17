@@ -5,7 +5,7 @@
 // has none, and each has its own Build thread, reviews, pull request and worktree.
 // The issue's Lead and Design threads share the issue's own.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { issueLabel, kindFor } from "./dialect";
+import { issueLabel, trackerOfId } from "./dialect";
 import { ROLE_TITLES, STAGE_TITLES, threadState, type Role, type Size, type ThreadState } from "./board";
 import type { githubCodeHost, PrComment, PullRequest } from "./codehost";
 import type { createLineItems } from "./line-items";
@@ -1214,7 +1214,7 @@ export function createFlow({
     }
     // A subtask is done by its tracker's state, until the stages are keyed by item.
     if (build.parent === null) {
-      const item = items.ensure(kindFor(repo), { repo, id });
+      const item = items.ensure(trackerOfId(id), { repo, id });
       if (item.stage !== "done" && !item.aside && !item.abandoned) {
         items.setStage(item.id, "done");
         changed();

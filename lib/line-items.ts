@@ -137,6 +137,27 @@ export const LINE_ITEM_MIGRATIONS: string[] = [
   `CREATE TABLE repo_sources (repo TEXT PRIMARY KEY, source TEXT NOT NULL)`,
 ];
 
+/** The tracker an issue is in, from its id as SQL: a number is GitHub's, `L<n>` is local, and any other key is Jira's. */
+const SOURCE_OF_ISSUE = (issue: string) =>
+  `CASE WHEN ${issue} GLOB '*[^0-9]*' THEN (CASE WHEN ${issue} GLOB 'L[0-9]*' AND ${issue} NOT GLOB 'L*[^0-9]*' THEN 'local' ELSE 'jira' END) ELSE 'github' END`;
+
+/**
+ * An item made for a row that has none takes its tracker from its id: a repository has no tracker
+ * binding any more. Run after the migrations that made the triggers.
+ */
+export const SOURCE_BY_ID_MIGRATIONS: string[] = ISSUE_TABLES.flatMap((table) => [
+  `DROP TRIGGER ${table}_line_item`,
+  `CREATE TRIGGER ${table}_line_item AFTER INSERT ON ${table}
+    WHEN NEW.line_item IS NULL AND NEW.repo IS NOT NULL AND NEW.issue IS NOT NULL
+    BEGIN
+      INSERT INTO line_items (id, source, repo, issue, created_at)
+        SELECT ${NEW_ID}, ${SOURCE_OF_ISSUE("NEW.issue")}, NEW.repo, NEW.issue, CAST(strftime('%s','now') AS INTEGER) * 1000
+        WHERE NOT EXISTS (SELECT 1 FROM line_items WHERE repo = NEW.repo AND issue = NEW.issue);
+      UPDATE ${table} SET line_item = (SELECT id FROM line_items WHERE repo = NEW.repo AND issue = NEW.issue)
+        WHERE rowid = NEW.rowid;
+    END`,
+]);
+
 /**
  * Global identity and place of an item, added to `line_items` (which already is the table of work
  * items: source is the tracker, repo may be null). Statements are only ever appended, and this list

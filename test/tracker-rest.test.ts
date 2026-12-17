@@ -148,50 +148,58 @@ describe("size labels read over REST", () => {
   });
 });
 
-describe("the issue list scoped to the user", () => {
-  // GitHub dates every issue, which the sort of the merged list needs.
-  const scope = (mode: "mine" | "all", tracked: string[] = []) => ({ mode: () => mode, tracked: () => tracked });
-  /** #1 is assigned to the user; #2 is somebody else's, and every issue has "blocked by" links. */
-  function scoped(mode: "mine" | "all", tracked: string[] = []) {
+describe("the account-wide list of assigned issues", () => {
+  // GitHub dates every issue, which the sort of the merged list needs. Each names its repository.
+  const dated = (found: object, repo: string) => ({ ...found, created_at: "2026-01-02T00:00:00Z", repository: { full_name: repo } });
+  /** The user has #1 here and #9 in other/lib assigned, and a pull request #5; #2 is somebody else's. */
+  function scoped(tracked: string[] = [], assigned = [dated(issue(1), "me/app"), dated(issue(5, { pull_request: {} }), "me/app"), dated(issue(9), "other/lib")]) {
     const calls: string[] = [];
     const tracker = githubTracker(async (args) => {
       const path = args[1]!;
       calls.push(path);
-      if (path === "user") return JSON.stringify({ login: "me" });
       const bare = path.split("?")[0]!;
       if (bare.endsWith("blocked_by") || bare.endsWith("sub_issues")) return "[]";
-      if (bare.endsWith("/issues")) {
-        const assigned = new URLSearchParams(path.split("?")[1]).get("assignee") === "me";
-        return JSON.stringify((assigned ? [issue(1)] : [issue(1), issue(2)]).map((found) => ({ ...found, created_at: "2026-01-02T00:00:00Z" })));
+      if (bare === "issues") {
+        const query = new URLSearchParams(path.split("?")[1]);
+        const wanted = query.get("state");
+        return JSON.stringify(query.get("page") === "1" && query.get("filter") === "assigned"
+          ? assigned.filter((found) => ((found as { state?: string }).state ?? "open") === wanted) : []);
       }
-      return JSON.stringify(issue(Number(/issues\/(\d+)/.exec(bare)![1]), { created_at: "2026-01-01T00:00:00Z" }));
-    }, createReads(), true, scope(mode, tracked));
+      return JSON.stringify(dated(issue(Number(/issues\/(\d+)/.exec(bare)![1]), { created_at: "2026-01-01T00:00:00Z" }), "me/app"));
+    }, createReads(), true, { tracked: () => tracked });
     return { tracker, calls };
   }
 
-  it("asks for the user's issues only, and for no one else's follow-up calls", async () => {
-    const { tracker, calls } = scoped("mine");
-    expect((await tracker.list("me/app", "open", 10)).map((found) => found.id)).toEqual(["1"]);
-    expect(calls).toContain("repos/me/app/issues?state=open&assignee=me&per_page=100&page=1");
-    expect(calls.filter((call) => call.includes("/2/"))).toEqual([]);
-    expect(calls.filter((call) => call === "user")).toHaveLength(1);
+  it("reads the whole account once, for every repository, and drops pull requests", async () => {
+    const { tracker, calls } = scoped();
+    const [app, lib] = await Promise.all([tracker.list("me/app", "open", 10), tracker.list("other/lib", "open", 10)]);
+    expect(app.map((found) => found.id)).toEqual(["1"]);
+    expect(lib.map((found) => found.id)).toEqual(["9"]);
+    expect(calls.filter((call) => call.startsWith("issues?"))).toEqual(["issues?filter=assigned&state=open&per_page=100&page=1"]);
+    // Nothing is listed repository by repository any more.
+    expect(calls.some((call) => /^repos\/[^/]+\/[^/]+\/issues\?/.test(call))).toBe(false);
   });
 
-  it("still returns a tracked issue that is not assigned to the user", async () => {
-    const { tracker, calls } = scoped("mine", ["2", "1"]);
-    expect((await tracker.list("me/app", "open", 10)).map((found) => found.id)).toEqual(["1", "2"]);
+  it("says which repository each assigned issue is in, with or without a project for it", async () => {
+    const { tracker } = scoped();
+    expect((await tracker.assigned("open")).map((found) => `${found.repo}#${found.id}`)).toEqual(["me/app#1", "other/lib#9"]);
+  });
+
+  it("still returns a tracked issue that is not assigned to the user, read by its key", async () => {
+    const { tracker, calls } = scoped(["2", "1"]);
+    expect((await tracker.list("me/app", "open", 10)).map((found) => found.id).sort()).toEqual(["1", "2"]);
     expect(calls).toContain("repos/me/app/issues/2");
     expect(calls).not.toContain("repos/me/app/issues/1");
   });
 
-  it("lists everything, with no assignee, in scope all", async () => {
-    const { tracker, calls } = scoped("all", ["2"]);
-    expect((await tracker.list("me/app", "open", 10)).map((found) => found.id)).toEqual(["1", "2"]);
-    expect(calls.some((call) => call.includes("assignee") || call === "user")).toBe(false);
+  it("keeps a tracked issue in a full list", async () => {
+    const { tracker } = scoped(["2"]);
+    expect((await tracker.list("me/app", "open", 1)).map((found) => found.id)).toEqual(["2"]);
   });
 
-  it("keeps a tracked issue in a full list", async () => {
-    const { tracker } = scoped("mine", ["2"]);
-    expect((await tracker.list("me/app", "open", 1)).map((found) => found.id)).toEqual(["2"]);
+  it("reads closed ones with their own state", async () => {
+    const { tracker, calls } = scoped([], [dated(issue(3, { state: "closed" }), "me/app")]);
+    expect((await tracker.list("me/app", "closed", 10)).map((found) => found.id)).toEqual(["3"]);
+    expect(calls).toContain("issues?filter=assigned&state=closed&per_page=100&page=1");
   });
 });

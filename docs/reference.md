@@ -11,9 +11,10 @@ in the repository of the thread or else of its project:
   queue and links the thread as its Design thread, tracking it first if needed. From a thread already
   linked to an issue, or a child of one, the new issue gets no stage or link and shows in the Inbox,
   and the thread stays as it was.
-  `--source local|github|jira` chooses where the item lives: local (kept in Thruline, no ticket) or the
-  project's tracker. Without it the project's default decides, which **Issue tracker** sets under
-  **New items**; a project with no default uses its tracker. **New issue** in the Inbox has the same choice.
+  `--source local|github|jira` chooses where the item lives: local (kept in Thruline, no ticket), GitHub
+  or Jira. Without it the default decides, which **Sources** sets under **New items default to**
+  (GitHub unless changed). A Jira item needs the Jira project for new issues, set in **Sources** too.
+  **New issue** in the Inbox has the same choice.
 - `bb thruline attach <issue>` links the thread as the Design thread of an existing issue, with the
   same checks as **Attach**. It refuses an issue in Building or Your review; use **Attach** there.
 
@@ -217,10 +218,30 @@ Without it, or when the read fails, the Queue is not grouped and the page says w
 with GraphQL every five minutes at most, so a change on GitHub can take that long; **Refresh** reads
 them at once.
 
+## Sources
+
+A source is a saved query for the signed-in person, and each item it finds carries its own repository and
+tracker. **⚙ Sources** lists them:
+
+- **GitHub**: the issues assigned to the `gh` user in any repository, open and closed.
+- **Jira**: `assignee = currentUser() AND statusCategory != Done`, with the extra JQL, and the finished
+  ones assigned to you for Done.
+- Issues Thruline already works on are always read by key, assigned or not.
+
+The old settings **GitHub issues to read** and **Jira issues to read** are gone: a source has no "all".
+Their stored values are ignored. A GitHub issue's repository is its own. A Jira issue has none until it
+is designed (its Design thread's project), or until you pick one from **choose repo** in the Inbox
+(`bb thruline` also gives an issue the repository of the thread that created it). Which bb project a
+repository belongs to comes from the project's remote; nothing is set. An assigned GitHub issue in a
+repository with no bb project is listed in the Inbox as "No bb project for acme/billing" and cannot be
+built; add the project, then **Refresh**. A source that cannot be read says so while the other still shows.
+New items default to a tracker and repository, set here; **New items default to** a repository of "the
+thread's project" uses the project of the thread that files it.
+
 ## Jira
 
-A repository's board can read its issues from Jira Cloud instead of GitHub Issues. Branches, pull
-requests and reviews stay on GitHub. Threads read and change a Jira issue with
+Thruline can read the Jira Cloud issues assigned to you alongside the GitHub ones, on the one board.
+Branches, pull requests and reviews stay on GitHub. Threads read and change a Jira issue with
 `bb thruline issue show|edit|create|split`, which use the stored token, so `gh` and the token stay out
 of their reach.
 
@@ -233,15 +254,11 @@ the projects Thruline works in. Atlassian accepts a scoped token only at its gat
 **Jira cloud ID** (the `cloudId` at `https://acme.atlassian.net/_edge/tenant_info`); requests then go to
 `https://api.atlassian.com/ex/jira/<cloudId>`. With the cloud ID empty they go to the site URL, which
 an unscoped token needs; that keeps working but is not least privilege.
-By default Thruline reads only your own work, so a large backlog is not read in full. For GitHub it lists
-the issues assigned to the `gh` user (**GitHub issues to read**); for Jira it adds `assignee = currentUser()`
-(**Jira issues to read**). Issues that Thruline already works on are always read, assigned or not. Set either
-setting to `all` to read every issue, as before. **Jira extra JQL** is an optional condition ANDed into the
-Jira reads, such as `sprint in openSprints()`; leave out `ORDER BY`.
-Then, on the list page, **Issue tracker** binds the selected repository to a Jira project key, after
-**Check connection** has shown that the site, account and project work. Without a binding a repository
-uses GitHub. A repository with Thruline work on its board cannot change tracker: finish or dismiss that
-work first.
+Jira is a source, not a setting of a repository: there is no per-repository tracker or project key. Open
+**⚙ Sources** on the list page to turn Jira on (it is on once the site, email and token are set), to add
+**Extra JQL**, an optional condition ANDed into what is read, such as `sprint in openSprints()` (leave out
+`ORDER BY`), and to choose the **Jira project for new issues**; **Verify** checks that the site, account
+and that project work. The extra JQL starts as the old **Jira extra JQL** setting, which is used once.
 
 Stages, size and set-aside are labels on the Jira issue (`thruline:*`, `size:*`), as on GitHub. Done is
 the status category Done; a resolution of Won't Do, Won't Fix or Declined counts as not planned and
@@ -466,7 +483,8 @@ Thruline starts use the Lead's.
 
 Code that knows how issues are stored in GitHub is all in `lib/tracker.ts`, behind the `Tracker` interface;
 `lib/dialect.ts` holds the matching words (ID format and display, the commands threads are told to use,
-closing keywords), and `trackerFor(repo)` picks a repository's tracker. Pull requests, checks, reviews and
+closing keywords), and `trackerFor(repo)` is one tracker over both: an issue goes to the tracker its ID belongs to (a number is
+GitHub's, `PROJ-12` is Jira's). Pull requests, checks, reviews and
 comments are in `lib/codehost.ts`. Elsewhere an issue ID is just text.
 
 An issue's stage is its GitHub label (`thruline:talking`, `ready`, `building` or `review`; `thruline:aside`
@@ -478,7 +496,7 @@ items, and a stored, unique slug (`owner-repo-123`, lower case, with a short has
 branch names, CLI arguments and file names. The slug is never parsed back. `bb thruline` commands take the
 display id, the slug or, as before, the bare number of the calling thread's repository. The plugin database
 also keeps, per item, its tracker's issue type, a cache of its tracker's parent link and its place among
-siblings. Snapshots of what the trackers say are kept per source (`github:<repo>` for now), not per repository.
+siblings. Snapshots of what the trackers say are kept per repository for now (`github:<repo>`), filled from the account-wide reads of the sources.
 The plugin database records the priority order, the approved issues not yet started, which threads are
 tracked, which issues you dismissed, the stage a set-aside issue was in and the threads stopped then, which issue each one belongs to, each issue's and subtask's worktree, which sub-issues were approved, open
 questions, what is with a Design thread and unsent messages, what was sent about each pull request and answered, each Build thread's submitted commit and each review's findings, and which threads were already started, so a restart or a double click

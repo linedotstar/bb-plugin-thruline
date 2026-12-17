@@ -11,6 +11,8 @@ export interface GraphqlIssue {
   createdAt?: string;
   closedAt?: string | null;
   blockedBy?: number[];
+  /** Another repository than the fixtures'; only the account-wide search reaches it. */
+  repo?: string;
   projects?: Array<{ id: string; title: string; closed?: boolean }>;
 }
 
@@ -98,13 +100,15 @@ export function graphql(
   issues: GraphqlIssue[],
   pulls: ReadonlyMap<number, GraphqlPull> = new Map(),
   lookups: readonly FakeRestPull[] = [],
+  /** The repository every issue of the fixtures is in, for the account-wide search that names none. */
+  searchRepo = "me/app",
 ): string {
   // Whoever is signed in, whom every issue of the fixtures is assigned to.
   if (args[1] === "user") return JSON.stringify({ login: "tester" });
   const value = (name: string) =>
     args.find((arg, i) => (args[i - 1] === "-f" || args[i - 1] === "-F") && arg.startsWith(`${name}=`))
       ?.slice(name.length + 1);
-  const repo = `${value("owner")}/${value("name")}`;
+  const repo = value("owner") ? `${value("owner")}/${value("name")}` : searchRepo;
   if (value("query")!.includes("headRefName:")) return lookUp(value("query")!, repo, lookups);
   if (value("query")!.includes("pullRequest(number:")) {
     const asked = [...value("query")!.matchAll(/(p\d+): pullRequest\(number: (\d+)\)/g)];
@@ -136,7 +140,7 @@ export function graphql(
     number: issue.number,
     state: issue.state,
     stateReason: issue.stateReason ?? null,
-    repository,
+    repository: issue.repo ? { nameWithOwner: issue.repo } : repository,
   });
   const blockedBy = (issue: GraphqlIssue) =>
     ({ pageInfo: { hasNextPage: false }, nodes: (issue.blockedBy ?? []).map((n) => ref(find(n))) });
@@ -144,7 +148,7 @@ export function graphql(
     ...ref(issue),
     blockedBy: blockedBy(issue),
     title: issue.title ?? "Dark mode",
-    url: `https://github.com/${repo}/issues/${issue.number}`,
+    url: `https://github.com/${issue.repo ?? repo}/issues/${issue.number}`,
     author: issue.author === null ? null : { login: issue.author ?? "octocat" },
     createdAt: issue.createdAt ?? "2026-01-01T00:00:00Z",
     closedAt: issue.closedAt ?? null,
@@ -165,6 +169,14 @@ export function graphql(
     },
   });
   const connection = (nodes: object[]) => ({ pageInfo: { hasNextPage: false, endCursor: "" }, nodes });
+  if (value("query")!.includes("search(")) {
+    // The account-wide read: issues assigned to the signed-in user, in any repository.
+    const wanted = /state:(\w+)/.exec(value("q") ?? "")?.[1]?.toUpperCase();
+    const all = issues.filter((i) => i.state === wanted);
+    const from = Number(value("cursor") ?? 0);
+    const to = from + Number(value("size"));
+    return JSON.stringify({ data: { search: { pageInfo: { hasNextPage: to < all.length, endCursor: String(to) }, nodes: all.slice(from, to).map(node) } } });
+  }
   if (value("query")!.includes("projectItems(")) {
     const size = Number(/projectItems\(first: (\d+)/.exec(value("query")!)![1]);
     // A cursor is how many came before.

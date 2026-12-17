@@ -285,14 +285,16 @@ interface Cache {
   scope: string;
 }
 
-/** Which issues a read covers. Without one, all of a project's. */
+/** What a read covers: the issues assigned to the signed-in user, on the whole site. */
 export interface JiraScope {
-  /** `mine` reads the issues assigned to the user; `all` every issue of the project. */
-  mode(): Promise<"mine" | "all"> | "mine" | "all";
   /** An extra JQL clause, ANDed in. */
   extra?(): Promise<string> | string;
-  /** The issue keys Thruline tracks in the project: always read, assigned or not. */
-  tracked(repo: string): string[];
+  /** The issue keys Thruline tracks: always read, assigned or not. */
+  tracked(): string[];
+  /** The repository an issue was given, or null while it has none. Without this, every issue is every repository's. */
+  repoOf?(key: string): string | null;
+  /** The Jira project new issues are created in, or null. */
+  newProject?(): Promise<string | null> | string | null;
 }
 
 const batches = <T>(items: T[], size: number): T[][] =>
@@ -319,6 +321,8 @@ export interface JiraIssueSummary {
 export type JiraTracker = Tracker & {
   /** Creates a sub-task of `parent`, off the board, and returns its key. */
   createSubtask(repo: string, parent: string, title: string, body: string): Promise<string>;
+  /** The assigned issues no repository has been chosen for yet, newest first. */
+  unplaced(state: "open" | "closed", limit: number): Promise<TrackedIssue[]>;
   comments(repo: string, id: string): Promise<JiraComment[]>;
   summary(repo: string, id: string): Promise<JiraIssueSummary>;
   /** Replaces the description. */
@@ -330,27 +334,17 @@ const TYPES_MS = 60 * 60_000;
 /** Jira keeps an entity property to 32 KB. */
 const MAX_PROPERTY = 30_000;
 
-/** `projectKey` is the Jira project a repository is bound to, or null. */
+/** One tracker for a whole site: no project is bound to a repository. */
 export function jiraTracker(
   client: JiraClient,
-  projectKey: (repo: string) => string | null,
   reads: Reads,
   now: () => number = Date.now,
   scope?: JiraScope,
 ): JiraTracker {
-  const caches = new Map<string, Cache>();
+  let cache: Cache | null = null;
 
-  function keyOf(repo: string): string {
-    const key = projectKey(repo);
-    if (!key) throw new Error("This repository is not bound to a Jira project.");
-    return key;
-  }
-
-  function checkKey(repo: string, id: string): string {
-    const key = keyOf(repo);
-    if (!id.toUpperCase().startsWith(`${key}-`)) throw new Error(`${id} is not in the Jira project ${key}.`);
-    return key;
-  }
+  /** The Jira project an issue key is in. */
+  const projectOf = (id: string): string => id.slice(0, id.lastIndexOf("-")).toUpperCase();
 
   async function search(jql: string, stopAt = Infinity): Promise<RawJira[]> {
     const found: RawJira[] = [];
@@ -378,25 +372,19 @@ export function jiraTracker(
     }
   }
 
-  /** The JQL conditions that narrow a read to the user's own work, and the tracked keys to read besides. */
-  async function scoped(repo: string, key: string): Promise<{ clause: string; tracked: string[]; signature: string }> {
-    const mine = scope ? (await scope.mode()) === "mine" : false;
+  /** The JQL condition that narrows a read to the user's own work, and the tracked keys to read besides. */
+  async function scoped(): Promise<{ clause: string; tracked: string[]; signature: string }> {
     const extra = ((await scope?.extra?.()) ?? "").trim();
-    const clause = `project = ${key}${mine ? " AND assignee = currentUser()" : ""}${extra ? ` AND (${extra})` : ""}`;
-    const prefix = `${key}-`.toUpperCase();
-    const tracked = mine || extra
-      ? [...new Set(scope!.tracked(repo).map((id) => id.toUpperCase()).filter((id) => id.startsWith(prefix)))]
-      : [];
+    const clause = `assignee = currentUser()${extra ? ` AND (${extra})` : ""}`;
+    const tracked = [...new Set((scope?.tracked() ?? []).map((id) => id.toUpperCase()))];
     return { clause, tracked, signature: clause };
   }
 
   const keysIn = (keys: string[]) => `key in (${keys.map((key) => `"${key}"`).join(", ")})`;
 
-  async function read(repo: string): Promise<void> {
-    const key = keyOf(repo);
-    let cache = caches.get(repo);
+  async function read(): Promise<void> {
     const { open: wantOpen, closed: wantClosed } = cache?.wanted ?? { open: 0, closed: 0 };
-    const { clause, tracked, signature } = await scoped(repo, key);
+    const { clause, tracked, signature } = await scoped();
     const full = !cache || now() - cache.lastFull > FULL_READ_MS || cache.scope !== signature ||
       wantOpen > cache.limits.open || wantClosed > cache.limits.closed;
     const startedAt = now();
@@ -415,7 +403,6 @@ export function jiraTracker(
         raws, lastFull: startedAt, lastRead: startedAt, limits: { open: wantOpen, closed: wantClosed },
         wanted: { open: wantOpen, closed: wantClosed }, scope: signature,
       };
-      caches.set(repo, cache);
       return;
     }
     // A relative literal, so no time zone is involved; two minutes of overlap.
@@ -439,24 +426,23 @@ export function jiraTracker(
     cache!.lastRead = startedAt;
   }
 
-  async function list(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
-    keyOf(repo);
+  /** Reads the site's issues as far as `limit` of the state needs, and gives the issues in the cache. */
+  async function issuesOf(state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
     const site = (lastSite = await client.site());
     for (let attempt = 0; attempt < 2; attempt++) {
-      const cache = caches.get(repo);
       if (cache) cache.wanted[state] = Math.max(cache.wanted[state], limit);
       else {
         // Remembered for the first read.
-        caches.set(repo, {
+        cache = {
           raws: new Map(), lastFull: -Infinity, lastRead: -Infinity,
           limits: { open: 0, closed: 0 }, wanted: { open: state === "open" ? limit : 0, closed: state === "closed" ? limit : 0 },
           scope: "",
-        });
+        };
       }
-      await reads.cached(`${repo}:jira:read`, () => read(repo));
-      if (caches.get(repo)!.limits[state] >= limit) break;
+      await reads.cached("jira:read", () => read());
+      if (cache!.limits[state] >= limit) break;
     }
-    const { raws } = caches.get(repo)!;
+    const { raws } = cache!;
     const lookup = (key: string) => raws.get(key);
     const issues = [...raws.values()]
       .filter((raw) => isDone(raw) === (state === "closed"))
@@ -465,10 +451,33 @@ export function jiraTracker(
       ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
       : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
     issues.sort(byTime);
-    // Tracked issues take their places first; the newest of the others fill what is left.
-    const { tracked } = await scoped(repo, keyOf(repo));
-    if (tracked.length === 0) return issues.slice(0, limit);
-    const pinned = new Set(tracked);
+    return issues;
+  }
+
+  /** The issues of one repository: those given to it. Tracked issues take their places first; the newest of the others fill what is left. */
+  async function list(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
+    const issues = (await issuesOf(state, limit)).filter((issue) => placedIn(repo, issue.id));
+    return pinnedFirst(issues, state, limit);
+  }
+
+  /** Assigned issues that were never given a repository: they cannot be worked on until one is chosen. */
+  async function unplaced(state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
+    if (!scope?.repoOf) return [];
+    return pinnedFirst((await issuesOf(state, limit)).filter((issue) => scope.repoOf!(issue.id) === null), state, limit);
+  }
+
+  const placedIn = (repo: string, id: string): boolean => {
+    if (!scope?.repoOf) return true;
+    const found = scope.repoOf(id);
+    return found !== null && found.toLowerCase() === repo.toLowerCase();
+  };
+
+  function pinnedFirst(issues: TrackedIssue[], state: "open" | "closed", limit: number): TrackedIssue[] {
+    const byTime = state === "open"
+      ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
+      : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
+    const pinned = new Set((scope?.tracked() ?? []).map((id) => id.toUpperCase()));
+    if (pinned.size === 0) return issues.slice(0, limit);
     const kept = issues.filter((issue) => pinned.has(issue.id.toUpperCase()));
     if (kept.every((issue) => issues.indexOf(issue) < limit)) return issues.slice(0, limit);
     const rest = issues.filter((issue) => !pinned.has(issue.id.toUpperCase())).slice(0, Math.max(0, limit - kept.length));
@@ -476,7 +485,6 @@ export function jiraTracker(
   }
 
   async function view(repo: string, id: string): Promise<TrackedIssue> {
-    checkKey(repo, id);
     return reads.cached(`${repo}:view:${id}`, async () => {
       const raw = await client.request<RawJira>("GET", `/issue/${encodeURIComponent(id)}`, { query: { fields: FIELDS.join(",") } })
         .catch((error: unknown) => {
@@ -495,7 +503,6 @@ export function jiraTracker(
   }
 
   async function body(repo: string, id: string): Promise<string> {
-    checkKey(repo, id);
     const path = `/issue/${encodeURIComponent(id)}`;
     const [issue, stored] = await Promise.all([
       client.request<{ fields?: { description?: unknown } }>("GET", path, { query: { fields: "description" } }),
@@ -535,7 +542,6 @@ export function jiraTracker(
   }
 
   async function history(repo: string, id: string): Promise<HistoryEvent[]> {
-    checkKey(repo, id);
     const found: HistoryEvent[] = [];
     let known: Map<string, string> | null = null;
     for (let startAt = 0; ;) {
@@ -581,7 +587,7 @@ export function jiraTracker(
     for (const id of ids) {
       const raw = await client.request<RawJira>("GET", issuePath(id), { query: { fields: FIELDS.join(",") } });
       // Jira's search shows the write only after a few seconds; the board must show it at once.
-      caches.get(repo)?.raws.set(raw.key, raw);
+      cache?.raws.set(raw.key, raw);
     }
   }
 
@@ -597,7 +603,6 @@ export function jiraTracker(
   }
 
   async function setBody(repo: string, id: string, markdown: string): Promise<void> {
-    checkKey(repo, id);
     await client.request("PUT", issuePath(id), { body: { fields: { description: documentOf(markdown) } } });
     if (markdown.trim() !== "") await store(id, markdown);
     await written(repo, id);
@@ -610,7 +615,6 @@ export function jiraTracker(
 
   /** Gives the issue the label in place of the others of its kind. */
   async function relabel(repo: string, id: string, wanted: string, sameKind: (label: string) => boolean): Promise<void> {
-    checkKey(repo, id);
     const labels = await labelsOf(id);
     const has = labels.some((label) => label.toLowerCase() === wanted.toLowerCase());
     const stale = labels.filter((label) => sameKind(label) && label.toLowerCase() !== wanted.toLowerCase());
@@ -635,8 +639,7 @@ export function jiraTracker(
 
   const types = new Map<string, { at: number; list: IssueType[] }>();
 
-  async function typesOf(repo: string): Promise<IssueType[]> {
-    const key = keyOf(repo);
+  async function typesOf(key: string): Promise<IssueType[]> {
     // Type IDs belong to a site, and the site is a setting that can change.
     const cacheKey = `${await client.site()}|${key}`;
     const known = types.get(cacheKey);
@@ -650,8 +653,9 @@ export function jiraTracker(
   }
 
   async function create(repo: string, title: string, body: string, stage: OpenStage | null): Promise<string> {
-    const key = keyOf(repo);
-    const plain = (await typesOf(repo)).filter((type) => !type.subtask);
+    const key = ((await scope?.newProject?.()) ?? "").trim().toUpperCase();
+    if (!key) throw new Error("Choose a Jira project for new issues in Sources.");
+    const plain = (await typesOf(key)).filter((type) => !type.subtask);
     const type = plain.find((candidate) => candidate.name.toLowerCase() === "task") ?? plain[0];
     if (!type) throw new Error("This project has no issue type Thruline can create issues with.");
     const description = documentOf(body);
@@ -669,13 +673,13 @@ export function jiraTracker(
   }
 
   async function createSubtask(repo: string, parent: string, title: string, body: string): Promise<string> {
-    const key = checkKey(repo, parent);
+    const key = projectOf(parent);
     const found = await client.request<{ fields?: { parent?: unknown; issuetype?: { subtask?: boolean } } }>(
       "GET", issuePath(parent), { query: { fields: "parent,issuetype" } });
     if (found.fields?.parent || found.fields?.issuetype?.subtask) {
       throw new Error(`${parent} is itself a sub-task, and Jira has no sub-tasks of sub-tasks.`);
     }
-    const subtasks = (await typesOf(repo)).filter((type) => type.subtask);
+    const subtasks = (await typesOf(key)).filter((type) => type.subtask);
     const type = subtasks.find((candidate) => candidate.name.toLowerCase() === "sub-task") ?? subtasks[0];
     if (!type) throw new Error(NO_SUBTASK_TYPE);
     const description = documentOf(body);
@@ -693,13 +697,11 @@ export function jiraTracker(
   }
 
   async function comment(repo: string, id: string, text: string): Promise<void> {
-    checkKey(repo, id);
     await client.request("POST", `${issuePath(id)}/comment`, { body: { body: markdownToAdf(text) } });
     await written(repo, id);
   }
 
   async function comments(repo: string, id: string): Promise<JiraComment[]> {
-    checkKey(repo, id);
     const found: JiraComment[] = [];
     for (let startAt = 0; ;) {
       const page = await client.request<{ comments?: Array<{ author?: { displayName?: string }; created?: string; body?: unknown }>; total?: number }>(
@@ -714,7 +716,6 @@ export function jiraTracker(
   }
 
   async function summary(repo: string, id: string): Promise<JiraIssueSummary> {
-    checkKey(repo, id);
     const raw = await client.request<RawJira>("GET", issuePath(id), { query: { fields: FIELDS.join(",") } })
       .catch((error: unknown) => {
         if (error instanceof JiraError && error.status === 404) throw new Error(`Jira: ${id} was not found.`);
@@ -755,7 +756,6 @@ export function jiraTracker(
   const normalised = (name: string) => name.toLowerCase().replace(/’/g, "'");
 
   async function close(repo: string, id: string, reason: "completed" | "not planned" = "completed"): Promise<void> {
-    checkKey(repo, id);
     const current = await client.request<RawJira>("GET", issuePath(id), { query: { fields: "status,resolution" } });
     if (isDone(current)) return;
     const found = await client.request<{ transitions?: Transition[] }>("GET", `${issuePath(id)}/transitions`, {
@@ -796,17 +796,17 @@ export function jiraTracker(
   function blocked(repo: string, waitsOn: string[]): Blocked | null {
     if (waitsOn.length === 0) return null;
     const site = lastSite;
-    const mine = projectKey(repo);
+    // Every blocker is a key of this site: an issue of the same tracker, which Thruline can wait on.
     return {
-      by: waitsOn.map((name) => ({ name, url: site ? `${site}/browse/${name}` : "", local: mine !== null && name.startsWith(`${mine}-`) })),
+      by: waitsOn.map((name) => ({ name, url: site ? `${site}/browse/${name}` : "", local: true })),
       unread: false,
     };
   }
 
   return {
-    history, list, view, body, refresh: (repo) => { caches.delete(repo); },
+    history, list, view, body, refresh: () => { cache = null; },
     projects: async () => ({ byIssue: {}, error: null }),
     create, setStage, setAside, setSize, comment, clarify, close,
-    blocked, createSubtask, comments, summary, setBody,
+    blocked, createSubtask, unplaced, comments, summary, setBody,
   };
 }

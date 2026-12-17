@@ -223,7 +223,7 @@ export function setup(
   const client = createJiraClient(() => config, fake.fetchImpl, async (ms) => { sleeps.push(ms); });
   let time = Date.parse("2026-06-01T12:00:00Z");
   const reads = createReads();
-  const tracker = jiraTracker(client, () => "PROJ", reads, () => time, scope);
+  const tracker = jiraTracker(client, reads, () => time, { newProject: () => "PROJ", ...scope, tracked: scope?.tracked ?? (() => []) });
   return { fake, tracker, client, sleeps, advance: (ms: number) => { time += ms; }, reads };
 }
 

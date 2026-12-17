@@ -4,7 +4,7 @@
 // plugin treats an issue ID as opaque text.
 import { z } from "zod";
 import { OPEN_STAGES, SIZES, type OpenStage, type Size, type Stage } from "./board";
-import { kindFor, sameRepo, type TrackerKind } from "./dialect";
+import { sameRepo, trackerOfId, JIRA_ID, type TrackerKind } from "./dialect";
 import type { Reads, RunGh } from "./gh";
 
 export interface IssueData {
@@ -480,19 +480,79 @@ export interface OwnedTracker extends Omit<Tracker, "list" | "view" | "create"> 
 /** The trackers the rest of the plugin uses, whose state is Thruline's. */
 export type TrackerFor = (repo: string) => OwnedTracker;
 
-/** A registry of the trackers by kind: a repository gets the one it is bound to (`bindRepo`), GitHub by default. */
-export const createTrackers = (trackers: Record<TrackerKind, Tracker>): RawTrackerFor => (repo) => trackers[kindFor(repo)];
+/**
+ * One tracker over all of them. What is asked about one issue goes to the tracker its id belongs to
+ * (a number is GitHub's, a key such as PROJ-12 is Jira's); a repository's list is both lists, since
+ * a repository has no binding to one tracker. Creating is GitHub's here: a caller that means
+ * another one asks that tracker, as `ownedTrackers` does for the source it is given.
+ */
+export function createTrackers(
+  trackers: Record<TrackerKind, Tracker>,
+  /** Says how a source's read went, so that one failing never hides the other's issues. */
+  report?: (kind: TrackerKind, error: string | null) => void,
+): RawTrackerFor {
+  const of = (id: string) => trackers[trackerOfId(id)];
+  const isJira = (waits: string) => JIRA_ID.test(waits);
+  const composite: Tracker = {
+    history: (repo, id) => of(id).history(repo, id),
+    list: async (repo, state, limit) => {
+      const [github, jira] = await Promise.allSettled([trackers.github.list(repo, state, limit), trackers.jira.list(repo, state, limit)]);
+      const said = (result: PromiseRejectedResult) => (result.reason instanceof Error ? result.reason.message : String(result.reason));
+      // GitHub failing is the repository's failure, as it was; Jira failing is its own, and GitHub's issues still show.
+      if (github.status === "rejected") throw github.reason;
+      report?.("github", null);
+      if (jira.status === "rejected") {
+        report?.("jira", said(jira));
+        return github.value;
+      }
+      report?.("jira", null);
+      return [...github.value, ...jira.value];
+    },
+    view: (repo, id) => of(id).view(repo, id),
+    body: (repo, id) => of(id).body(repo, id),
+    projects: (repo, limit) => trackers.github.projects(repo, limit),
+    refresh(repo) {
+      trackers.github.refresh(repo);
+      trackers.jira.refresh(repo);
+    },
+    create: (repo, title, body, stage) => trackers.github.create(repo, title, body, stage),
+    setStage: (repo, id, stage) => of(id).setStage(repo, id, stage),
+    setAside: (repo, id) => of(id).setAside(repo, id),
+    setSize: (repo, id, size) => of(id).setSize(repo, id, size),
+    comment: (repo, id, body) => of(id).comment(repo, id, body),
+    clarify: (repo, id, clarification) => of(id).clarify(repo, id, clarification),
+    close: (repo, id, reason) => of(id).close(repo, id, reason),
+    blocked(repo, waitsOn) {
+      const parts = [
+        trackers.github.blocked(repo, waitsOn.filter((waits) => !isJira(waits))),
+        trackers.jira.blocked(repo, waitsOn.filter(isJira)),
+      ].filter((found): found is Blocked => found !== null);
+      if (parts.length === 0) return null;
+      return { by: parts.flatMap((part) => part.by), unread: parts.some((part) => part.unread) };
+    },
+  };
+  return () => composite;
+}
 
-/** Which issues a list covers. Without one, all of a repository's. */
+/** With a scope, a list is the account's assigned issues (in the repository), plus those tracked. Without one, all of a repository's. */
 export interface GithubScope {
-  /** `mine` lists the issues assigned to the signed-in user; `all` every issue. */
-  mode(): Promise<"mine" | "all"> | "mine" | "all";
   /** The issue numbers Thruline tracks in the repository: always read, assigned or not. */
   tracked(repo: string): string[];
 }
 
 /** `rest` chooses the REST reads, which the real `gh` uses. */
-export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: GithubScope): Tracker {
+/** An issue assigned to the account, with the repository it is in. */
+export interface AssignedIssue {
+  repo: string;
+  id: string;
+  title: string;
+  url: string;
+  author: string;
+  createdAt: string;
+  open: boolean;
+}
+
+export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: GithubScope): Tracker & { assigned(state: "open" | "closed"): Promise<AssignedIssue[]> } {
   const labelled = new Set<string>();
 
   async function ensureSizeLabels(repo: string): Promise<void> {
@@ -509,24 +569,6 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
       await run(["label", "create", label, "--repo", repo, "--color", "5319e7", "--force"]);
     }
     labelled.add(repo);
-  }
-
-  let login: Promise<string> | null = null;
-
-  /** The signed-in user, asked once. */
-  function whoAmI(): Promise<string> {
-    login ??= run(["api", "user"]).then((out) => {
-      const found = (JSON.parse(out) as { login?: unknown }).login;
-      if (typeof found !== "string" || !found) throw new Error("GitHub did not say who is signed in.");
-      return found;
-    });
-    login.catch(() => { login = null; });
-    return login;
-  }
-
-  /** The login to list for, or null to list everything. */
-  async function assignee(): Promise<string | null> {
-    return scope && (await scope.mode()) === "mine" ? whoAmI() : null;
   }
 
   /** The tracked issues the list did not already have, in the state asked for. */
@@ -645,8 +687,6 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
     return reads.cached(`${repo}:list:${state}:${limit}`, async () => {
       const found = await listAssigned(repo, state, limit);
       if (!scope) return found;
-      const mine = (await scope.mode()) === "mine";
-      if (!mine) return found;
       const extra = await trackedIssues(repo, state, found);
 
       if (extra.length === 0) return found;
@@ -661,7 +701,8 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
   const byNewest = (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || Number(b.id) - Number(a.id);
 
   async function listAssigned(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
-    const who = await assignee();
+    if (scope) return listOfAccount(repo, state, limit);
+    const who: string | null = null;
     const fromRest = rest ? await restList(repo, state, limit, who) : null;
     if (fromRest) return fromRest;
     const found: TrackedIssue[] = [];
@@ -681,6 +722,112 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
       cursor = page.issues.pageInfo.hasNextPage ? page.issues.pageInfo.endCursor : null;
     } while (cursor && found.length < limit);
     return found;
+  }
+
+
+  /** The most issues one account-wide read takes in, whichever repositories they are in. */
+  const ACCOUNT_CAP = 500;
+
+  /** Pull requests are dropped; GraphQL's search is asked for issues only. */
+  interface AccountRead {
+    /** Set when REST answered. */
+    rest: RestIssue[] | null;
+    graphql: Array<RawIssue & { repository: { nameWithOwner: string } }>;
+  }
+
+  /**
+   * The issues assigned to the signed-in user in any repository they can see, newest first. One
+   * read for the whole account, shared by every repository's list that asks while it is running.
+   */
+  const lastRead = new Map<"open" | "closed", { at: number; read: AccountRead }>();
+  /** How long the last account-wide read stands for the issues of repositories that have no board. */
+  const ASSIGNED_MS = 5 * 60_000;
+
+  function readAccount(state: "open" | "closed"): Promise<AccountRead> {
+    return reads.cached(`github:assigned:${state}`, async () => {
+      const read = await readAccountNow(state);
+      lastRead.set(state, { at: Date.now(), read });
+      return read;
+    });
+  }
+
+  async function readAccountNow(state: "open" | "closed"): Promise<AccountRead> {
+    return (async () => {
+      if (rest) {
+        const found: RestIssue[] = [];
+        for (let page = 1; found.length < ACCOUNT_CAP; page++) {
+          const out = await run(["api", `issues?filter=assigned&state=${state}&per_page=${REST_PAGE}&page=${page}`]);
+          let raw: RestIssue[];
+          try { raw = JSON.parse(out) as RestIssue[]; } catch { raw = null as never; }
+          if (!Array.isArray(raw)) break;
+          found.push(...raw.filter((issue) => !issue.pull_request));
+          if (raw.length < REST_PAGE) return { rest: found, graphql: [] };
+        }
+        if (found.length > 0) return { rest: found.slice(0, ACCOUNT_CAP), graphql: [] };
+      }
+      const nodes: AccountRead["graphql"] = [];
+      let cursor: string | null = null;
+      do {
+        const out: string = await run([
+          "api", "graphql", "-f",
+          `query=query($q: String!, $size: Int!, $cursor: String) { search(query: $q, type: ISSUE, first: $size, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes { ... on Issue { repository { nameWithOwner } ${ISSUE_FIELDS} } }
+          } }`,
+          "-f", `q=is:issue assignee:@me state:${state} archived:false sort:created-desc`,
+          "-F", `size=${Math.min(100, ACCOUNT_CAP - nodes.length)}`,
+          ...(cursor ? ["-f", `cursor=${cursor}`] : []),
+        ]);
+        const { search } = (JSON.parse(out) as { data: { search: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: AccountRead["graphql"] } } }).data;
+        nodes.push(...search.nodes.filter((node) => node?.repository));
+        cursor = search.pageInfo.hasNextPage ? search.pageInfo.endCursor : null;
+      } while (cursor && nodes.length < ACCOUNT_CAP);
+      return { rest: null, graphql: nodes };
+    })();
+  }
+
+  /** Converts REST issues of one repository, as `restList` does for a page. */
+  async function convertRest(repo: string, issues: RestIssue[]): Promise<TrackedIssue[] | null> {
+    const converted = await Promise.all(issues.map(async (issue) => {
+      const waitsOn = await restWaitsOn(repo, issue);
+      if (!(issue.sub_issues_summary?.total ?? 0)) return restIssue(issue, waitsOn, []);
+      const subIssues = await restSubIssues(repo, issue.number);
+      return subIssues && restIssue(issue, waitsOn, subIssues);
+    }));
+    if (converted.some((issue) => issue === null)) return null;
+    const parents = await restParents(repo, issues);
+    return parents && (converted as Array<Omit<TrackedIssue, "parent">>).map((issue, index) => ({ ...issue, parent: parents[index]! }));
+  }
+
+  const inRepo = (repo: string, name: string | undefined) => name !== undefined && sameRepo(repo, name);
+
+  /** The account's assigned issues that are in this repository. */
+  async function listOfAccount(repo: string, state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
+    const read = await readAccount(state);
+    if (read.rest) {
+      const mine = read.rest.filter((issue) => inRepo(repo, issue.repository?.full_name)).slice(0, limit);
+      const converted = await convertRest(repo, mine);
+      if (converted) return converted;
+    }
+    return read.graphql.filter((node) => inRepo(repo, node.repository.nameWithOwner)).slice(0, limit)
+      .map((raw) => toIssue(repo, raw));
+  }
+
+  /** What the account's assigned issues are, for the repositories, whether or not Thruline has a project for them. */
+  async function assigned(state: "open" | "closed"): Promise<AssignedIssue[]> {
+    // The boards read the account as they sync; this adds no read of its own while that is recent.
+    const last = lastRead.get(state);
+    const read = last && Date.now() - last.at < ASSIGNED_MS ? last.read : await readAccount(state);
+    if (read.rest) {
+      return read.rest.flatMap((issue) => issue.repository?.full_name ? [{
+        repo: issue.repository.full_name, id: String(issue.number), title: issue.title, url: issue.html_url ?? issue.url,
+        author: issue.user?.login ?? DELETED_AUTHOR, createdAt: issue.created_at, open: issue.state === "open",
+      }] : []);
+    }
+    return read.graphql.map((raw) => ({
+      repo: raw.repository.nameWithOwner, id: String(raw.number), title: raw.title, url: raw.url,
+      author: raw.author?.login ?? DELETED_AUTHOR, createdAt: raw.createdAt, open: raw.state === "OPEN",
+    }));
   }
 
   async function load(repo: string, id: string): Promise<Loaded> {
@@ -851,5 +998,5 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
     }
   }
 
-  return { history, list, view, body, projects, refresh, create, setStage, setAside, setSize, comment, clarify, close, blocked: blockedOf };
+  return { history, list, view, body, projects, refresh, create, setStage, setAside, setSize, comment, clarify, close, blocked: blockedOf, assigned };
 }
