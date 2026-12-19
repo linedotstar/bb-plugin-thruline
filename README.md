@@ -30,7 +30,7 @@ to the source. To work on Thruline from a checkout instead, see [CONTRIBUTING.md
 ## Quick start
 
 1. **Track.** Press **Track** in the header of a thread you want to turn into work. It appears in
-   Talking on the **Thruline** page, grouped by project.
+   Talking on the **Thruline** page, in the one global Queue (grouped by GitHub project when its issue is in one).
 2. **New issue.** Turn the tracked thread into a new GitHub issue, or attach it to an open one. Pick the
    thread's role when you attach it (Design, Build and so on).
 3. **Approve the design.** A Design thread writes the design into the issue. Read it, answer any
@@ -48,7 +48,7 @@ request.
 - [Reference](docs/reference.md): the list, stats, setting aside and abandoning, cleaning up, GitHub
   projects, Jira, subtasks, sizes, questions, pull requests, thread roles, storage, and what is not yet
   verified live.
-- [Design](docs/design.md): the goal, lanes and how threads and state fit together.
+- [Design](docs/design.md): the goal, stages and how threads and state fit together.
 
 ## Contributing
 

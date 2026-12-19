@@ -26,8 +26,8 @@ an issue filed with `gh issue create` lands in the Inbox, where `attach` or **At
 
 ## The list
 
-There is one list, for all your work: the repositories of every bb project in one Queue, with no project
-dropdown or filter. A row shows its id, title, flow and action, and not its repository (two issues of
+There is one list, for all your work: the repositories of every bb project in one Queue, with no bb project
+dropdown and no repository filter (the GitHub project grouping and filter below remain). A row shows its id, title, flow and action, and not its repository (two issues of
 different repositories with the same number are told apart by their titles). Each issue still belongs to
 one repository, and its threads, branch and worktree go there. An issue that is a sub-issue shows only
 under its parent.
@@ -66,12 +66,12 @@ best-effort basis, so this is not a bill. Without Burn, or with nothing spent, n
 30 days (the default) or all time. Totals also show the window of the same length before, except for all.
 They are read from GitHub only while the page is open, on opening it, changing the window and **Refresh**.
 
-They cover the issues on the board closed as completed in the window, by close date; those closed as not
+They cover the issues in the Queue closed as completed in the window, by close date; those closed as not
 planned or duplicate are only counted, as abandoned. The newest 500 closed issues are read, and the page
 says when there are more.
 
 - **Velocity**: issues completed, pull requests merged (each once, by merge date, any that closes a
-  sub-issue, or an issue without sub-issues, of an issue on the board, completed or not) and points (S=1, M=2, L=4) per day, or per week for all, and the median cycle time.
+  sub-issue, or an issue without sub-issues, of an issue in the Queue, completed or not) and points (S=1, M=2, L=4) per day, or per week for all, and the median cycle time.
   Unsized work adds no points.
 - **Where the time goes**: the share and median of Talking, waiting for approval, Blocked, Building and Your
   review, overall and per size, from when GitHub says each stage label was added and removed. Cycle time
@@ -203,9 +203,8 @@ GitHub when the tab loads them (**Reread** reads them again). It stays available
 When an issue in the Queue is in a GitHub project, the Queue is grouped by project, in name order, with
 "No project" last. A group's heading counts its issues, those waiting on you and those blocked, and
 collapses it. An issue in several projects is in each of their groups, marked "also in <project>"; the
-Queue's own counts take it once. Subtasks stay under their issue. Priority is still one order per
-repository: dragging and the arrows move an issue within its group. **GitHub project** shows one project,
-or the issues in none (the selector at the top left picks the bb project). Untick **Group** for one list.
+Queue's own counts take it once. Subtasks stay under their issue. Priority is one order for the whole Queue: dragging and the arrows move an issue within its group. **GitHub project** shows one project,
+or the issues in none, across all your repositories. Untick **Group** for one list.
 Both choices are remembered. Closed projects are not shown, and Inbox and Done are not grouped.
 
 Reading projects needs the `read:project` scope:
@@ -240,7 +239,7 @@ thread's project" uses the project of the thread that files it.
 
 ## Jira
 
-Thruline can read the Jira Cloud issues assigned to you alongside the GitHub ones, on the one board.
+Thruline can read the Jira Cloud issues assigned to you alongside the GitHub ones, in the one Queue.
 Branches, pull requests and reviews stay on GitHub. Threads read and change a Jira issue with
 `bb thruline issue show|edit|create|split`, which use the stored token, so `gh` and the token stay out
 of their reach.
@@ -275,7 +274,7 @@ minutes; a rate limit makes it wait as Jira asks.
 Jira has no closing keyword, so a pull request names its issue three ways: the branch `thruline/PROJ-12`,
 a title that starts with the key, and a `Resolves PROJ-12` line in the description, which is the one
 Thruline reads. When such a pull request merges, Thruline moves the issue to a Done status itself, for
-issues it built. If Jira offers no such transition, the card says "Merged, but not closed" with the
+issues it built. If Jira offers no such transition, the row says "Merged, but not closed" with the
 reason and is not retried until a new pull request merges; closing the issue in Jira clears it. Set aside
 and Abandon work as on GitHub: Set aside swaps the stage label for `thruline:aside`, and Abandon closes
 the branches' pull requests and moves the issue to Done with a Won't Do resolution.
@@ -355,12 +354,12 @@ put to you.
 - On the second blocking review in a row, the Build thread is told to wait and the Design thread gets
   both reviews' findings. It runs `bb thruline stands <number>` (the design is clear: fix them), or
   clarifies the design as above, which restarts the count. This happens once, until a commit passes or
-  the design is approved again. It works for a card with no Lead too.
+  the design is approved again. It works for a row with no Lead too.
 - A clarification can show that a blocked commit was right. Submitting that commit again then clears its
   verdict and has the same Review thread read the design and report again, as a second comment. If that
   thread is gone, a new commit (an empty one will do) is needed. Otherwise a commit is reviewed once.
 
-While the Design thread has a question or a check, the card says it is waiting on Design and does not ask
+While the Design thread has a question or a check, the row says it is waiting on Design and does not ask
 you. It does when that thread asks you, or is gone, failed, or has sat idle for 10 minutes. The row
 opens the thread that is asking.
 
@@ -368,7 +367,7 @@ opens the thread that is asking.
 
 Merge conflicts, failed checks, reviews and comments are sent to the pull request's Build thread, which
 fixes them through the same review as any other change. It never merges, approves, dismisses a review or
-resolves a conversation. The card and its PR step show a conflict while there is one.
+resolves a conversation. The row and its PR step show a conflict while there is one.
 
 - A conflict is sent when GitHub reports it. Failed checks are sent once every check on the commit has
   finished, listing all that failed. Each is sent once per commit, across restarts too.
@@ -386,12 +385,12 @@ resolves a conversation. The card and its PR step show a conflict while there is
 - The thread is told to merge the default branch for a conflict, never to rebase or force-push, and to
   read the failing logs as untrusted data. If a failure is not the change's doing, it says so and pushes
   nothing.
-- Nothing is sent unless the card (or the subtask's issue) is in Building or Your review and the pull
+- Nothing is sent unless the row (or the subtask's issue) is in Building or Your review and the pull
   request is open, not from a fork, at a commit that passed review, with no newer commit submitted.
   Until then it is held, not dropped.
 - A Build thread that was deleted or archived is replaced, in its unit's worktree.
 
-While Thruline deals with them the card does not ask you about failing checks or requested changes. It
+While Thruline deals with them the row does not ask you about failing checks or requested changes. It
 does when:
 
 - checks fail on a third commit in a row (nothing more is sent until you approve again or the checks pass);
@@ -455,12 +454,12 @@ enforce anything: read the pull request yourself before merging.
 8. After a pass, the plugin tells the Build thread to push exactly that commit and open the pull request,
    with `Closes #N` and a summary of the review in its description. An issue without sub-issues moves
    to Your review once its pull request has that commit. Later changes go through steps 5 to 8 again;
-   the card is back in Building meanwhile. A verdict for a commit that has been replaced asks for no push.
+   the row is back in Building meanwhile. A verdict for a commit that has been replaced asks for no push.
 
 The plugin messages the Lead only when there is something for it to decide: a subtask that can start or a
 question.
 
-A card also asks for you when its Lead, Design, Build or Review thread fails or is gone, or is
+A row also asks for you when its Lead, Design, Build or Review thread fails or is gone, or is
 stalled: idle for 10 minutes while something is due from it. Waiting for the Lead's or the Design
 thread's answer is not stalling.
 
@@ -471,7 +470,7 @@ recently updated ones, never by listing them all. Actions and agent commands ask
 and Refresh reads it again. When GitHub cannot be read, the list shows the last copy and its age.
 
 The plugin cannot stop a push; it only tells the Build thread not to. A background check looks at
-each pull request when GitHub changes and every minute, and the card asks for you when its latest commit did not pass review, or when it
+each pull request when GitHub changes and every minute, and the row asks for you when its latest commit did not pass review, or when it
 comes from a fork. A passed commit that is not pushed is flagged once the Build thread has been idle
 for 10 minutes; submitting it again repeats the push instructions. GitHub only links `Closes #N` on
 pull requests against the default branch.
@@ -506,7 +505,7 @@ something is left, which branches stay, and the threads that were archived.
 For statistics that GitHub cannot give later, it also records when you approved each issue or subtask,
 how many blocking reviews were cleared to be done again, and each stretch of time a unit of work in
 Building or Your review needed you outside those two: a question (or a thread asking you something), a
-stall, a failed or missing thread, a review or check loop, or anything else its card said. The
+stall, a failed or missing thread, a review or check loop, or anything else its row said. The
 every-minute check records these, so shorter ones can be missed, and history starts when this version
 is installed.
 
