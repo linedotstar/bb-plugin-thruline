@@ -3,7 +3,7 @@
 // commands can be tested without the SDK's host.
 import { PluginCliError } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { jiraDialect, sameRepo, type TrackerKind } from "./dialect";
+import { jiraDialect, sameRepo } from "./dialect";
 import type { JiraTracker } from "./jira";
 import type { createLineItems } from "./line-items";
 
@@ -24,7 +24,6 @@ export interface IssueCliInput {
 
 export interface IssueCliDeps {
   jira: JiraTracker;
-  kindFor(repo: string): TrackerKind;
   /** The items, whose local ones are read and written here and not in a tracker. */
   items?: ReturnType<typeof createLineItems>;
   /** The repository the caller's thread or project is about; throws a `PluginCliError` when there is none. */
@@ -72,7 +71,7 @@ function runLocal(items: NonNullable<IssueCliDeps["items"]>, repo: string, key: 
   throw new PluginCliError("A local item has no sub-issues: it is built as one pull request.");
 }
 
-async function run({ jira, kindFor, callerRepo, items }: IssueCliDeps, input: IssueCliInput): Promise<string> {
+async function run({ jira, callerRepo, items }: IssueCliDeps, input: IssueCliInput): Promise<string> {
   const action = input.action;
   if (!["show", "edit", "create", "split"].includes(action)) throw new PluginCliError("Give show, edit, create or split.");
   const repo = await callerRepo();
@@ -81,11 +80,10 @@ async function run({ jira, kindFor, callerRepo, items }: IssueCliDeps, input: Is
   }
   const local = items && input.issue !== undefined ? items.byRef({ repo, id: input.issue.trim().toUpperCase() }) : null;
   if (items && local?.source === "local") return runLocal(items, repo, local.key!.id, input);
-  if (kindFor(repo) !== "jira") throw new PluginCliError("This repository's issues are on GitHub: use `gh issue ...`.");
 
   const key = (value: string | undefined, what = "an issue key"): string => {
     const id = value === undefined ? null : jiraDialect.parseId(value);
-    if (id === null) throw new PluginCliError(`${value === undefined ? "Give" : `"${value}" is not`} ${what}, such as PROJ-12.`);
+    if (id === null) throw new PluginCliError(`${value === undefined ? "Give" : `"${value}" is not`} ${what}, such as PROJ-12. GitHub issues are read with \`gh issue ...\`.`);
     return id;
   };
   const text = (name: string, value: string | undefined, max: number): string => {
@@ -129,6 +127,8 @@ async function run({ jira, kindFor, callerRepo, items }: IssueCliDeps, input: Is
     const body = text("the description", input.body, MAX_BODY);
     const parent = input.parent === undefined ? null : key(input.parent, "a parent key");
     const created = parent ? await jira.createSubtask(repo, parent, title, body) : await jira.create(repo, title, body, null);
+    // An issue made by a thread belongs to the repository of that thread's project.
+    if (!parent) items?.ensure("jira", { repo, id: created });
     return `${created}  ${await jira.summary(repo, created).then((issue) => issue.url)}`;
   }
 

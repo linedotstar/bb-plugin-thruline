@@ -32,11 +32,6 @@ describe("labels", () => {
     expect(fake.written).toEqual([]);
   });
 
-  it("refuses an issue of another project", async () => {
-    const { tracker } = setup([]);
-    await expect(tracker.setStage(R, "OTHER-1", "ready")).rejects.toThrow("not in the Jira project PROJ");
-  });
-
   it("shows at once, before the search index catches up", async () => {
     const { tracker, fake } = setup([{ key: "PROJ-1", labels: ["thruline:talking"] }]);
     fake.lag();
@@ -141,7 +136,6 @@ describe("create", () => {
     await expect(tracker.createSubtask(R, "PROJ-2", "t", "")).rejects.toThrow("PROJ-2 is itself a sub-task");
     fake.state.types = [{ id: "10", name: "Task", subtask: false }];
     await expect(tracker.createSubtask(R, "PROJ-1", "t", "")).rejects.toThrow("This project has no sub-task type, so Thruline cannot split issues there.");
-    await expect(tracker.createSubtask(R, "OTHER-1", "t", "")).rejects.toThrow("not in the Jira project");
   });
 });
 
@@ -218,7 +212,7 @@ describe("issue types", () => {
     const { createJiraClient, jiraTracker } = await import("../lib/jira");
     const { createReads } = await import("../lib/gh");
     const client = createJiraClient(() => ({ site, email: "a@b.c", token: TOKEN }), fake.fetchImpl);
-    const tracker = jiraTracker(client, () => "PROJ", createReads());
+    const tracker = jiraTracker(client, createReads(), Date.now, { tracked: () => [], newProject: () => "PROJ" });
     const reads = () => fake.requests.filter((r) => /^\/rest\/api\/3\/project\//.test(r.url.pathname)).length;
     await tracker.create(R, "a", "", null);
     await tracker.create(R, "b", "", null);

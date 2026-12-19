@@ -1,6 +1,5 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bindRepo } from "../lib/dialect";
 import { createThruline } from "../server";
 import { SITE, TOKEN, fakeJira, type Fake } from "./fake-jira";
 import { graphql, restPull, restPulls } from "./graphql";
@@ -64,7 +63,7 @@ async function world(extra: Fake[] = []) {
   });
   createThruline(runGh)(bb);
   const call = <T = any>(method: string, input: unknown = null) => harness.behavior.callRpc(method, input) as Promise<T>;
-  await call("setTrackerBinding", { projectId: "proj_1", kind: "jira", projectKey: "PROJ" });
+  await call("setItemRepo", { id: "PROJ-1", repo: "me/app" });
   const cli = (threadId: string, ...argv: string[]) => harness.behavior.runCli(argv, { threadId });
   const check = () => harness.behavior.runSchedule("check");
   const card = async () => ((await call("board", { refresh: true })).cards as any[])[0];
@@ -83,7 +82,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
-  bindRepo("me/app", "github");
 });
 
 describe("a Jira issue through its pull request", () => {

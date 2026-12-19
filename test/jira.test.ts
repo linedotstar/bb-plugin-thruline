@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { adfHash } from "../lib/adf";
-import { createReads } from "../lib/gh";
 import {
-  FULL_READ_MS, JiraError, JiraRateLimited, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraScope,
+  FULL_READ_MS, JiraError, JiraRateLimited, NOT_SET_UP, createJiraClient, normaliseSite, type JiraScope,
 } from "../lib/jira";
-import { SITE, TOKEN, fakeJira, setup } from "./fake-jira";
+import { SITE, TOKEN, setup } from "./fake-jira";
 
 describe("normaliseSite", () => {
   it("keeps https origins only", () => {
@@ -124,7 +123,7 @@ describe("reading issues", () => {
     expect(tracker.blocked("me/app", issue!.waitsOn)).toEqual({
       by: [
         { name: "PROJ-3", url: `${SITE}/browse/PROJ-3`, local: true },
-        { name: "OTHER-9", url: `${SITE}/browse/OTHER-9`, local: false },
+        { name: "OTHER-9", url: `${SITE}/browse/OTHER-9`, local: true },
       ],
       unread: false,
     });
@@ -154,11 +153,10 @@ describe("reading issues", () => {
     expect(fake.searches.some((jql) => /key in \(.*"PROJ-3"/.test(jql) || /key in \(.*"PROJ-9"/.test(jql))).toBe(true);
   });
 
-  it("views one issue and refuses another project's", async () => {
+  it("views one issue", async () => {
     const { tracker } = setup([{ key: "PROJ-1", labels: ["thruline:ready"], subtasks: ["PROJ-2"] }, { key: "PROJ-2", parent: "PROJ-1", category: "done", resolution: "Won't Fix" }]);
     const issue = await tracker.view("me/app", "PROJ-1");
     expect(issue.subIssues.map((s) => [s.id, s.state])).toEqual([["PROJ-2", "dropped"]]);
-    await expect(tracker.view("me/app", "OTHER-1")).rejects.toThrow("OTHER-1 is not in the Jira project PROJ.");
     await expect(tracker.view("me/app", "PROJ-99")).rejects.toThrow("PROJ-99 was not found");
   });
 
@@ -166,31 +164,25 @@ describe("reading issues", () => {
     const { tracker } = setup([]);
     expect(await tracker.projects("me/app", 10)).toEqual({ byIssue: {}, error: null });
   });
-
-  it("is an error for a repository with no Jira project", async () => {
-    const client = createJiraClient(() => ({ site: SITE, email: "e", token: "t" }), fakeJira([]).fetchImpl);
-    const tracker = jiraTracker(client, () => null, createReads());
-    await expect(tracker.list("me/app", "open", 5)).rejects.toThrow("not bound to a Jira project");
-  });
 });
 
 describe("polling", () => {
   it("reads in full once, then only what was updated, and merges a status flip", async () => {
     const { tracker, fake, advance } = setup([{ key: "PROJ-1" }, { key: "PROJ-2" }]);
     expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-2", "PROJ-1"]);
-    expect(fake.searches).toEqual(["project = PROJ AND statusCategory != Done ORDER BY created DESC"]);
+    expect(fake.searches).toEqual(["assignee = currentUser() AND statusCategory != Done ORDER BY created DESC"]);
 
     fake.issues[0] = { key: "PROJ-1", category: "done", resolution: "Done", resolved: "2026-06-01T12:01:00.000+0000", labels: ["touched"] };
     advance(15_000);
     const open = await tracker.list("me/app", "open", 50);
     expect(open.map((i) => i.id)).toEqual(["PROJ-2"]);
-    expect(fake.searches.slice(1)).toEqual(["project = PROJ AND updated >= -3m"]);
+    expect(fake.searches.slice(1)).toEqual(["assignee = currentUser() AND updated >= -3m"]);
     advance(15_000);
     expect(fake.searches).toHaveLength(2);
     expect((await tracker.list("me/app", "closed", 10)).map((i) => i.id)).toEqual(["PROJ-1"]);
     // Asking for closed issues the first time reads them in full.
-    expect(fake.searches[2]).toBe("project = PROJ AND statusCategory != Done ORDER BY created DESC");
-    expect(fake.searches[3]).toBe("project = PROJ AND statusCategory = Done ORDER BY resolutiondate DESC");
+    expect(fake.searches[2]).toBe("assignee = currentUser() AND statusCategory != Done ORDER BY created DESC");
+    expect(fake.searches[3]).toBe("assignee = currentUser() AND statusCategory = Done ORDER BY resolutiondate DESC");
   });
 
   it("reads in full again after ten minutes and after a refresh", async () => {
@@ -222,7 +214,7 @@ describe("polling", () => {
     await expect(tracker.list("me/app", "open", 50)).rejects.toBeInstanceOf(JiraRateLimited);
     expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-1"]);
     // Four minutes since the last good read: two plus the two of overlap.
-    expect(fake.searches.at(-1)).toBe("project = PROJ AND updated >= -4m");
+    expect(fake.searches.at(-1)).toBe("assignee = currentUser() AND updated >= -4m");
   });
 
   it("does not leak the token through a failed read", async () => {
@@ -292,27 +284,26 @@ describe("history", () => {
 });
 
 describe("scope", () => {
-  const mine = (tracked: string[] = [], extra = "", mode: "mine" | "all" = "mine"): JiraScope =>
-    ({ mode: () => mode, extra: () => extra, tracked: () => tracked });
+  const mine = (tracked: string[] = [], extra = ""): JiraScope => ({ extra: () => extra, tracked: () => tracked });
   const issues = () => [{ key: "PROJ-1" }, { key: "PROJ-2", mine: false }, { key: "PROJ-3", mine: false }];
 
   it("reads only the user's issues, and a tracked unassigned one too", async () => {
     const { tracker, fake } = setup(issues(), undefined, mine(["PROJ-3"]));
     expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-3", "PROJ-1"]);
-    expect(fake.searches[0]).toBe("project = PROJ AND assignee = currentUser() AND statusCategory != Done ORDER BY created DESC");
+    expect(fake.searches[0]).toBe("assignee = currentUser() AND statusCategory != Done ORDER BY created DESC");
     expect(fake.searches[1]).toBe('key in ("PROJ-3")');
   });
 
   it("keeps a tracked issue fresh and finds a newly tracked one on the incremental read", async () => {
     const tracked = ["PROJ-3"];
-    const { tracker, fake, advance } = setup(issues(), undefined, { mode: () => "mine", tracked: () => tracked });
+    const { tracker, fake, advance } = setup(issues(), undefined, { tracked: () => tracked });
     await tracker.list("me/app", "open", 50);
     fake.issues[2] = { key: "PROJ-3", mine: false, category: "done", resolution: "Done", resolved: "2026-06-01T12:01:00.000+0000", touched: true };
     tracked.push("PROJ-2");
     advance(15_000);
     expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-2", "PROJ-1"]);
     expect(fake.searches.slice(-3)).toEqual([
-      "project = PROJ AND assignee = currentUser() AND updated >= -3m",
+      "assignee = currentUser() AND updated >= -3m",
       'key in ("PROJ-3") AND updated >= -3m',
       'key in ("PROJ-2")',
     ]);
@@ -322,18 +313,55 @@ describe("scope", () => {
     const { tracker, fake } = setup(issues(), undefined, mine([], "sprint in openSprints()"));
     await tracker.list("me/app", "open", 50);
     expect(fake.searches[0]).toBe(
-      "project = PROJ AND assignee = currentUser() AND (sprint in openSprints()) AND statusCategory != Done ORDER BY created DESC",
+      "assignee = currentUser() AND (sprint in openSprints()) AND statusCategory != Done ORDER BY created DESC",
     );
-  });
-
-  it("reads everything with scope all", async () => {
-    const { tracker, fake } = setup(issues(), undefined, mine(["PROJ-3"], "", "all"));
-    expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-3", "PROJ-2", "PROJ-1"]);
-    expect(fake.searches).toEqual(["project = PROJ AND statusCategory != Done ORDER BY created DESC"]);
   });
 
   it("keeps a tracked issue in a full list", async () => {
     const { tracker } = setup([{ key: "PROJ-1" }, { key: "PROJ-2" }, { key: "PROJ-3", mine: false }], undefined, mine(["PROJ-3"]));
     expect((await tracker.list("me/app", "open", 2)).map((i) => i.id)).toEqual(["PROJ-3", "PROJ-2"]);
+  });
+});
+
+describe("a site-wide read with no project binding", () => {
+  const scope = (repos: Record<string, string | null>, tracked: string[] = []): JiraScope => ({
+    tracked: () => tracked, repoOf: (key) => repos[key] ?? null,
+  });
+
+  it("reads the issues of any project assigned to the user, with no project clause", async () => {
+    const { tracker, fake } = setup([{ key: "PROJ-1" }, { key: "ACME-2" }, { key: "OTHER-3", mine: false }], undefined, scope({ "PROJ-1": "me/app", "ACME-2": "me/app" }));
+    expect((await tracker.list("me/app", "open", 50)).map((i) => i.id).sort()).toEqual(["ACME-2", "PROJ-1"]);
+    expect(fake.searches[0]).toBe("assignee = currentUser() AND statusCategory != Done ORDER BY created DESC");
+    expect(fake.searches.some((jql) => jql.includes("project ="))).toBe(false);
+  });
+
+  it("gives each repository the issues given to it, and the rest are unplaced", async () => {
+    const { tracker } = setup(
+      [{ key: "PROJ-1" }, { key: "PROJ-2" }, { key: "ACME-3" }],
+      undefined, scope({ "PROJ-1": "me/app", "PROJ-2": "me/site" }),
+    );
+    expect((await tracker.list("me/app", "open", 50)).map((i) => i.id)).toEqual(["PROJ-1"]);
+    expect((await tracker.list("ME/SITE", "open", 50)).map((i) => i.id)).toEqual(["PROJ-2"]);
+    expect((await tracker.unplaced("open", 50)).map((i) => i.id)).toEqual(["ACME-3"]);
+  });
+
+  it("reads tracked keys of any project besides, by key", async () => {
+    const { tracker, fake } = setup([{ key: "PROJ-1" }, { key: "ACME-2", mine: false }], undefined, scope({ "PROJ-1": "me/app", "ACME-2": "me/app" }, ["ACME-2"]));
+    expect((await tracker.list("me/app", "open", 50)).map((i) => i.id).sort()).toEqual(["ACME-2", "PROJ-1"]);
+    expect(fake.searches).toContain('key in ("ACME-2")');
+  });
+
+  it("creates in the default project of Sources, and says to choose one when there is none", async () => {
+    const { tracker } = setup([], undefined, { tracked: () => [], newProject: () => "ACME" });
+    expect(await tracker.create("me/app", "New", "", null)).toMatch(/^ACME-/);
+    const none = setup([], undefined, { tracked: () => [], newProject: () => null });
+    await expect(none.tracker.create("me/app", "New", "", null)).rejects.toThrow("Choose a Jira project for new issues in Sources");
+  });
+
+  it("makes a sub-task in the project of its parent", async () => {
+    const { tracker, fake } = setup([{ key: "ACME-1" }], undefined, { tracked: () => [], newProject: () => "PROJ" });
+    const made = await tracker.createSubtask("me/app", "ACME-1", "Part", "");
+    expect(made).toMatch(/^ACME-/);
+    expect(fake.issues.find((i) => i.key === made)).toMatchObject({ parent: "ACME-1" });
   });
 });

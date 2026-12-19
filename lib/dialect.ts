@@ -84,6 +84,8 @@ export const githubDialect: Dialect = {
 };
 
 const JIRA_KEY = /^([A-Z][A-Z0-9_]+)-([1-9]\d*)$/;
+/** A Jira issue key, such as PROJ-12. */
+export const JIRA_ID = JIRA_KEY;
 // A line of its own, so that prose or a quotation that mentions an issue does not close it.
 const RESOLVES = /^[ \t]*resolves:?[ \t]+([A-Z][A-Z0-9_]+-\d+)[ \t]*\.?[ \t\r]*$/gim;
 
@@ -170,23 +172,33 @@ export const markLocal = (repo: string, id: string): void => void localKeys.add(
 export const unmarkLocal = (repo: string, id: string): void => void localKeys.delete(localKey(repo, id));
 export const isLocal = (repo: string, id: string): boolean => localKeys.has(localKey(repo, id));
 
-// Which tracker a repository's issues are in. A repository with no binding uses GitHub.
+// Which tracker an issue is in follows from its id: a number is GitHub's, a key such as PROJ-12 is
+// Jira's and `L<n>` is a local item. There is no per-repository binding.
 
-const bound = new Map<string, TrackerKind>();
+/** The tracker an issue is in, by its id; a key marked local is Thruline's own. */
+export const kindOfId = (repo: string, id: string): TrackerKind | "local" =>
+  isLocal(repo, id) || LOCAL_KEY.test(id) ? "local" : JIRA_KEY.test(id) ? "jira" : "github";
 
-const key = (repo: string) => repo.toLowerCase();
+/** The tracker of a non-local issue: what its id says, GitHub for anything else. */
+export const trackerOfId = (id: string): TrackerKind => (JIRA_KEY.test(id) ? "jira" : "github");
 
-/** Binds the repository to a tracker. Binding it to GitHub undoes any other. */
-export function bindRepo(repo: string, kind: TrackerKind): void {
-  if (kind === "github") bound.delete(key(repo));
-  else bound.set(key(repo), kind);
+/** How the issue's tracker speaks of it. With no issue named, GitHub's way, which is the default one. */
+export const dialectFor = (repo: string, id?: string): Dialect => {
+  if (id === undefined) return githubDialect;
+  const kind = kindOfId(repo, id);
+  return kind === "local" ? localDialect : DIALECTS[kind];
+};
+
+/** Closes a pull request's description names, of any tracker. */
+export const issuesClosedByAny = (repo: string, body: string | null): string[] => [
+  ...new Set([...githubDialect.issuesClosedBy(repo, body), ...jiraDialect.issuesClosedBy(repo, body)]),
+];
+
+/** Oldest first across trackers: numbers, then keys, then local items. */
+export function compareAnyIds(a: string, b: string): number {
+  const rank = (id: string) => (/^\d+$/.test(id) ? 0 : JIRA_KEY.test(id) ? 1 : 2);
+  return rank(a) - rank(b) || (rank(a) === 0 ? githubDialect : rank(a) === 1 ? jiraDialect : localDialect).compareIds(a, b);
 }
-
-export const kindFor = (repo: string): TrackerKind => bound.get(key(repo)) ?? "github";
-
-/** How the repository's tracker speaks of its issues, or how a local item of it is spoken of when `id` is one. */
-export const dialectFor = (repo: string, id?: string): Dialect =>
-  id !== undefined && isLocal(repo, id) ? localDialect : DIALECTS[kindFor(repo)];
 
 /**
  * Whether the text can be an issue ID of some tracker. It is not the check of a
