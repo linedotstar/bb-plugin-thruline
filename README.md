@@ -48,7 +48,7 @@ request.
 - [Reference](docs/reference.md): the list, stats, setting aside and abandoning, cleaning up, GitHub
   projects, Jira, subtasks, sizes, questions, pull requests, thread roles, storage, and what is not yet
   verified live.
-- [Design](docs/design.md): the goal, lanes and how threads and state fit together.
+- [Design](docs/design.md): the goal, stages and how threads and state fit together.
 
 ## Contributing
 
