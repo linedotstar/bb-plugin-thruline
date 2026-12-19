@@ -37,7 +37,7 @@ import {
   JiraError, NOT_SET_UP, createJiraClient, jiraTracker, normaliseSite, type JiraConfig,
 } from "./lib/jira";
 import { MAX_BODY, MAX_TITLE, runIssue } from "./lib/issue-cli";
-import { createTrackers, githubTracker, threadNote, type IssueData } from "./lib/tracker";
+import { ancestorSchema, createTrackers, githubTracker, threadNote, type IssueData } from "./lib/tracker";
 
 const CHANGED = "changed";
 /** The old per-repository tracker binding. Kept, and read once to seed the default Jira project for new issues. */
@@ -116,8 +116,8 @@ const card = z.object({
   // The thread a question or a wait on Design is about.
   asking: z.string().nullable(),
   blocked,
-  // The open GitHub projects of an open issue.
-  projects: z.array(z.object({ id: z.string(), title: z.string() })),
+  // The chains of parents (GitHub projects) of an open issue, outermost first. One chain for each way it is placed.
+  ancestry: z.array(z.array(ancestorSchema)),
   // How many sub-issues the issue has, approved or not.
   subIssueCount: z.number(),
   // Sub-issues, once the design is approved. Empty when there are none to show.
@@ -1048,7 +1048,7 @@ export function createThruline(
         const handled = flow.handles(project.repo, id, stage);
         return [{
           id, title, url, stage, threads: cardThreads, pr: pr ?? null, handled, reviewPassed, blocker, approved, waiting,
-          asking, blocked, projects: githubProjects.byIssue[id] ?? [], subIssueCount: issue.subIssues.length, subtasks,
+          asking, blocked, ancestry: githubProjects.byIssue[id] ?? [], subIssueCount: issue.subIssues.length, subtasks,
           units: unitsOfIssue(project.repo, issue),
           notPlanned, archivable, note,
           // By Thruline's own stage, not the shown one: a not-planned close is shown as done. A local item has no tracker to drift from, and closing it sets it done.
@@ -1277,7 +1277,7 @@ export function createThruline(
           const { id, title, url } = issue;
           shown = {
             id, title, url, stage: "done", threads: [], pr: null, handled: false, reviewPassed: false, blocker: null,
-            approved: false, waiting: null, asking: null, blocked: null, projects: [],
+            approved: false, waiting: null, asking: null, blocked: null, ancestry: [],
             subIssueCount: issue.subIssues.length, subtasks: [], units: unitsOfIssue(repo, issue),
             notPlanned: false, drifted: false, archivable: false, note: null, repo, projectId: project.id,
           };

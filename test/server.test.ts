@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardStatus } from "../lib/board";
-import { NO_PROJECT, projectGroups, rowOf } from "../lib/list";
+import { NO_PARENT, nestedGroups, rowOf } from "../lib/list";
 import { repoFromRemote, type PullRequest } from "../lib/codehost";
 import { githubDialect } from "../lib/dialect";
 import { SOURCE_CONFIG_MIGRATIONS } from "../lib/sources";
@@ -389,7 +389,7 @@ describe("GitHub projects", () => {
     ...open(number, ["thruline:talking"]), projects,
   });
   const listed = (cards: Parameters<typeof rowOf>[0][], filter = "") =>
-    projectGroups(cards.map(rowOf), filter).map((group) => [group.title, group.rows.map((row) => row.id)]);
+    nestedGroups(cards.map(rowOf), filter).map((group) => [group.title, group.rows.map((row) => row.id)]);
   // Of `me/app`: the other project's repository has none.
   const projectReads = (calls: string[][]) =>
     calls.filter((args) => args.join(" ").includes("projectItems(") && args.includes("name=app")).length;
@@ -402,15 +402,15 @@ describe("GitHub projects", () => {
     ]);
     const { cards, projectsError } = await board();
     expect(projectsError).toBeNull();
-    expect(listed(cards)).toEqual([["Accounts", ["1"]], ["Reporting", ["1", "3"]], ["No project", ["2"]]]);
+    expect(listed(cards)).toEqual([["Accounts", ["1"]], ["Reporting", ["1", "3"]], ["No parent", ["2"]]]);
     expect(listed(cards, reporting.id)).toEqual([["Reporting", ["1", "3"]]]);
-    expect(listed(cards, NO_PROJECT)).toEqual([["No project", ["2"]]]);
+    expect(listed(cards, NO_PARENT)).toEqual([["No parent", ["2"]]]);
   });
 
   it("reads every page of an issue's projects", async () => {
     const many = Array.from({ length: 125 }, (_, i) => ({ id: `PVT_${i}`, title: `Project ${i}` }));
     const { board, gh } = await setup([inProjects(1, ...many)]);
-    expect((await board()).cards[0].projects).toEqual(many);
+    expect((await board()).cards[0].ancestry).toEqual(many.map((project) => [{ ...project, kind: "github-project" }]));
     // The list, then 100 more, then the last 5.
     expect(projectReads(gh.calls)).toBe(3);
   });
@@ -427,12 +427,12 @@ describe("GitHub projects", () => {
     await call("reorder", { repo: "me/app", id: "3", target: "1" });
     const { cards } = await board();
     expect(cards.map((card: { id: string }) => card.id)).toEqual(["3", "1", "2"]);
-    expect(listed(cards)).toEqual([["Reporting", ["3", "1"]], ["No project", ["2"]]]);
+    expect(listed(cards)).toEqual([["Reporting", ["3", "1"]], ["No parent", ["2"]]]);
   });
 
   it("reads them less often than issues, and again on Refresh", async () => {
     const { board, gh, poll } = await setup([inProjects(1)]);
-    expect(listed((await board()).cards)).toEqual([["No project", ["1"]]]);
+    expect(listed((await board()).cards)).toEqual([["No parent", ["1"]]]);
     gh.issues[0]!.projects = [reporting];
     await poll();
     expect(projectReads(gh.calls)).toBe(1);
@@ -460,7 +460,7 @@ describe("GitHub projects", () => {
     const result = await board();
     expect(result.projectsError).toBe(says);
     expect(result.sync.error).toBeNull();
-    expect(result.cards).toMatchObject([{ id: "1", projects: [] }]);
+    expect(result.cards).toMatchObject([{ id: "1", ancestry: [] }]);
   });
 });
 

@@ -201,7 +201,7 @@ GitHub when the tab loads them (**Reread** reads them again). It stays available
 ## GitHub projects
 
 When an issue in the Queue is in a GitHub project, the Queue is grouped by project, in name order, with
-"No project" last. A group's heading counts its issues, those waiting on you and those blocked, and
+"No parent" last. A group's heading counts its issues, those waiting on you and those blocked, and
 collapses it. An issue in several projects is in each of their groups, marked "also in <project>"; the
 Queue's own counts take it once. Subtasks stay under their issue. Priority is one order for the whole Queue: dragging and the arrows move an issue within its group. **GitHub project** shows one project,
 or the issues in none, across all your repositories. Untick **Group** for one list.

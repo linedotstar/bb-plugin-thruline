@@ -12,8 +12,8 @@ import {
 import type { PullRequest } from "./lib/codehost";
 import type { IssueCost } from "./lib/cost";
 import {
-  NO_PROJECT, age, costChip, inProject, needsYou, progress, projectGroups, projectsOf, rowKey, rowOf, rowStatus, subtaskStatus,
-  type IssueRow, type Need, type Subtask,
+  NO_PARENT, age, costChip, groupPaths, needsYou, nestedGroups, otherPlaces, progress, rowKey, rowOf, rowStatus, subtaskStatus,
+  type GroupNode, type IssueRow, type Need, type Subtask,
 } from "./lib/list";
 import {
   clearCaches, readBoard, readCollapsed, readCosts, readScroll, writeBoard, writeCollapsed, writeCosts, writeScroll,
@@ -512,7 +512,7 @@ function Actions({ needs, steps, row, projectId, repo, act }: {
 
 /** Priority controls of a queue row. Rows are named by `rowKey`: ids repeat between repositories. */
 interface Ordering {
-  /** The GitHub project group the row is in, or "" when the queue is not grouped. */
+  /** The group the row is shown in, or "" when the queue is not grouped. */
   group: string;
   previous: string | undefined;
   next: string | undefined;
@@ -667,31 +667,39 @@ function IssueItem({
 }
 
 // A collapsed group keeps its rows, so a blocker can still be found among them.
-function ProjectGroup({ title, rows, open, onToggle, children }: {
-  title: string;
-  rows: IssueRow[];
-  open: boolean;
-  onToggle: () => void;
-  children: ReactNode;
+// Its counts take in the groups inside it.
+function ParentGroup({ node, depth, isOpen, onToggle, own }: {
+  node: GroupNode;
+  depth: number;
+  isOpen: (id: string) => boolean;
+  onToggle: (id: string) => void;
+  /** The rows whose chain ends in this group. */
+  own: (node: GroupNode) => ReactNode;
 }) {
-  const waiting = new Set(needsYou(rows).map((need) => need.id)).size;
-  const blocked = rows.filter((row) => row.blocked).length;
+  const open = isOpen(node.id);
+  const waiting = new Set(needsYou(node.rows).map((need) => need.id)).size;
+  const blocked = node.rows.filter((row) => row.blocked).length;
   return (
-    <section aria-label={title} className="mt-3">
+    <section aria-label={node.title} className="mt-3" style={depth > 0 ? { marginLeft: `${depth * 16}px` } : undefined}>
       <h3 className="mb-2 border-b border-border py-1 text-[13px]">
-        <button type="button" className="flex w-full flex-wrap items-center gap-2 text-left font-semibold" aria-expanded={open} onClick={onToggle}>
+        <button type="button" className="flex w-full flex-wrap items-center gap-2 text-left font-semibold" aria-expanded={open} onClick={() => onToggle(node.id)}>
           <span aria-hidden className="text-muted-foreground">
             {open ? "▾" : "▸"}
           </span>
-          {title}
+          {node.title}
           <span className="text-xs font-normal text-muted-foreground">
-            {rows.length} {rows.length === 1 ? "issue" : "issues"}
+            {node.rows.length} {node.rows.length === 1 ? "issue" : "issues"}
             {waiting > 0 ? ` · ${waiting} waiting on you` : ""}
             {blocked > 0 ? ` · ${blocked} blocked` : ""}
           </span>
         </button>
       </h3>
-      <div hidden={!open}>{children}</div>
+      <div hidden={!open}>
+        {node.own.length > 0 ? own(node) : null}
+        {node.children.map((child) => (
+          <ParentGroup key={child.id} node={child} depth={depth + 1} isOpen={isOpen} onToggle={onToggle} own={own} />
+        ))}
+      </div>
     </section>
   );
 }
@@ -876,14 +884,16 @@ function ListPage() {
   const rows = board?.cards.map(rowOf) ?? [];
   const queue = rows.filter((row) => row.stage !== "done");
   const done = rows.filter((row) => row.stage === "done");
-  // With no issue in a project there is nothing to group or filter by.
-  const githubProjects = projectsOf(queue);
-  const inProjects = githubProjects.length > 0;
-  // A remembered project that no issue here is in filters nothing.
-  const filter = inProjects && (chosenFilter === NO_PROJECT || githubProjects.some((project) => project.id === chosenFilter))
+  // With no issue under a parent there is nothing to group or filter by.
+  const paths = groupPaths(queue);
+  const inGroups = paths.length > 0;
+  // A remembered group that no issue here is in filters nothing.
+  const filter = inGroups && (chosenFilter === NO_PARENT || paths.some((path) => path.id === chosenFilter))
     ? chosenFilter
     : "";
-  const shown = queue.filter((row) => inProject(row, filter));
+  const groups = nestedGroups(queue, filter);
+  const inFilter = new Set(groups.flatMap((group) => group.rows));
+  const shown = filter === "" ? queue : queue.filter((row) => inFilter.has(row));
   const waiting = new Set(needsYou(shown).map((need) => need.id)).size;
   const chooseFilter = (value: string) => {
     localStorage.setItem("thruline:github-project", value);
@@ -912,7 +922,7 @@ function ListPage() {
           row={row}
           act={act}
           cost={costs.get(rowKey(row))}
-          also={group ? row.projects.filter((project) => project.id !== group).map((project) => project.title) : undefined}
+          also={group ? otherPlaces(row, group) : undefined}
           ordering={{
             group,
             previous: list[index - 1] && rowKey(list[index - 1]!),
@@ -934,7 +944,7 @@ function ListPage() {
           Refresh
         </Button>
         {projects && projects.length > 0 ? <SourcesButton projects={projects} /> : null}
-        {inProjects ? (
+        {inGroups ? (
           <div className="ml-auto flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
             <label className="flex items-center gap-1">
               GitHub project
@@ -944,12 +954,12 @@ function ListPage() {
                 onChange={(e) => chooseFilter(e.target.value)}
               >
                 <option value="">All</option>
-                {githubProjects.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.title}
+                {paths.map((path) => (
+                  <option key={path.id} value={path.id}>
+                    {`${"\u00a0\u00a0".repeat(path.depth)}${path.title}`}
                   </option>
                 ))}
-                <option value={NO_PROJECT}>No project</option>
+                <option value={NO_PARENT}>No parent</option>
               </select>
             </label>
             <label className="flex items-center gap-1">
@@ -992,17 +1002,16 @@ function ListPage() {
         <>
           <Section title="Queue" count={shown.length} note={waiting > 0 ? `${waiting} waiting on you` : null}>
             {shown.length === 0 ? <Empty>{queue.length === 0 ? "No open issues." : "No issues match the filter."}</Empty> : null}
-            {grouping && inProjects
-              ? projectGroups(shown, filter).map((group) => (
-                  <ProjectGroup
+            {grouping && inGroups
+              ? groups.map((group) => (
+                  <ParentGroup
                     key={group.id}
-                    title={group.title}
-                    rows={group.rows}
-                    open={!collapsed.has(group.id)}
-                    onToggle={() => toggleGroup(group.id)}
-                  >
-                    {queueList(group.rows, group.id)}
-                  </ProjectGroup>
+                    node={group}
+                    depth={0}
+                    isOpen={(id) => !collapsed.has(id)}
+                    onToggle={toggleGroup}
+                    own={(node) => queueList(node.own, node.id)}
+                  />
                 ))
               : queueList(shown, "")}
           </Section>
