@@ -98,7 +98,7 @@ const serial = ({ open, closed, pullRequests, projects }: Snapshot) =>
   JSON.stringify([open, closed, [...pullRequests], projects]);
 
 /** Goes up whenever the types of a snapshot change, so that rows saved under others are not loaded. */
-export const SNAPSHOT_VERSION = 1;
+export const SNAPSHOT_VERSION = 2;
 
 const storedSchema = z.object({
   version: z.literal(SNAPSHOT_VERSION),

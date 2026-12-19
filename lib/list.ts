@@ -6,7 +6,7 @@ import {
 import type { PullRequest } from "./codehost";
 import { QUESTION, WAITING_ON_DESIGN } from "./labels";
 import type { Unit } from "./sizes";
-import type { Blocked, GithubProject } from "./tracker";
+import type { Ancestor, Blocked } from "./tracker";
 
 export interface ListThread {
   threadId: string;
@@ -59,8 +59,8 @@ export interface IssueRow {
   blocker: string | null;
   asking?: string | null;
   blocked?: Blocked | null;
-  /** The GitHub projects the issue is in. Its subtasks follow it. */
-  projects: GithubProject[];
+  /** The chains of parents the issue is placed under, outermost first. Its subtasks follow it. */
+  ancestry: Ancestor[][];
   subtasks: Subtask[];
   /** The size of each unit: each sub-issue, or the issue itself when it has none. */
   units?: RowUnit[];
@@ -79,7 +79,7 @@ interface CardData extends Omit<Subtask, "name"> {
   projectId?: string;
   title: string;
   url: string;
-  projects?: GithubProject[];
+  ancestry?: Ancestor[][];
   subtasks?: Subtask[];
   units?: RowUnit[];
   notPlanned?: boolean;
@@ -90,9 +90,9 @@ interface CardData extends Omit<Subtask, "name"> {
 
 /** An issue without sub-issues to show has one subtask that owns all its threads. */
 export function rowOf(card: CardData): IssueRow {
-  const { repo = "", projectId = "", title, url, projects = [], subtasks = [], units, notPlanned, drifted, archivable, note, ...work } = card;
+  const { repo = "", projectId = "", title, url, ancestry = [], subtasks = [], units, notPlanned, drifted, archivable, note, ...work } = card;
   const { id, stage, approved, waiting, threads, blocker, asking, blocked } = work;
-  const row = { id, repo, projectId, title, url, stage, approved, waiting, asking, blocked, projects, units, notPlanned, drifted, archivable, note };
+  const row = { id, repo, projectId, title, url, stage, approved, waiting, asking, blocked, ancestry, units, notPlanned, drifted, archivable, note };
   return subtasks.length > 0
     ? { ...row, threads, blocker, subtasks }
     : { ...row, threads: [], blocker: null, subtasks: [{ name: title, ...work }] };
@@ -255,38 +255,84 @@ export function age(since: string, now: number): string {
   return days < 365 ? `${Math.floor(days / 30)}mo` : `${Math.floor(days / 365)}y`;
 }
 
-/** The filter value, and group, of the issues in no GitHub project. No project ID looks like it. */
-export const NO_PROJECT = "none";
+/** The filter value, and group, of the issues with no parent. No group ID looks like it. */
+export const NO_PARENT = "none";
 
-/** The GitHub projects the rows are in, in name order. */
-export function projectsOf(rows: IssueRow[]): GithubProject[] {
-  const found = new Map(rows.flatMap((row) => row.projects.map((project) => [project.id, project])));
-  return [...found.values()].sort((a, b) => a.title.localeCompare(b.title, "en") || a.id.localeCompare(b.id, "en"));
-}
+/** What joins the IDs of a chain into the ID of its group. */
+const PATH = "/";
 
-/** `filter` is a project's ID, NO_PROJECT, or "" for every row. */
-export function inProject(row: IssueRow, filter: string): boolean {
-  if (filter === "") return true;
-  return filter === NO_PROJECT ? row.projects.length === 0 : row.projects.some((project) => project.id === filter);
-}
-
-export interface Group {
+/** A group of rows under one parent, with the groups of the parents inside it. */
+export interface GroupNode {
+  /** The IDs of the chain down to this group, joined by "/". */
   id: string;
   title: string;
-  /** In the order given. */
+  kind: Ancestor["kind"] | null;
+  /** Every row in the group or below it, once each, in the order given. */
   rows: IssueRow[];
+  /** The rows whose chain ends here, in the order given. */
+  own: IssueRow[];
+  children: GroupNode[];
 }
 
+const byTitle = (a: GroupNode, b: GroupNode) => a.title.localeCompare(b.title, "en") || a.id.localeCompare(b.id, "en");
+
+/** The ID of the group the first `length` levels of a chain are. */
+const groupId = (chain: Ancestor[], length = chain.length) => chain.slice(0, length).map((ancestor) => ancestor.id).join(PATH);
+
 /**
- * One group per project that has rows, then those in none. A row in several is in
- * each. With a filter, only its group.
+ * The groups of rows by their chains of parents, to any depth, siblings in title order
+ * and those with no parent last. A row with several chains is in each. `filter` is a
+ * group's ID, NO_PARENT, or "" for every row; with one, only the path to that group
+ * and what is below it is left. A filter no row matches leaves nothing.
  */
-export function projectGroups(rows: IssueRow[], filter: string): Group[] {
-  return [...projectsOf(rows), { id: NO_PROJECT, title: "No project" }].flatMap(({ id, title }) => {
-    if (filter !== "" && filter !== id) return [];
-    const inside = rows.filter((row) => inProject(row, id));
-    return inside.length > 0 ? [{ id, title, rows: inside }] : [];
-  });
+export function nestedGroups(rows: IssueRow[], filter = ""): GroupNode[] {
+  const roots: GroupNode[] = [];
+  const none: GroupNode = { id: NO_PARENT, title: "No parent", kind: null, rows: [], own: [], children: [] };
+  const find = (siblings: GroupNode[], ancestor: Ancestor, id: string) => {
+    let node = siblings.find((candidate) => candidate.id === id);
+    if (!node) siblings.push(node = { id, title: ancestor.title, kind: ancestor.kind, rows: [], own: [], children: [] });
+    return node;
+  };
+  const add = (node: GroupNode, row: IssueRow, ends: boolean) => {
+    if (!node.rows.includes(row)) node.rows.push(row);
+    if (ends && !node.own.includes(row)) node.own.push(row);
+  };
+  for (const row of rows) {
+    if (row.ancestry.length === 0) {
+      if (filter === "" || filter === NO_PARENT) add(none, row, true);
+      continue;
+    }
+    for (const chain of row.ancestry) {
+      // Only a chain that passes through the filtered group is kept.
+      if (filter !== "" && !chain.some((_, index) => groupId(chain, index + 1) === filter)) continue;
+      let siblings = roots;
+      chain.forEach((ancestor, index) => {
+        const node = find(siblings, ancestor, groupId(chain, index + 1));
+        add(node, row, index === chain.length - 1);
+        siblings = node.children;
+      });
+    }
+  }
+  const sort = (nodes: GroupNode[]) => {
+    nodes.sort(byTitle);
+    for (const node of nodes) sort(node.children);
+  };
+  sort(roots);
+  return none.rows.length > 0 ? [...roots, none] : roots;
+}
+
+/** Every group at every depth, outermost first, for choosing one. The group of no parent is not in it. */
+export function groupPaths(rows: IssueRow[]): Array<{ id: string; title: string; depth: number }> {
+  const walk = (nodes: GroupNode[], depth: number): Array<{ id: string; title: string; depth: number }> =>
+    nodes.flatMap((node) => [{ id: node.id, title: node.title, depth }, ...walk(node.children, depth + 1)]);
+  return walk(nestedGroups(rows).filter((node) => node.id !== NO_PARENT), 0);
+}
+
+/** The places of a row other than the group it is shown in, as paths of titles. */
+export function otherPlaces(row: IssueRow, group: string): string[] {
+  return row.ancestry
+    .filter((chain) => !chain.some((_, index) => groupId(chain, index + 1) === group))
+    .map((chain) => chain.map((ancestor) => ancestor.title).join(" / "));
 }
 
 // Money reads as Burn writes it.

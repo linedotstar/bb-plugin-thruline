@@ -98,20 +98,30 @@ export const issueDataSchema = z.object({
   subIssues: z.array(subIssueSchema), size: sizeSchema.nullable(),
 }) satisfies z.ZodType<IssueData>;
 
-/** A GitHub project. Two can share a title, so it is known by its ID. */
-export interface GithubProject {
+/**
+ * One level above an issue in its tracker: a GitHub project or a Jira epic. Two can
+ * share a title, so it is known by its ID, which no other kind shares.
+ */
+export interface Ancestor {
   id: string;
   title: string;
+  kind: "github-project" | "jira-epic";
 }
 
-/** The open projects each open issue is in, or why they could not be read. */
+export const ancestorSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  kind: z.enum(["github-project", "jira-epic"]),
+}) satisfies z.ZodType<Ancestor>;
+
+/** The chains each open issue is placed under, outermost first, or why they could not be read. */
 export interface IssueProjects {
-  byIssue: Record<string, GithubProject[]>;
+  byIssue: Record<string, Ancestor[][]>;
   error: string | null;
 }
 
 export const issueProjectsSchema = z.object({
-  byIssue: z.record(z.string(), z.array(z.object({ id: z.string(), title: z.string() }))),
+  byIssue: z.record(z.string(), z.array(z.array(ancestorSchema))),
   error: z.string().nullable(),
 }) satisfies z.ZodType<IssueProjects>;
 
@@ -233,7 +243,7 @@ function projectsError(error: unknown): string {
 
 interface RawProjectItems {
   pageInfo: { hasNextPage: boolean; endCursor: string };
-  nodes: Array<{ project: (GithubProject & { closed: boolean }) | null } | null>;
+  nodes: Array<{ project: { id: string; title: string; closed: boolean } | null } | null>;
 }
 
 const projectItems = (size: number, after = "") =>
@@ -886,7 +896,9 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
         );
       for (const { number, projectItems: first } of page.issues.nodes) {
         const found = (await moreProjectItems(repo, number, first)).flatMap((item) =>
-          item?.project && !item.project.closed ? [{ id: item.project.id, title: item.project.title }] : []);
+          item?.project && !item.project.closed
+            ? [[{ id: item.project.id, title: item.project.title, kind: "github-project" as const }]]
+            : []);
         if (found.length > 0) byIssue[String(number)] = found;
       }
       read += page.issues.nodes.length;
