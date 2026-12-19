@@ -14,6 +14,10 @@ export interface Fake {
   resolved?: string | null;
   reporter?: string | null;
   parent?: string;
+  /** An epic the issue is under, as Jira Cloud's `parent` gives it (hierarchy level 1). It need not be among the issues. */
+  epic?: { key: string; summary?: string };
+  /** The issue type's hierarchy level: 1 for an epic, 0 for a task, -1 for a sub-task. */
+  level?: number;
   subtasks?: string[];
   blockedBy?: Array<{ key: string; category: string }>;
   description?: unknown;
@@ -46,10 +50,14 @@ export const raw = (f: Fake) => ({
     labels: f.labels ?? [],
     created: f.created ?? "2026-01-01T10:00:00.000+0200",
     updated: f.updated ?? "2026-01-01T10:00:00.000+0200",
-    issuetype: { name: f.type ?? (f.parent ? "Sub-task" : "Task"), subtask: f.parent !== undefined },
+    issuetype: { name: f.type ?? (f.parent ? "Sub-task" : "Task"), subtask: f.parent !== undefined, hierarchyLevel: f.level ?? (f.parent ? -1 : f.type === "Epic" ? 1 : 0) },
     creator: { displayName: "Creator" },
     reporter: f.reporter === null ? null : { displayName: f.reporter ?? "Ann" },
-    parent: f.parent ? { key: f.parent } : undefined,
+    parent: f.parent
+      ? { key: f.parent }
+      : f.epic
+        ? { key: f.epic.key, fields: { summary: f.epic.summary ?? `Epic ${f.epic.key}`, issuetype: { name: "Epic", hierarchyLevel: 1 } } }
+        : undefined,
     subtasks: (f.subtasks ?? []).map((key) => ({ key })),
     issuelinks: (f.blockedBy ?? []).map(({ key, category }) => ({
       type: { name: "Blocks" }, inwardIssue: { key, fields: { status: { statusCategory: { key: category } } } },

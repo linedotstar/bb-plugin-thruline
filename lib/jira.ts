@@ -171,7 +171,7 @@ interface Category {
   key?: string;
 }
 
-interface RawJira {
+export interface RawJira {
   key: string;
   fields: {
     summary?: string;
@@ -183,9 +183,12 @@ interface RawJira {
     updated?: string;
     creator?: { displayName?: string } | null;
     reporter?: { displayName?: string } | null;
-    parent?: { key?: string } | null;
+    parent?: {
+      key?: string;
+      fields?: { summary?: string; issuetype?: { hierarchyLevel?: number } };
+    } | null;
     subtasks?: Array<{ key: string; fields?: { summary?: string; status?: { statusCategory?: Category } } }>;
-    issuetype?: { name?: string; subtask?: boolean };
+    issuetype?: { name?: string; subtask?: boolean; hierarchyLevel?: number };
     issuelinks?: Array<{
       type?: { name?: string };
       inwardIssue?: { key: string; fields?: { status?: { statusCategory?: Category } } };
@@ -228,6 +231,14 @@ function waitsOnOf(raw: RawJira): string[] {
     link.type?.name === "Blocks" && link.inwardIssue && link.inwardIssue.fields?.status?.statusCategory?.key !== "done"
       ? [link.inwardIssue.key]
       : []);
+}
+
+/** The epic an issue sits under: its `parent` when that is at hierarchy level 1. A sub-task's parent is not one. */
+export function epicOf(raw: RawJira): { key: string; title: string } | null {
+  const parent = raw.fields.parent;
+  if (!parent?.key || raw.fields.issuetype?.subtask) return null;
+  if (parent.fields?.issuetype?.hierarchyLevel !== 1) return null;
+  return { key: parent.key, title: parent.fields.summary?.trim() || parent.key };
 }
 
 function toSubIssue(site: string, raw: RawJira): SubIssue {
