@@ -160,9 +160,34 @@ describe("reading issues", () => {
     await expect(tracker.view("me/app", "PROJ-99")).rejects.toThrow("PROJ-99 was not found");
   });
 
-  it("has no projects", async () => {
+  it("has no projects when there are no issues", async () => {
     const { tracker } = setup([]);
     expect(await tracker.projects("me/app", 10)).toEqual({ byIssue: {}, error: null });
+  });
+
+  it("puts an issue under its epic as a one-element chain, whether or not the epic is on the board", async () => {
+    const { tracker } = setup([
+      { key: "PROJ-1", epic: { key: "PROJ-90", summary: "Checkout" } },
+      { key: "PROJ-2", epic: { key: "PROJ-91", summary: "Search" }, labels: ["thruline:ready"] },
+      { key: "PROJ-3" },
+    ]);
+    expect(await tracker.projects("me/app", 10)).toEqual({
+      byIssue: {
+        "PROJ-1": [[{ id: "PROJ-90", title: "Checkout", kind: "jira-epic" }]],
+        "PROJ-2": [[{ id: "PROJ-91", title: "Search", kind: "jira-epic" }]],
+      },
+      error: null,
+    });
+  });
+
+  it("leaves a sub-task of an epic's child, and a closed issue, with no chain", async () => {
+    const { tracker } = setup([
+      { key: "PROJ-1", epic: { key: "PROJ-90", summary: "Checkout" }, subtasks: ["PROJ-2"] },
+      { key: "PROJ-2", parent: "PROJ-1" },
+      { key: "PROJ-4", epic: { key: "PROJ-90", summary: "Checkout" }, category: "done" },
+    ]);
+    const { byIssue } = await tracker.projects("me/app", 10);
+    expect(Object.keys(byIssue)).toEqual(["PROJ-1"]);
   });
 });
 

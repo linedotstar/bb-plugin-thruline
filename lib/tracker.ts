@@ -520,7 +520,11 @@ export function createTrackers(
     },
     view: (repo, id) => of(id).view(repo, id),
     body: (repo, id) => of(id).body(repo, id),
-    projects: (repo, limit) => trackers.github.projects(repo, limit),
+    projects: async (repo, limit) => {
+      const [github, jira] = await Promise.all([trackers.github.projects(repo, limit), trackers.jira.projects(repo, limit)]);
+      // GitHub numbers and Jira keys never collide, and Jira failing leaves GitHub's projects as they were.
+      return { byIssue: { ...github.byIssue, ...jira.byIssue }, error: github.error };
+    },
     refresh(repo) {
       trackers.github.refresh(repo);
       trackers.jira.refresh(repo);

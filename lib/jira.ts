@@ -6,7 +6,7 @@ import { adfHash, adfToMarkdown, markdownToAdf } from "./adf";
 import type { Reads } from "./gh";
 import {
   ASIDE_LABEL, isOnBoard, isSizeLabel, LABEL_PREFIX, seedOf, sizeLabel, sizeOf, stageLabel, withClarification,
-  type Blocked, type CloseReason, type Clarification, type HistoryEvent, type TrackedIssue, type SubIssue, type Tracker,
+  type Blocked, type CloseReason, type Clarification, type HistoryEvent, type IssueProjects, type TrackedIssue, type SubIssue, type Tracker,
 } from "./tracker";
 import type { OpenStage, Size } from "./board";
 
@@ -171,7 +171,7 @@ interface Category {
   key?: string;
 }
 
-interface RawJira {
+export interface RawJira {
   key: string;
   fields: {
     summary?: string;
@@ -183,9 +183,12 @@ interface RawJira {
     updated?: string;
     creator?: { displayName?: string } | null;
     reporter?: { displayName?: string } | null;
-    parent?: { key?: string } | null;
+    parent?: {
+      key?: string;
+      fields?: { summary?: string; issuetype?: { hierarchyLevel?: number } };
+    } | null;
     subtasks?: Array<{ key: string; fields?: { summary?: string; status?: { statusCategory?: Category } } }>;
-    issuetype?: { name?: string; subtask?: boolean };
+    issuetype?: { name?: string; subtask?: boolean; hierarchyLevel?: number };
     issuelinks?: Array<{
       type?: { name?: string };
       inwardIssue?: { key: string; fields?: { status?: { statusCategory?: Category } } };
@@ -228,6 +231,14 @@ function waitsOnOf(raw: RawJira): string[] {
     link.type?.name === "Blocks" && link.inwardIssue && link.inwardIssue.fields?.status?.statusCategory?.key !== "done"
       ? [link.inwardIssue.key]
       : []);
+}
+
+/** The epic an issue sits under: its `parent` when that is at hierarchy level 1. A sub-task's parent is not one. */
+export function epicOf(raw: RawJira): { key: string; title: string } | null {
+  const parent = raw.fields.parent;
+  if (!parent?.key || raw.fields.issuetype?.subtask) return null;
+  if (parent.fields?.issuetype?.hierarchyLevel !== 1) return null;
+  return { key: parent.key, title: parent.fields.summary?.trim() || parent.key };
 }
 
 function toSubIssue(site: string, raw: RawJira): SubIssue {
@@ -429,6 +440,20 @@ export function jiraTracker(
   /** Reads the site's issues as far as `limit` of the state needs, and gives the issues in the cache. */
   async function issuesOf(state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
     const site = (lastSite = await client.site());
+    const raws = await rawsOf(state, limit);
+    const lookup = (key: string) => raws.get(key);
+    const issues = [...raws.values()]
+      .filter((raw) => isDone(raw) === (state === "closed"))
+      .map((raw) => toIssue(site, raw, lookup));
+    const byTime = state === "open"
+      ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
+      : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
+    issues.sort(byTime);
+    return issues;
+  }
+
+  /** Reads as far as `limit` of the state needs, and gives the raw issues in the cache. */
+  async function rawsOf(state: "open" | "closed", limit: number): Promise<Map<string, RawJira>> {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (cache) cache.wanted[state] = Math.max(cache.wanted[state], limit);
       else {
@@ -442,16 +467,7 @@ export function jiraTracker(
       await reads.cached("jira:read", () => read());
       if (cache!.limits[state] >= limit) break;
     }
-    const { raws } = cache!;
-    const lookup = (key: string) => raws.get(key);
-    const issues = [...raws.values()]
-      .filter((raw) => isDone(raw) === (state === "closed"))
-      .map((raw) => toIssue(site, raw, lookup));
-    const byTime = state === "open"
-      ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
-      : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
-    issues.sort(byTime);
-    return issues;
+    return cache!.raws;
   }
 
   /** The issues of one repository: those given to it. Tracked issues take their places first; the newest of the others fill what is left. */
@@ -790,6 +806,21 @@ export function jiraTracker(
     await written(repo, id);
   }
 
+  /** The epic each open issue of the repository sits under, as a one-element chain. Jira projects are not groups. */
+  async function projects(repo: string, limit: number): Promise<IssueProjects> {
+    try {
+      const byIssue: IssueProjects["byIssue"] = {};
+      for (const raw of (await rawsOf("open", limit)).values()) {
+        const epic = isDone(raw) || !placedIn(repo, raw.key) ? null : epicOf(raw);
+        if (epic) byIssue[raw.key] = [[{ id: epic.key, title: epic.title, kind: "jira-epic" }]];
+      }
+      return { byIssue, error: null };
+    } catch {
+      // Reading the issues has failed on its own account, and the list says so; there are no epics to add.
+      return { byIssue: {}, error: null };
+    }
+  }
+
   // `blocked` is synchronous, so it uses the site seen by the last read.
   let lastSite: string | null = null;
 
@@ -805,7 +836,7 @@ export function jiraTracker(
 
   return {
     history, list, view, body, refresh: () => { cache = null; },
-    projects: async () => ({ byIssue: {}, error: null }),
+    projects,
     create, setStage, setAside, setSize, comment, clarify, close,
     blocked, createSubtask, unplaced, comments, summary, setBody,
   };
