@@ -26,8 +26,8 @@ an issue filed with `gh issue create` lands in the Inbox, where `attach` or **At
 
 ## The list
 
-There is one list, for all your work: the repositories of every bb project in one Queue, with no project
-dropdown or filter. A row shows its id, title, flow and action, and not its repository (two issues of
+There is one list, for all your work: the repositories of every bb project in one Queue, with no bb project
+dropdown and no repository filter (the GitHub project grouping and filter below remain). A row shows its id, title, flow and action, and not its repository (two issues of
 different repositories with the same number are told apart by their titles). Each issue still belongs to
 one repository, and its threads, branch and worktree go there. An issue that is a sub-issue shows only
 under its parent.
@@ -204,7 +204,7 @@ When an issue in the Queue is in a GitHub project, the Queue is grouped by proje
 "No project" last. A group's heading counts its issues, those waiting on you and those blocked, and
 collapses it. An issue in several projects is in each of their groups, marked "also in <project>"; the
 Queue's own counts take it once. Subtasks stay under their issue. Priority is one order for the whole Queue: dragging and the arrows move an issue within its group. **GitHub project** shows one project,
-or the issues in none (across all your repositories). Untick **Group** for one list.
+or the issues in none, across all your repositories. Untick **Group** for one list.
 Both choices are remembered. Closed projects are not shown, and Inbox and Done are not grouped.
 
 Reading projects needs the `read:project` scope:

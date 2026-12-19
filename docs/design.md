@@ -22,7 +22,7 @@ Changes you ask for in Your review send the row back to Building.
 
 Each row shows what is happening, such as building, agent review or waiting. A separate "needs you" flag appears only for design approval, a blocker or your final review.
 
-The page is one global Queue for all your work: rows in priority order, each with a flow graph and its action, then the Inbox and Done. There is no project dropdown or filter. Issues come from account-level sources (GitHub issues assigned to you, Jira issues assigned to you), set in Sources.
+The page is one global Queue for all your work: rows in priority order, each with a flow graph and its action, then the Inbox and Done. There is no bb project dropdown and no repository filter; the GitHub project grouping and filter remain. Issues come from account-level sources (GitHub issues assigned to you, Jira issues assigned to you), set in Sources.
 
 ## Threads, state and auto mode
 
