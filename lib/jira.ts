@@ -6,7 +6,7 @@ import { adfHash, adfToMarkdown, markdownToAdf } from "./adf";
 import type { Reads } from "./gh";
 import {
   ASIDE_LABEL, isOnBoard, isSizeLabel, LABEL_PREFIX, seedOf, sizeLabel, sizeOf, stageLabel, withClarification,
-  type Blocked, type CloseReason, type Clarification, type HistoryEvent, type TrackedIssue, type SubIssue, type Tracker,
+  type Blocked, type CloseReason, type Clarification, type HistoryEvent, type IssueProjects, type TrackedIssue, type SubIssue, type Tracker,
 } from "./tracker";
 import type { OpenStage, Size } from "./board";
 
@@ -440,6 +440,20 @@ export function jiraTracker(
   /** Reads the site's issues as far as `limit` of the state needs, and gives the issues in the cache. */
   async function issuesOf(state: "open" | "closed", limit: number): Promise<TrackedIssue[]> {
     const site = (lastSite = await client.site());
+    const raws = await rawsOf(state, limit);
+    const lookup = (key: string) => raws.get(key);
+    const issues = [...raws.values()]
+      .filter((raw) => isDone(raw) === (state === "closed"))
+      .map((raw) => toIssue(site, raw, lookup));
+    const byTime = state === "open"
+      ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
+      : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
+    issues.sort(byTime);
+    return issues;
+  }
+
+  /** Reads as far as `limit` of the state needs, and gives the raw issues in the cache. */
+  async function rawsOf(state: "open" | "closed", limit: number): Promise<Map<string, RawJira>> {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (cache) cache.wanted[state] = Math.max(cache.wanted[state], limit);
       else {
@@ -453,16 +467,7 @@ export function jiraTracker(
       await reads.cached("jira:read", () => read());
       if (cache!.limits[state] >= limit) break;
     }
-    const { raws } = cache!;
-    const lookup = (key: string) => raws.get(key);
-    const issues = [...raws.values()]
-      .filter((raw) => isDone(raw) === (state === "closed"))
-      .map((raw) => toIssue(site, raw, lookup));
-    const byTime = state === "open"
-      ? (a: TrackedIssue, b: TrackedIssue) => b.createdAt.localeCompare(a.createdAt) || keyNumber(b.id) - keyNumber(a.id)
-      : (a: TrackedIssue, b: TrackedIssue) => (b.closedAt ?? "").localeCompare(a.closedAt ?? "") || keyNumber(b.id) - keyNumber(a.id);
-    issues.sort(byTime);
-    return issues;
+    return cache!.raws;
   }
 
   /** The issues of one repository: those given to it. Tracked issues take their places first; the newest of the others fill what is left. */
@@ -801,6 +806,21 @@ export function jiraTracker(
     await written(repo, id);
   }
 
+  /** The epic each open issue of the repository sits under, as a one-element chain. Jira projects are not groups. */
+  async function projects(repo: string, limit: number): Promise<IssueProjects> {
+    try {
+      const byIssue: IssueProjects["byIssue"] = {};
+      for (const raw of (await rawsOf("open", limit)).values()) {
+        const epic = isDone(raw) || !placedIn(repo, raw.key) ? null : epicOf(raw);
+        if (epic) byIssue[raw.key] = [[{ id: epic.key, title: epic.title, kind: "jira-epic" }]];
+      }
+      return { byIssue, error: null };
+    } catch {
+      // Reading the issues has failed on its own account, and the list says so; there are no epics to add.
+      return { byIssue: {}, error: null };
+    }
+  }
+
   // `blocked` is synchronous, so it uses the site seen by the last read.
   let lastSite: string | null = null;
 
@@ -816,7 +836,7 @@ export function jiraTracker(
 
   return {
     history, list, view, body, refresh: () => { cache = null; },
-    projects: async () => ({ byIssue: {}, error: null }),
+    projects,
     create, setStage, setAside, setSize, comment, clarify, close,
     blocked, createSubtask, unplaced, comments, summary, setBody,
   };
