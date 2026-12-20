@@ -12,7 +12,7 @@ import {
 import type { PullRequest } from "./lib/codehost";
 import type { IssueCost } from "./lib/cost";
 import {
-  NO_PARENT, age, costChip, groupPaths, needsYou, nestedGroups, otherPlaces, progress, rowKey, rowOf, rowStatus, subtaskStatus,
+  NO_PARENT, age, hasOwnId, costChip, groupPaths, needsYou, nestedGroups, otherPlaces, progress, rowKey, rowOf, rowStatus, subtaskStatus,
   type GroupNode, type IssueRow, type Need, type Parented, type Subtask,
 } from "./lib/list";
 import {
@@ -469,11 +469,13 @@ function CostChip({ cost }: { cost: IssueCost }) {
 }
 
 // `flow` is the graph, which a Done row shows only once expanded.
-function SubtaskItem({ subtask, done, flow, size }: { subtask: Subtask; done: boolean; flow: ReactNode; size: ReactNode }) {
+function SubtaskItem({ subtask, labelled, done, flow, size }: { subtask: Subtask; labelled: boolean; done: boolean; flow: ReactNode; size: ReactNode }) {
   return (
     <li data-issue={subtask.url} className={`space-y-2 border-l border-border pl-3 ${hotClass}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-0 flex-1 basis-48 font-medium">{subtask.name}</span>
+        <span className="min-w-0 flex-1 basis-48 font-medium">
+          {labelled ? <IssueTitle url={subtask.url} id={subtask.id} title={subtask.name} draggable={false} /> : subtask.name}
+        </span>
         {subtask.blocked ? <BlockedBadge blocked={subtask.blocked} /> : null}
         {size}
         {done ? (
@@ -657,6 +659,7 @@ function IssueItem({
             <SubtaskItem
               key={subtask.id}
               subtask={subtask}
+              labelled={hasOwnId(row, subtask)}
               done={done}
               size={sizeOf(subtask.id)}
               flow={flowing ? flow(subtask.id, subtaskSteps(row, subtask)) : null}
