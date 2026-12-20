@@ -112,13 +112,13 @@ export function readSort(store: Store, fallback: Sort): Sort {
 
 export const writeSort = (store: Store, sort: Sort) => write(store, SORT_KEY, sort);
 
-/** Forgets every saved board and costs, for when something saved turns out unusable. */
+/** Forgets every saved board, costs and fold choice, for when something saved turns out unusable. */
 export function clearCaches(store: Pick<Storage, "length" | "key" | "removeItem">): void {
   try {
     const keys: string[] = [];
     for (let i = 0; i < store.length; i++) {
       const key = store.key(i);
-      if (key?.startsWith("thruline:board:") || key?.startsWith("thruline:costs:")) keys.push(key);
+      if (key?.startsWith("thruline:board:") || key?.startsWith("thruline:costs:") || key?.startsWith("thruline:folded:")) keys.push(key);
     }
     for (const key of keys) store.removeItem(key);
   } catch {

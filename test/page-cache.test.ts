@@ -160,7 +160,7 @@ describe("folded rows", () => {
 });
 
 describe("clearing", () => {
-  it("forgets boards and costs and keeps page state", () => {
+  it("forgets boards, costs and folds and keeps other page state", () => {
     const store = memory();
     writeBoard(store, "p1", { a: 1 }, 1);
     writeCosts(store, "p1", { a: 1 }, 1);
@@ -173,6 +173,6 @@ describe("clearing", () => {
       removeItem: store.removeItem,
     });
     expect(keys.length).toBe(4);
-    expect([...store.data.keys()]).toEqual(["thruline:collapsed:p1", "thruline:folded:p1"]);
+    expect([...store.data.keys()]).toEqual(["thruline:collapsed:p1"]);
   });
 });
