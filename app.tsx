@@ -474,7 +474,7 @@ function SubtaskItem({ subtask, labelled, done, flow, size }: { subtask: Subtask
     <li data-issue={subtask.url} className={`space-y-2 border-l border-border pl-3 ${hotClass}`}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="min-w-0 flex-1 basis-48 font-medium">
-          {labelled ? <IssueTitle url={subtask.url} id={subtask.id} title={subtask.name} draggable={false} /> : subtask.name}
+          {labelled ? <IssueTitle url={subtask.url ?? ""} id={subtask.id} title={subtask.name} draggable={false} /> : subtask.name}
         </span>
         {subtask.blocked ? <BlockedBadge blocked={subtask.blocked} /> : null}
         {size}
