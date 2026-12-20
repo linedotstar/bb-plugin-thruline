@@ -825,7 +825,7 @@ describe("sources", () => {
     expect(after.issues.map((found: { id: string; repo: string }) => [found.repo, found.id])).toEqual([["me/app", "PROJ-7"]]);
   });
 
-  it("lists an assigned issue of a repository with no bb project, flagged, and keeps the others", async () => {
+  it("does not list an assigned issue of a repository with no bb project, and keeps the others", async () => {
     const orphan = (args: string[]) => args.some((arg) => arg.startsWith("query=") && arg.includes("search("));
     const { bb, harness } = createFakePluginHost({
       pluginId: "thruline",
@@ -840,12 +840,13 @@ describe("sources", () => {
     }, () => {})(bb);
     const board = await harness.behavior.callRpc("board", {}) as any;
     expect(board.cards.map((card: { id: string }) => card.id)).toEqual(["1"]);
-    expect(board.noProject).toMatchObject([{ repo: "acme/billing", id: "41", title: "Rounding bug" }]);
+    expect(board).not.toHaveProperty("noProject");
+    expect(JSON.stringify(board)).not.toContain("Rounding bug");
     await expect(harness.behavior.callRpc("dismissIssue", { repo: "acme/billing", id: "41" }))
       .rejects.toThrow("No bb project for acme/billing. Add one, then Refresh.");
   });
 
-  it("lists assigned issues even when no bb project has a repository", async () => {
+  it("lists no issue when no bb project has a repository", async () => {
     const { harness } = (() => {
       const { bb, harness } = createFakePluginHost({
         pluginId: "thruline",
@@ -857,7 +858,7 @@ describe("sources", () => {
     })();
     const board = await harness.behavior.callRpc("board", {}) as any;
     expect(board.cards).toEqual([]);
-    expect(board.noProject).toMatchObject([{ repo: "me/app", id: "1" }]);
+    expect(board).not.toHaveProperty("noProject");
   });
 
   it("shows nothing of a source that is turned off", async () => {

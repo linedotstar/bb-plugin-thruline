@@ -88,7 +88,6 @@ type Board = {
   recent: ThreadRef[];
   // Absent from a board saved before sources were account-level.
   needsRepo?: Array<{ id: string; title: string; url: string; author: string; createdAt: string }>;
-  noProject?: Array<{ repo: string; id: string; title: string; url: string; author: string; createdAt: string }>;
   sourceErrors?: Array<{ source: "github" | "jira"; error: string }>;
 };
 
@@ -269,26 +268,6 @@ function ChooseRepoCard({ issue, projects, act }: {
           ))}
         </select>
       </label>
-    </li>
-  );
-}
-
-// An assigned issue in a repository with no bb project: listed, and not buildable until there is one.
-function NoProjectCard({ issue, refetch }: { issue: NonNullable<Board["noProject"]>[number]; refetch: (refresh?: boolean) => void }) {
-  return (
-    <li className={cardClass}>
-      <p className="line-clamp-2 font-medium">
-        <IssueTitle url={issue.url} id={`${issue.repo}#${issue.id}`} title={issue.title} />
-      </p>
-      <p className="text-xs text-destructive">No bb project for {issue.repo}</p>
-      <p className="text-xs text-muted-foreground">
-        Add a bb project for it (<code>gh repo clone {issue.repo}</code>, then add the folder as a project), then Refresh.
-      </p>
-      <div>
-        <Button size="sm" variant="outline" onClick={() => refetch(true)}>
-          Refresh
-        </Button>
-      </div>
     </li>
   );
 }
@@ -967,9 +946,6 @@ function ListPage() {
   // The Inbox cards of issues, in the order they are listed. A card that is not placed has no parent.
   const cardsOfInbox = board ? [
     ...board.aside.map((issue) => ({ key: rowKey(issue), ancestry: issue.ancestry, card: <AsideCard issue={issue} act={act} /> })),
-    ...(board.noProject ?? []).map((issue) => ({
-      key: `${issue.repo}#${issue.id}`, ancestry: [], card: <NoProjectCard issue={issue} refetch={refetch} />,
-    })),
     ...(board.needsRepo ?? []).map((issue) => ({
       key: issue.id, ancestry: [], card: <ChooseRepoCard issue={issue} projects={projects ?? []} act={act} />,
     })),
@@ -1106,7 +1082,7 @@ function ListPage() {
           {board.projectsError}
         </p>
       ) : null}
-      {projects?.length === 0 && !board?.noProject?.length ? (
+      {projects?.length === 0 ? (
         <p className="mt-4 text-sm text-muted-foreground">Add a project with a GitHub remote to use Thruline.</p>
       ) : !board ? (
         error ? null : <p className="mt-4 text-sm text-muted-foreground">Loading…</p>
