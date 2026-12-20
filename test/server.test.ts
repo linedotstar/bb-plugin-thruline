@@ -407,6 +407,21 @@ describe("GitHub projects", () => {
     expect(listed(cards, NO_PARENT)).toEqual([["No parent", ["2"]]]);
   });
 
+  it("places the issues of the Inbox, and the closed ones of Done, by their projects", async () => {
+    const { board } = await setup([
+      inProjects(1, reporting),
+      { ...open(2, ["thruline:aside"]), projects: [accounts] },
+      { ...open(3), projects: [reporting] },
+      open(4),
+    ]);
+    const { aside, issues } = await board();
+    expect(aside).toMatchObject([{ id: "2", ancestry: [[{ id: accounts.id, title: "Accounts", kind: "github-project" }]] }]);
+    expect(issues.map((issue: { id: string; ancestry: unknown[] }) => [issue.id, issue.ancestry.length])).toEqual([["3", 1], ["4", 0]]);
+    expect(nestedGroups(issues).map((group) => [group.title, group.rows.map((row) => row.id)])).toEqual([
+      ["Reporting", ["3"]], ["No parent", ["4"]],
+    ]);
+  });
+
   it("reads every page of an issue's projects", async () => {
     const many = Array.from({ length: 125 }, (_, i) => ({ id: `PVT_${i}`, title: `Project ${i}` }));
     const { board, gh } = await setup([inProjects(1, ...many)]);

@@ -2223,7 +2223,7 @@ describe("importing an issue written outside Thruline", () => {
     expect(await listed(w)).toEqual([
       {
         id: "1", title: "Crash on start", url: "https://github.com/me/app/issues/1",
-        author: "someone", createdAt: "2026-02-03T04:05:06Z", repo: "me/app", projectId: "proj_1",
+        author: "someone", createdAt: "2026-02-03T04:05:06Z", repo: "me/app", projectId: "proj_1", ancestry: [],
       },
       expect.objectContaining({ id: "2", author: "ghost" }),
     ]);

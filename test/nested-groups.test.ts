@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { NO_PARENT, groupPaths, nestedGroups, otherPlaces, rowOf } from "../lib/list";
+import { type GroupNode, type IssueRow, NO_PARENT, groupPaths, nestedGroups, otherPlaces, rowOf } from "../lib/list";
 import type { Ancestor } from "../lib/tracker";
 
 const gh = (id: string, title = id): Ancestor => ({ id, title, kind: "github-project" });
 const epic = (id: string, title = id): Ancestor => ({ id, title, kind: "jira-epic" });
 const row = (id: string, ...ancestry: Ancestor[][]) =>
   rowOf({ id, title: id, url: "", stage: "talking", approved: false, waiting: null, threads: [], pr: null, handled: false, reviewPassed: false, blocker: null, ancestry });
-const shape = (nodes: ReturnType<typeof nestedGroups>): unknown[] =>
+const shape = (nodes: Array<GroupNode<IssueRow>>): unknown[] =>
   nodes.map((node) => [node.id, node.rows.map((r) => r.id), node.own.map((r) => r.id), shape(node.children)]);
 
 describe("nestedGroups", () => {

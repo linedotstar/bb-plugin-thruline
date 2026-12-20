@@ -200,12 +200,18 @@ GitHub when the tab loads them (**Reread** reads them again). It stays available
 
 ## GitHub projects
 
-When an issue in the Queue is in a GitHub project, the Queue is grouped by project, in name order, with
-"No parent" last. A group's heading counts its issues, those waiting on you and those blocked, and
-collapses it. An issue in several projects is in each of their groups, marked "also in <project>"; the
-Queue's own counts take it once. Subtasks stay under their issue. Priority is one order for the whole Queue: dragging and the arrows move an issue within its group. **GitHub project** shows one project,
-or the issues in none, across all your repositories. Untick **Group** for one list.
-Both choices are remembered. Closed projects are not shown, and Inbox and Done are not grouped.
+When an issue is in a GitHub project, the page groups it by project, in name order, with "No parent" last.
+Groups nest to any depth when a tracker gives an issue more than one level of parents. The Queue, the
+Inbox (its set-aside, importable, no-project and needs-repo issues) and Done are each grouped, and each
+remembers which of its groups are collapsed. Threads in the Inbox that have no issue yet are listed above
+its groups. A group's heading counts its issues, those waiting on you and those blocked, and collapses it;
+a collapsed group keeps its rows, and its counts take in the groups inside it. An issue in several projects
+is in each of their groups, marked "also in <project>" in the Queue; the Queue's own counts take it once.
+Subtasks stay under their issue. Priority is one order for the whole Queue: dragging and the arrows move an
+issue within its group. **GitHub project** shows one project, or the issues in none, across all your
+repositories, in every section. Untick **Group** for plain lists.
+Both choices are remembered. Closed projects are not shown. Projects are read for open issues only, so a
+Done issue is under "No parent".
 
 Reading projects needs the `read:project` scope:
 
@@ -213,7 +219,7 @@ Reading projects needs the `read:project` scope:
 gh auth refresh -s read:project
 ```
 
-Without it, or when the read fails, the Queue is not grouped and the page says why. Projects are read
+Without it, or when the read fails, the page is not grouped and says why. Projects are read
 with GraphQL every five minutes at most, so a change on GitHub can take that long; **Refresh** reads
 them at once.
 
