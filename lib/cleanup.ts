@@ -32,6 +32,8 @@ interface CleanupRow {
   asked: number;
   /** Branches that stay for good, as a JSON list. */
   kept: string;
+  /** The stage the item was in when it was moved to done for a close outside Thruline. */
+  reopen_stage: string | null;
 }
 
 /** A thread that was archived, or found archived, when its issue was cleaned up. */
@@ -68,6 +70,8 @@ interface CleanupDeps {
   changed(): void;
   /** Sets the item of an issue closed outside Thruline to done. Nothing is written to the tracker. */
   markDone(repo: string, id: string): void;
+  /** Puts the item back in `stage` when it is still done, as after a reopening. */
+  restoreStage(repo: string, id: string, stage: string): boolean;
   runGh: RunGh;
   runGit: RunGit;
 }
@@ -79,7 +83,7 @@ const UNKNOWN_COMMIT = /HTTP (404|410|422)/;
 export const busy = (thread: Thread) =>
   thread.status === "pending" || ["working", "waiting"].includes(threadState(thread));
 
-export function createCleanup({ bb, db, trackerFor, current, serial, changed, markDone, runGh, runGit }: CleanupDeps) {
+export function createCleanup({ bb, db, trackerFor, current, serial, changed, markDone, restoreStage, runGh, runGit }: CleanupDeps) {
   const recordOf = (repo: string, issue: string) =>
     db.prepare("SELECT * FROM cleanups WHERE repo = ? AND issue = ?").get(repo, issue) as CleanupRow | undefined;
   const forget = (repo: string, issue: string) =>
@@ -394,13 +398,17 @@ export function createCleanup({ bb, db, trackerFor, current, serial, changed, ma
     if (!listedOpen && finished && snapshot.open.length < OPEN_LIMIT) return;
     const issue = await trackerFor(repo).view(repo, id);
     if (issue.open) {
+      // Closed outside Thruline and moved to done by the check: back to the stage it was in.
+      if (record?.reopen_stage && restoreStage(repo, id, record.reopen_stage)) changed();
       forget(repo, id);
       return;
     }
     if (issue.parent !== null) return issue.parent;
     // Closed outside Thruline as completed: the stage moves to done, as `owned.close()` would
     // have. Aside and abandoned items show no stage, and a local item is set done when closed.
-    if (issue.closeReason === "completed" && issue.stage !== null && issue.stage !== "done" && !isLocal(repo, id)) {
+    const prior = issue.closeReason === "completed" && issue.stage !== null && issue.stage !== "done" && !isLocal(repo, id)
+      ? issue.stage : null;
+    if (prior) {
       markDone(repo, id);
       changed();
     }
@@ -411,6 +419,9 @@ export function createCleanup({ bb, db, trackerFor, current, serial, changed, ma
         "INSERT INTO cleanups (repo, issue, seen_at, threads_done_at, branches_done_at) VALUES (?, ?, ?, ?, ?)",
       ).run(repo, id, Date.now(), nothing, nothing);
       record = recordOf(repo, id)!;
+    }
+    if (prior) {
+      db.prepare("UPDATE cleanups SET reopen_stage = ? WHERE repo = ? AND issue = ?").run(prior, repo, id);
     }
     if (!record.asked && Date.now() - record.seen_at < CLEANUP_DELAY_MS) return;
     if (record.threads_done_at !== null && record.branches_done_at !== null) return;

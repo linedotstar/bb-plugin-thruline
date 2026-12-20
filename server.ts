@@ -575,6 +575,8 @@ export function createThruline(
       // Account-level sources, and a tracker that follows from an issue's id and not from its repository.
       ...SOURCE_CONFIG_MIGRATIONS,
       ...SOURCE_BY_ID_MIGRATIONS,
+      // The stage an issue closed outside Thruline was in, for a reopening to restore (lib/cleanup.ts).
+      `ALTER TABLE cleanups ADD COLUMN reopen_stage TEXT`,
     ]);
     // Thruline owns the stage of every issue; the trackers only mirror it.
     const items = createLineItems(db);
@@ -895,6 +897,13 @@ export function createThruline(
         const item = items.byRef({ repo, id });
         if (item) items.setStage(item.id, "done");
         store.outdate(repo);
+      },
+      restoreStage: (repo, id, stage) => {
+        const item = items.byRef({ repo, id });
+        if (!item || item.stage !== "done" || item.aside || item.abandoned) return false;
+        items.setStage(item.id, stage as NonNullable<typeof item.stage>);
+        store.outdate(repo);
+        return true;
       },
     });
     // One check at a time. A change seen while one runs starts another after it.

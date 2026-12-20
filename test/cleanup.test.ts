@@ -605,6 +605,10 @@ describe("Done rows", () => {
     expect(await w.card()).toMatchObject({ id: "1", stage: "done", drifted: false, notPlanned: false });
     // The tracker is already closed, so nothing is written to it.
     expect(w.github.closedIssues).toEqual([]);
+    // Reopened, it goes back to the stage it was in.
+    w.reopen();
+    await w.check();
+    expect(await w.card()).toMatchObject({ id: "1", stage: "building", drifted: false });
   });
 
   it("leaves an issue closed as not planned outside Thruline in its stage", async () => {
