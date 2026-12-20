@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  MAX_ENTRY, clearCaches, readBoard, readCollapsed, readCosts, readRange, readScroll, readSort,
-  writeBoard, writeCollapsed, writeCosts, writeRange, writeScroll, writeSort, type Store,
+  MAX_ENTRY, clearCaches, pruneFolded, readBoard, readCollapsed, readCosts, readFolded, readRange, readScroll, readSort,
+  writeBoard, writeCollapsed, writeCosts, writeFolded, writeRange, writeScroll, writeSort, type Store,
 } from "../lib/page-cache";
 
 const any = () => true;
@@ -121,19 +121,58 @@ describe("page state", () => {
   });
 });
 
+describe("folded rows", () => {
+  it("keeps choices per project and ignores junk", () => {
+    const store = memory();
+    writeFolded(store, "p1", new Map([["a#1", true], ["a#2", false]]));
+    expect([...readFolded(store, "p1")]).toEqual([["a#1", true], ["a#2", false]]);
+    expect(readFolded(store, "p2").size).toBe(0);
+    store.setItem("thruline:folded:p1", JSON.stringify({ "a#1": true, "a#2": "yes", "a#3": null }));
+    expect([...readFolded(store, "p1")]).toEqual([["a#1", true]]);
+    for (const bad of ["[true]", "3", "null", "not json"]) {
+      store.setItem("thruline:folded:p1", bad);
+      expect(readFolded(store, "p1").size).toBe(0);
+    }
+  });
+
+  it("drops an entry over the size cap", () => {
+    const store = memory();
+    writeFolded(store, "p1", new Map([["a#1", true]]));
+    writeFolded(store, "p1", new Map([["x".repeat(MAX_ENTRY), true]]));
+    expect(store.data.has("thruline:folded:p1")).toBe(false);
+  });
+
+  it("survives a store that throws", () => {
+    const broken: Store = {
+      getItem: () => { throw new Error("denied"); },
+      setItem: () => { throw new Error("quota"); },
+      removeItem: () => { throw new Error("denied"); },
+    };
+    expect(() => writeFolded(broken, "p1", new Map([["a#1", true]]))).not.toThrow();
+    expect(readFolded(broken, "p1").size).toBe(0);
+  });
+
+  it("prunes rows that no longer exist", () => {
+    const folded = new Map([["a#1", true], ["a#2", false], ["a#3", true]]);
+    expect([...pruneFolded(folded, ["a#2", "a#9"])]).toEqual([["a#2", false]]);
+    expect(pruneFolded(folded, ["a#1", "a#2", "a#3", "a#4"])).toBe(folded);
+  });
+});
+
 describe("clearing", () => {
-  it("forgets boards and costs and keeps page state", () => {
+  it("forgets boards, costs and folds and keeps other page state", () => {
     const store = memory();
     writeBoard(store, "p1", { a: 1 }, 1);
     writeCosts(store, "p1", { a: 1 }, 1);
     writeCollapsed(store, "p1", new Set(["x"]));
+    writeFolded(store, "p1", new Map([["a#1", true]]));
     const keys = [...store.data.keys()];
     clearCaches({
       get length() { return store.data.size; },
       key: (i) => [...store.data.keys()][i] ?? null,
       removeItem: store.removeItem,
     });
-    expect(keys.length).toBe(3);
+    expect(keys.length).toBe(4);
     expect([...store.data.keys()]).toEqual(["thruline:collapsed:p1"]);
   });
 });
