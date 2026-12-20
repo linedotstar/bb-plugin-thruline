@@ -293,9 +293,9 @@ function NoProjectCard({ issue, refetch }: { issue: NonNullable<Board["noProject
   );
 }
 
-function Toggle({ open, onToggle, children }: { open: boolean; onToggle: () => void; children: ReactNode }) {
+function Toggle({ open, onToggle, fold, children }: { open: boolean; onToggle: () => void; fold?: boolean; children: ReactNode }) {
   return (
-    <button type="button" className="min-w-0 flex-1 basis-48 text-left font-medium" aria-expanded={open} onClick={onToggle}>
+    <button type="button" data-fold={fold || undefined} className="min-w-0 flex-1 basis-48 text-left font-medium" aria-expanded={open} onClick={onToggle}>
       <span aria-hidden className="mr-1 text-muted-foreground">
         {open ? "▾" : "▸"}
       </span>
@@ -608,7 +608,7 @@ function IssueItem({
     >
       <div className="flex flex-wrap items-center gap-2">
         {done ? (
-          <Toggle open={expanded} onToggle={() => (foldable ? onFold?.(expanded) : setOpen(!open))}>
+          <Toggle open={expanded} fold={foldable} onToggle={() => (foldable ? onFold?.(expanded) : setOpen(!open))}>
             <span className="text-muted-foreground">#{row.id}</span> {row.title}
           </Toggle>
         ) : (
