@@ -536,7 +536,8 @@ function IssueItem({
   // A row with sub-issues is folded by the user; any other Done row only opens for its graph.
   const foldable = split;
   const expanded = foldable ? (folded === undefined ? !done : !folded) : !done || open;
-  const flowing = !done || expanded;
+  // A folded row hides every graph; what waits on the user stays.
+  const flowing = expanded;
   // A Done row with one sub-issue lists it only once expanded, for its graph.
   const listed = !single || (expanded && split);
   const counted = progress(row);
@@ -656,7 +657,11 @@ function IssueItem({
         ) : null}
       </div>
       {row.note ? <p className="text-xs text-muted-foreground">{row.note}</p> : null}
-      {flowing ? flow(row.id, rowSteps(row)) : null}
+      {flowing ? (
+        flow(row.id, rowSteps(row))
+      ) : needs.some((need) => need.of === row.id) ? (
+        <Actions needs={needs.filter((need) => need.of === row.id)} steps={rowSteps(row)} row={row} projectId={projectId} repo={repo} act={act} />
+      ) : null}
       {listed ? (
         <ul data-subissues hidden={!expanded} className="space-y-2">
           {row.subtasks.map((subtask) => (
