@@ -7,6 +7,9 @@ import { OPEN_STAGES, SIZES, type OpenStage, type Size, type Stage } from "./boa
 import { sameRepo, trackerOfId, JIRA_ID, type TrackerKind } from "./dialect";
 import type { Reads, RunGh } from "./gh";
 
+/** How many of the newest closed issues the board lists in Done, and so how many have their projects read. */
+export const DONE_LIMIT = 30;
+
 export interface IssueData {
   id: string;
   title: string;
@@ -907,16 +910,13 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
     return byIssue;
   }
 
-  /** The closed issues Done lists. */
-  const CLOSED_PROJECTS_LIMIT = 30;
-
   const projectReads = new Map<string, { at: number; found: Promise<IssueProjects> }>();
 
   /** The projects of the newest open issues, and of the recently closed ones that Done lists. A failure is returned, not thrown: the list works without them. */
   function projects(repo: string, limit: number): Promise<IssueProjects> {
     const last = projectReads.get(repo);
     if (last && Date.now() - last.at < PROJECTS_REFRESH_MS) return last.found;
-    const found = Promise.all([readProjects(repo, limit, "OPEN"), readProjects(repo, CLOSED_PROJECTS_LIMIT, "CLOSED")]).then(
+    const found = Promise.all([readProjects(repo, limit, "OPEN"), readProjects(repo, DONE_LIMIT, "CLOSED")]).then(
       ([open, closed]) => ({ ...closed, ...open }),
     ).then(
       (byIssue) => ({ byIssue, error: null }),

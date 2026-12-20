@@ -429,6 +429,15 @@ describe("GitHub projects", () => {
     expect(listed(cards.filter((card: { stage: string }) => card.stage === "done"), reporting.id)).toEqual([["Reporting", ["2"]]]);
   });
 
+  it("reads the projects of every closed issue Done lists, down to the last", async () => {
+    // Newest first: #31 is the newest, and #2 the 30th. #1 is not listed.
+    const closed = Array.from({ length: 31 }, (_, i) => ({ ...inProjects(i + 1, reporting), state: "CLOSED" as const }));
+    const { board } = await setup(closed);
+    const done = (await board()).cards.filter((card: { stage: string }) => card.stage === "done");
+    expect(done).toHaveLength(30);
+    expect(done.every((card: { ancestry: unknown[] }) => card.ancestry.length === 1)).toBe(true);
+  });
+
   it("reads every page of an issue's projects", async () => {
     const many = Array.from({ length: 125 }, (_, i) => ({ id: `PVT_${i}`, title: `Project ${i}` }));
     const { board, gh } = await setup([inProjects(1, ...many)]);
