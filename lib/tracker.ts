@@ -874,7 +874,7 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
     return nodes;
   }
 
-  async function readProjects(repo: string, limit: number): Promise<IssueProjects["byIssue"]> {
+  async function readProjects(repo: string, limit: number, state: "OPEN" | "CLOSED"): Promise<IssueProjects["byIssue"]> {
     const byIssue: IssueProjects["byIssue"] = {};
     let cursor: string | null = null;
     let read = 0;
@@ -888,7 +888,7 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
       } = await query(
           repo,
           `query($owner: String!, $name: String!, $size: Int!, $cursor: String) { repository(owner: $owner, name: $name) {
-            issues(first: $size, after: $cursor, states: [OPEN], orderBy: { field: CREATED_AT, direction: DESC }) {
+            issues(first: $size, after: $cursor, states: [${state}], orderBy: { field: CREATED_AT, direction: DESC }) {
               pageInfo { hasNextPage endCursor }
               nodes { number ${projectItems(20)} }
             } } }`,
@@ -907,13 +907,18 @@ export function githubTracker(run: RunGh, reads: Reads, rest: boolean, scope?: G
     return byIssue;
   }
 
+  /** The closed issues Done lists. */
+  const CLOSED_PROJECTS_LIMIT = 30;
+
   const projectReads = new Map<string, { at: number; found: Promise<IssueProjects> }>();
 
-  /** The projects of the newest open issues. A failure is returned, not thrown: the list works without them. */
+  /** The projects of the newest open issues, and of the recently closed ones that Done lists. A failure is returned, not thrown: the list works without them. */
   function projects(repo: string, limit: number): Promise<IssueProjects> {
     const last = projectReads.get(repo);
     if (last && Date.now() - last.at < PROJECTS_REFRESH_MS) return last.found;
-    const found = readProjects(repo, limit).then(
+    const found = Promise.all([readProjects(repo, limit, "OPEN"), readProjects(repo, CLOSED_PROJECTS_LIMIT, "CLOSED")]).then(
+      ([open, closed]) => ({ ...closed, ...open }),
+    ).then(
       (byIssue) => ({ byIssue, error: null }),
       (error) => ({ byIssue: {}, error: projectsError(error) }),
     );

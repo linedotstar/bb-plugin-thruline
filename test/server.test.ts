@@ -422,12 +422,19 @@ describe("GitHub projects", () => {
     ]);
   });
 
+  it("groups a closed issue in Done by its projects too", async () => {
+    const { board } = await setup([inProjects(1, reporting), { ...inProjects(2, reporting), state: "CLOSED" }]);
+    const { cards } = await board();
+    expect(cards.find((card: { id: string }) => card.id === "2")).toMatchObject({ stage: "done", ancestry: [[{ id: reporting.id }]] });
+    expect(listed(cards.filter((card: { stage: string }) => card.stage === "done"), reporting.id)).toEqual([["Reporting", ["2"]]]);
+  });
+
   it("reads every page of an issue's projects", async () => {
     const many = Array.from({ length: 125 }, (_, i) => ({ id: `PVT_${i}`, title: `Project ${i}` }));
     const { board, gh } = await setup([inProjects(1, ...many)]);
     expect((await board()).cards[0].ancestry).toEqual(many.map((project) => [{ ...project, kind: "github-project" }]));
-    // The list, then 100 more, then the last 5.
-    expect(projectReads(gh.calls)).toBe(3);
+    // The list, then 100 more, then the last 5; and the closed list.
+    expect(projectReads(gh.calls)).toBe(4);
   });
 
   it("keeps projects with the same name apart", async () => {
@@ -450,9 +457,10 @@ describe("GitHub projects", () => {
     expect(listed((await board()).cards)).toEqual([["No parent", ["1"]]]);
     gh.issues[0]!.projects = [reporting];
     await poll();
-    expect(projectReads(gh.calls)).toBe(1);
-    expect(listed((await board(true)).cards)).toEqual([["Reporting", ["1"]]]);
+    // One read of the open issues and one of the closed.
     expect(projectReads(gh.calls)).toBe(2);
+    expect(listed((await board(true)).cards)).toEqual([["Reporting", ["1"]]]);
+    expect(projectReads(gh.calls)).toBe(4);
   });
 
   it.each([

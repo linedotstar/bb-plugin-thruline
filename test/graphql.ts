@@ -188,7 +188,7 @@ export function graphql(
       ? { issue: { projectItems: items(issues.find((i) => i.number === Number(value("number")))!, Number(value("cursor"))) } }
       : {
           issues: connection(issues
-            .filter((issue) => issue.state === "OPEN")
+            .filter((issue) => issue.state === /states: \[(\w+)\]/.exec(value("query")!)![1])
             .map((issue) => ({ number: issue.number, projectItems: items(issue, 0) }))),
         };
     return JSON.stringify({ data: { repository } });

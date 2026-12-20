@@ -210,8 +210,8 @@ is in each of their groups, marked "also in <project>" in the Queue; the Queue's
 Subtasks stay under their issue. Priority is one order for the whole Queue: dragging and the arrows move an
 issue within its group. **GitHub project** shows one project, or the issues in none, across all your
 repositories, in every section. Untick **Group** for plain lists.
-Both choices are remembered. Closed projects are not shown. Projects are read for open issues only, so a
-Done issue is under "No parent".
+Both choices are remembered. Closed projects are not shown. Projects are read for the open issues and for the
+recently closed ones that Done lists.
 
 Reading projects needs the `read:project` scope:
 
