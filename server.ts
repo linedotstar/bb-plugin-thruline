@@ -341,8 +341,6 @@ export const rpcContract = defineRpcContract({
       recent: z.array(threadRef),
       // Assigned Jira issues with no repository yet: each needs one chosen before it can be designed.
       needsRepo: z.array(issueSummary),
-      // Assigned GitHub issues in a repository that has no bb project, which cannot be built until one is added.
-      noProject: z.array(issueSummary.extend({ repo: z.string() })),
       // A source that could not be read, with why; the others still show.
       sourceErrors: z.array(z.object({ source: z.enum(["github", "jira"]), error: z.string() })),
     }),
@@ -1178,22 +1176,14 @@ export function createThruline(
         syncedAt: parts.length > 0 ? Math.min(...parts.map((part) => part.syncedAt)) : Date.now(),
         error: errors.length > 0 ? errors[0]! : null,
       };
-      // What no repository's board holds: Jira issues with no repository, and issues of repositories with no bb project.
-      const [needsRepo, noProject] = only ? [[], []] : await Promise.all([
-        gatedJira.unplaced("open", OPEN_LIMIT).then(
-          (found) => found.map(({ id, title, url, author, createdAt }) => ({ id, title, url, author, createdAt })),
-          (cause) => { sourceErrors.set("jira", cause instanceof Error ? cause.message : String(cause)); return []; },
-        ),
-        gatedGithub.assigned("open").then(
-          (found) => found
-            .filter((issue) => !all.some((project) => project.repo.toLowerCase() === issue.repo.toLowerCase()))
-            .map(({ repo, id, title, url, author, createdAt }) => ({ repo, id, title, url, author, createdAt })),
-          (cause) => { sourceErrors.set("github", cause instanceof Error ? cause.message : String(cause)); return []; },
-        ),
-      ]);
+      // What no repository's board holds: Jira issues with no repository.
+      const needsRepo = only ? [] : await gatedJira.unplaced("open", OPEN_LIMIT).then(
+        (found) => found.map(({ id, title, url, author, createdAt }) => ({ id, title, url, author, createdAt })),
+        (cause) => { sourceErrors.set("jira", cause instanceof Error ? cause.message : String(cause)); return []; },
+      );
       return {
         sync, projectsError: parts.find((part) => part.projectsError !== null)?.projectsError ?? null,
-        needsRepo, noProject,
+        needsRepo,
         sourceErrors: [...sourceErrors].map(([source, error]) => ({ source, error })),
         cards, inbox,
         aside: parts.flatMap((part) => part.aside),
