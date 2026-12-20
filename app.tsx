@@ -13,7 +13,7 @@ import type { PullRequest } from "./lib/codehost";
 import type { IssueCost } from "./lib/cost";
 import {
   NO_PARENT, age, costChip, groupPaths, needsYou, nestedGroups, otherPlaces, progress, rowKey, rowOf, rowStatus, subtaskStatus,
-  type GroupNode, type IssueRow, type Need, type Subtask,
+  type GroupNode, type IssueRow, type Need, type Parented, type Subtask,
 } from "./lib/list";
 import {
   clearCaches, readBoard, readCollapsed, readCosts, readScroll, writeBoard, writeCollapsed, writeCosts, writeScroll,
@@ -44,7 +44,9 @@ const isBoard = (value: unknown) =>
   isObject(value.sync) && typeof value.sync.syncedAt === "number" && Number.isFinite(value.sync.syncedAt) &&
   (["cards", "inbox", "aside", "issues", "offBoard", "recent"] as const).every(
     (key) => Array.isArray(value[key]) && value[key].every(isObject),
-  );
+  ) &&
+  // Saved before the Inbox was grouped, these do not say where an issue is.
+  (["aside", "issues"] as const).every((key) => (value[key] as Array<Record<string, unknown>>).every((issue) => Array.isArray(issue.ancestry)));
 const isSpent = (value: unknown) =>
   isObject(value) && Array.isArray(value.costs) && value.costs.every(isObject);
 
@@ -79,8 +81,8 @@ type Board = {
   projectsError: string | null;
   cards: Card[];
   inbox: InboxThread[];
-  aside: Array<AsideIssue & Where>;
-  issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string } & Where>;
+  aside: Array<AsideIssue & Where & Parented>;
+  issues: Array<{ id: string; title: string; url: string; author: string; createdAt: string } & Where & Parented>;
   offBoard: Array<{ id: string; title: string } & Where>;
   recent: ThreadRef[];
   // Absent from a board saved before sources were account-level.
@@ -181,7 +183,7 @@ function InboxCard({ thread, board, act }: { thread: InboxThread; board: Board; 
   );
 }
 
-function AsideCard({ issue, act }: { issue: AsideIssue & Where; act: Act }) {
+function AsideCard({ issue, act }: { issue: AsideIssue & Where & Parented; act: Act }) {
   const { repo } = issue;
   return (
     <li className={cardClass}>
@@ -666,19 +668,22 @@ function IssueItem({
   );
 }
 
+const isRow = (item: Parented): item is IssueRow => "subtasks" in item;
+
 // A collapsed group keeps its rows, so a blocker can still be found among them.
 // Its counts take in the groups inside it.
-function ParentGroup({ node, depth, isOpen, onToggle, own }: {
-  node: GroupNode;
+function ParentGroup<T extends Parented>({ node, depth, isOpen, onToggle, own }: {
+  node: GroupNode<T>;
   depth: number;
   isOpen: (id: string) => boolean;
   onToggle: (id: string) => void;
   /** The rows whose chain ends in this group. */
-  own: (node: GroupNode) => ReactNode;
+  own: (node: GroupNode<T>) => ReactNode;
 }) {
   const open = isOpen(node.id);
-  const waiting = new Set(needsYou(node.rows).map((need) => need.id)).size;
-  const blocked = node.rows.filter((row) => row.blocked).length;
+  const issues = node.rows.filter((item): item is T & IssueRow => isRow(item));
+  const waiting = new Set(needsYou(issues).map((need) => need.id)).size;
+  const blocked = issues.filter((row) => row.blocked).length;
   return (
     <section aria-label={node.title} className="mt-3" style={depth > 0 ? { marginLeft: `${depth * 16}px` } : undefined}>
       <h3 className="mb-2 border-b border-border py-1 text-[13px]">
@@ -762,6 +767,8 @@ function Recent({ threads, act }: { threads: ThreadRef[]; act: Act }) {
 
 // The cache key of the one board.
 const BOARD = "all";
+type Part = "queue" | "inbox" | "done";
+const collapseKey = (section: Part) => (section === "queue" ? BOARD : `${BOARD}:${section}`);
 
 function ListPage() {
   const rpc = useRpc<typeof rpcContract>();
@@ -779,7 +786,12 @@ function ListPage() {
   const [dragging, setDragging] = useState<{ id: string; group: string } | null>(null);
   const [grouping, setGrouping] = useState(() => localStorage.getItem("thruline:group") !== "off");
   const [chosenFilter, setFilter] = useState(() => localStorage.getItem("thruline:github-project") ?? "");
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => readCollapsed(localStorage, BOARD));
+  // Each section remembers which of its groups are collapsed.
+  const [collapsedBy, setCollapsedBy] = useState<Record<Part, ReadonlySet<string>>>(() => ({
+    queue: readCollapsed(localStorage, BOARD),
+    inbox: readCollapsed(localStorage, `${BOARD}:inbox`),
+    done: readCollapsed(localStorage, `${BOARD}:done`),
+  }));
   const page = useRef<HTMLDivElement>(null);
   // Whether the scroll position has been put back, and where the page is now.
   const restored = useRef(false);
@@ -884,16 +896,33 @@ function ListPage() {
   const rows = board?.cards.map(rowOf) ?? [];
   const queue = rows.filter((row) => row.stage !== "done");
   const done = rows.filter((row) => row.stage === "done");
+  // The Inbox cards of issues, in the order they are listed. A card that is not placed has no parent.
+  const cardsOfInbox = board ? [
+    ...board.aside.map((issue) => ({ key: rowKey(issue), ancestry: issue.ancestry, card: <AsideCard issue={issue} act={act} /> })),
+    ...(board.noProject ?? []).map((issue) => ({
+      key: `${issue.repo}#${issue.id}`, ancestry: [], card: <NoProjectCard issue={issue} refetch={refetch} />,
+    })),
+    ...(board.needsRepo ?? []).map((issue) => ({
+      key: issue.id, ancestry: [], card: <ChooseRepoCard issue={issue} projects={projects ?? []} act={act} />,
+    })),
+    ...board.issues.map((issue) => ({ key: rowKey(issue), ancestry: issue.ancestry, card: <ImportCard issue={issue} act={act} /> })),
+  ] : [];
   // With no issue under a parent there is nothing to group or filter by.
-  const paths = groupPaths(queue);
+  const paths = groupPaths([...queue, ...done, ...cardsOfInbox]);
   const inGroups = paths.length > 0;
   // A remembered group that no issue here is in filters nothing.
   const filter = inGroups && (chosenFilter === NO_PARENT || paths.some((path) => path.id === chosenFilter))
     ? chosenFilter
     : "";
-  const groups = nestedGroups(queue, filter);
-  const inFilter = new Set(groups.flatMap((group) => group.rows));
-  const shown = filter === "" ? queue : queue.filter((row) => inFilter.has(row));
+  // The filter holds for every section.
+  const inFilter = <T extends Parented>(items: T[]) => {
+    if (filter === "") return items;
+    const kept = new Set(nestedGroups(items, filter).flatMap((group) => group.rows));
+    return items.filter((item) => kept.has(item));
+  };
+  const shown = inFilter(queue);
+  const doneShown = inFilter(done);
+  const cardsShown = inFilter(cardsOfInbox);
   const waiting = new Set(needsYou(shown).map((need) => need.id)).size;
   const chooseFilter = (value: string) => {
     localStorage.setItem("thruline:github-project", value);
@@ -903,12 +932,25 @@ function ListPage() {
     localStorage.setItem("thruline:group", on ? "on" : "off");
     setGrouping(on);
   };
-  const toggleGroup = (id: string) => {
-    const next = new Set(collapsed);
+  const toggleGroup = (section: Part) => (id: string) => {
+    const next = new Set(collapsedBy[section]);
     if (!next.delete(id)) next.add(id);
-    writeCollapsed(localStorage, BOARD, next);
-    setCollapsed(next);
+    writeCollapsed(localStorage, collapseKey(section), next);
+    setCollapsedBy({ ...collapsedBy, [section]: next });
   };
+  const groupsOf = <T extends Parented>(section: Part, items: T[], render: (list: T[], group: string) => ReactNode) =>
+    grouping && inGroups
+      ? nestedGroups(items, filter).map((group) => (
+          <ParentGroup
+            key={group.id}
+            node={group}
+            depth={0}
+            isOpen={(id) => !collapsedBy[section].has(id)}
+            onToggle={toggleGroup(section)}
+            own={(node) => render(node.own, node.id)}
+          />
+        ))
+      : render(items, "");
 
   // Issue numbers repeat between repositories.
   const costs = new Map(spent ? spent.costs.map((cost) => [rowKey(cost), cost]) : []);
@@ -1002,51 +1044,39 @@ function ListPage() {
         <>
           <Section title="Queue" count={shown.length} note={waiting > 0 ? `${waiting} waiting on you` : null}>
             {shown.length === 0 ? <Empty>{queue.length === 0 ? "No open issues." : "No issues match the filter."}</Empty> : null}
-            {grouping && inGroups
-              ? groups.map((group) => (
-                  <ParentGroup
-                    key={group.id}
-                    node={group}
-                    depth={0}
-                    isOpen={(id) => !collapsed.has(id)}
-                    onToggle={toggleGroup}
-                    own={(node) => queueList(node.own, node.id)}
-                  />
-                ))
-              : queueList(shown, "")}
+            {groupsOf("queue", shown, queueList)}
           </Section>
           <Section
             title="Inbox"
-            count={board.inbox.length + board.aside.length + board.issues.length + (board.needsRepo?.length ?? 0) + (board.noProject?.length ?? 0)}
+            count={board.inbox.length + cardsShown.length}
           >
             <ul className="space-y-2">
               {board.inbox.map((thread) => (
                 <InboxCard key={thread.threadId} thread={thread} board={board} act={act} />
               ))}
-              {board.aside.map((issue) => (
-                <AsideCard key={rowKey(issue)} issue={issue} act={act} />
-              ))}
-              {(board.noProject ?? []).map((issue) => (
-                <NoProjectCard key={`${issue.repo}#${issue.id}`} issue={issue} refetch={refetch} />
-              ))}
-              {(board.needsRepo ?? []).map((issue) => (
-                <ChooseRepoCard key={issue.id} issue={issue} projects={projects ?? []} act={act} />
-              ))}
-              {board.issues.map((issue) => (
-                <ImportCard key={rowKey(issue)} issue={issue} act={act} />
-              ))}
             </ul>
+            {groupsOf("inbox", cardsShown, (list) => (
+              <ul className="space-y-2">
+                {list.map((item) => (
+                  <Fragment key={item.key}>{item.card}</Fragment>
+                ))}
+              </ul>
+            ))}
             <Recent threads={board.recent} act={act} />
           </Section>
           <details className="mt-6">
             <summary className="cursor-pointer text-sm font-semibold">
-              Done <span className="text-muted-foreground">{done.length}</span>
+              Done <span className="text-muted-foreground">{doneShown.length}</span>
             </summary>
-            <ul className="mt-2 space-y-2">
-              {done.map((row) => (
-                <IssueItem key={rowKey(row)} row={row} act={act} cost={costs.get(rowKey(row))} />
+            <div className="mt-2">
+              {groupsOf("done", doneShown, (list) => (
+                <ul className="space-y-2">
+                  {list.map((row) => (
+                    <IssueItem key={rowKey(row)} row={row} act={act} cost={costs.get(rowKey(row))} />
+                  ))}
+                </ul>
               ))}
-            </ul>
+            </div>
           </details>
         </>
       )}

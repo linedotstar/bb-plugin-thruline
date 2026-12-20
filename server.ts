@@ -139,6 +139,8 @@ export type CardThread = z.infer<typeof cardThread>;
 
 // A set-aside issue, which has no stage to show a card in.
 const asideIssue = z.object({ id: z.string(), title: z.string(), url: z.string() });
+// Where an issue of the Inbox is placed, as a card's `ancestry` says.
+const placed = { ancestry: z.array(z.array(ancestorSchema)) };
 export type AsideIssue = z.infer<typeof asideIssue>;
 
 // What a thread's banner and design tab show.
@@ -328,10 +330,10 @@ export const rpcContract = defineRpcContract({
       // Tracked threads with no issue yet, with the repository they belong to when they have one.
       inbox: z.array(threadRef.extend({ projectId: z.string(), repo: z.string().nullable() })),
       // Set-aside issues, in priority order.
-      aside: z.array(asideIssue.extend(where)),
+      aside: z.array(asideIssue.extend(where).extend(placed)),
       // Open issues with no stage that the user can import, newest first.
       issues: z.array(z.object({
-        id: z.string(), title: z.string(), url: z.string(), author: z.string(), createdAt: z.string(), ...where,
+        id: z.string(), title: z.string(), url: z.string(), author: z.string(), createdAt: z.string(), ...where, ...placed,
       })),
       // Open issues that are not on the board, offered when attaching.
       offBoard: z.array(z.object({ id: z.string(), title: z.string(), ...where })),
@@ -1059,8 +1061,12 @@ export function createThruline(
       const hidden = flow.dismissed(project.repo);
       const importable = issues
         .filter((issue) => issue.stage === null && !issue.aside && !hidden.has(issue.id))
-        .map(({ id, title, url, author, createdAt }) => ({ id, title, url, author, createdAt, repo: project.repo, projectId: project.id }));
-      const aside = ordered.filter((issue) => issue.aside).map(({ id, title, url }) => ({ id, title, url, repo: project.repo, projectId: project.id }));
+        .map(({ id, title, url, author, createdAt }) => ({
+          id, title, url, author, createdAt, repo: project.repo, projectId: project.id, ancestry: githubProjects.byIssue[id] ?? [],
+        }));
+      const aside = ordered.filter((issue) => issue.aside).map(({ id, title, url }) => ({
+        id, title, url, repo: project.repo, projectId: project.id, ancestry: githubProjects.byIssue[id] ?? [],
+      }));
       return {
         syncedAt, error, projectsError: githubProjects.error, aside, offBoard, issues: importable,
         cards: cards.map((card) => ({ ...card, repo: project.repo, projectId: project.id })),

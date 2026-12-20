@@ -261,20 +261,25 @@ export const NO_PARENT = "none";
 /** What joins the IDs of a chain into the ID of its group. */
 const PATH = "/";
 
+/** Anything placed under parents: an issue row, or an issue of the Inbox. */
+export interface Parented {
+  ancestry: Ancestor[][];
+}
+
 /** A group of rows under one parent, with the groups of the parents inside it. */
-export interface GroupNode {
+export interface GroupNode<T extends Parented = IssueRow> {
   /** The IDs of the chain down to this group, joined by "/". */
   id: string;
   title: string;
   kind: Ancestor["kind"] | null;
   /** Every row in the group or below it, once each, in the order given. */
-  rows: IssueRow[];
+  rows: T[];
   /** The rows whose chain ends here, in the order given. */
-  own: IssueRow[];
-  children: GroupNode[];
+  own: T[];
+  children: GroupNode<T>[];
 }
 
-const byTitle = (a: GroupNode, b: GroupNode) => a.title.localeCompare(b.title, "en") || a.id.localeCompare(b.id, "en");
+const byTitle = (a: GroupNode<Parented>, b: GroupNode<Parented>) => a.title.localeCompare(b.title, "en") || a.id.localeCompare(b.id, "en");
 
 /** The ID of the group the first `length` levels of a chain are. */
 const groupId = (chain: Ancestor[], length = chain.length) => chain.slice(0, length).map((ancestor) => ancestor.id).join(PATH);
@@ -285,15 +290,15 @@ const groupId = (chain: Ancestor[], length = chain.length) => chain.slice(0, len
  * group's ID, NO_PARENT, or "" for every row; with one, only the path to that group
  * and what is below it is left. A filter no row matches leaves nothing.
  */
-export function nestedGroups(rows: IssueRow[], filter = ""): GroupNode[] {
-  const roots: GroupNode[] = [];
-  const none: GroupNode = { id: NO_PARENT, title: "No parent", kind: null, rows: [], own: [], children: [] };
-  const find = (siblings: GroupNode[], ancestor: Ancestor, id: string) => {
+export function nestedGroups<T extends Parented>(rows: T[], filter = ""): GroupNode<T>[] {
+  const roots: GroupNode<T>[] = [];
+  const none: GroupNode<T> = { id: NO_PARENT, title: "No parent", kind: null, rows: [], own: [], children: [] };
+  const find = (siblings: GroupNode<T>[], ancestor: Ancestor, id: string) => {
     let node = siblings.find((candidate) => candidate.id === id);
     if (!node) siblings.push(node = { id, title: ancestor.title, kind: ancestor.kind, rows: [], own: [], children: [] });
     return node;
   };
-  const add = (node: GroupNode, row: IssueRow, ends: boolean) => {
+  const add = (node: GroupNode<T>, row: T, ends: boolean) => {
     if (!node.rows.includes(row)) node.rows.push(row);
     if (ends && !node.own.includes(row)) node.own.push(row);
   };
@@ -313,7 +318,7 @@ export function nestedGroups(rows: IssueRow[], filter = ""): GroupNode[] {
       });
     }
   }
-  const sort = (nodes: GroupNode[]) => {
+  const sort = (nodes: GroupNode<T>[]) => {
     nodes.sort(byTitle);
     for (const node of nodes) sort(node.children);
   };
@@ -322,14 +327,14 @@ export function nestedGroups(rows: IssueRow[], filter = ""): GroupNode[] {
 }
 
 /** Every group at every depth, outermost first, for choosing one. The group of no parent is not in it. */
-export function groupPaths(rows: IssueRow[]): Array<{ id: string; title: string; depth: number }> {
-  const walk = (nodes: GroupNode[], depth: number): Array<{ id: string; title: string; depth: number }> =>
+export function groupPaths(rows: Parented[]): Array<{ id: string; title: string; depth: number }> {
+  const walk = (nodes: Array<GroupNode<Parented>>, depth: number): Array<{ id: string; title: string; depth: number }> =>
     nodes.flatMap((node) => [{ id: node.id, title: node.title, depth }, ...walk(node.children, depth + 1)]);
   return walk(nestedGroups(rows).filter((node) => node.id !== NO_PARENT), 0);
 }
 
 /** The places of a row other than the group it is shown in, as paths of titles. */
-export function otherPlaces(row: IssueRow, group: string): string[] {
+export function otherPlaces(row: Parented, group: string): string[] {
   return row.ancestry
     .filter((chain) => !chain.some((_, index) => groupId(chain, index + 1) === group))
     .map((chain) => chain.map((ancestor) => ancestor.title).join(" / "));

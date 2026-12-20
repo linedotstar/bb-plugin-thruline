@@ -5,7 +5,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { pullRequestSchema, type githubCodeHost, type PullRequest } from "./codehost";
 import type { RunGh } from "./gh";
-import { issueDataSchema, issueProjectsSchema, type IssueData, type IssueProjects, type OwnedTracker } from "./tracker";
+import { DONE_LIMIT, issueDataSchema, issueProjectsSchema, type IssueData, type IssueProjects, type OwnedTracker } from "./tracker";
 
 export const POLL_MS = 15_000;
 export const MAX_POLL_MS = 5 * 60_000;
@@ -187,7 +187,7 @@ export function createStore(
         // The pull requests are looked up from the issues, so these are read first.
         const [open, closed, projects] = await Promise.all([
           trackerFor(repo).list(repo, "open", OPEN_LIMIT),
-          trackerFor(repo).list(repo, "closed", 30),
+          trackerFor(repo).list(repo, "closed", DONE_LIMIT),
           trackerFor(repo).projects(repo, OPEN_LIMIT),
         ]);
         const pullRequests = await codeHost.pullRequests(repo, unitIds([...open, ...closed]));
