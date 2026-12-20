@@ -593,6 +593,33 @@ describe("Done rows", () => {
     expect(await w.card()).toMatchObject({ stage: "building", drifted: true });
   });
 
+  it("moves a split issue closed as completed outside Thruline to Done", async () => {
+    const w = world([
+      { number: 1, state: "OPEN", labels: ["thruline:building"] },
+      { number: 2, state: "OPEN", labels: [], parent: 1 },
+    ]);
+    w.add("build", "1");
+    await w.cards();
+    w.close();
+    await w.check();
+    expect(await w.card()).toMatchObject({ id: "1", stage: "done", drifted: false, notPlanned: false });
+    // The tracker is already closed, so nothing is written to it.
+    expect(w.github.closedIssues).toEqual([]);
+    // Reopened, it goes back to the stage it was in.
+    w.reopen();
+    await w.check();
+    expect(await w.card()).toMatchObject({ id: "1", stage: "building", drifted: false });
+  });
+
+  it("leaves an issue closed as not planned outside Thruline in its stage", async () => {
+    const w = world();
+    w.add("build", "1");
+    await w.cards();
+    w.close(1, "NOT_PLANNED");
+    await w.check();
+    expect(await w.card()).toMatchObject({ id: "1", notPlanned: true, drifted: true });
+  });
+
   it("marks an issue closed as not planned while Thruline has it open", async () => {
     const w = world();
     w.add("design", "1", {}, "design");
