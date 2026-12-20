@@ -16,7 +16,8 @@ import {
   type GroupNode, type IssueRow, type Need, type Parented, type Subtask,
 } from "./lib/list";
 import {
-  clearCaches, readBoard, readCollapsed, readCosts, readScroll, writeBoard, writeCollapsed, writeCosts, writeScroll,
+  clearCaches, pruneFolded, readBoard, readCollapsed, readCosts, readFolded, readScroll, writeBoard, writeCollapsed, writeCosts, writeFolded,
+  writeScroll, type Folded,
 } from "./lib/page-cache";
 import { detail, isSplit, rowSteps, subtaskSteps, type Step, type StepKind, type StepState } from "./lib/steps";
 import type { Blocked } from "./lib/tracker";
@@ -426,8 +427,9 @@ function Blocker({ blocker: { name, url, local } }: { blocker: Blocked["by"][num
         // A modified click still opens the issue.
         if (!row || event.metaKey || event.ctrlKey || event.shiftKey) return;
         event.preventDefault();
-        // Its group may be collapsed.
-        row.closest("[hidden]")?.closest("section")?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
+        // Its issue may be folded, and its group collapsed.
+        row.closest("[data-subissues][hidden]")?.closest("li")?.querySelector<HTMLButtonElement>("button[data-fold]")?.click();
+        row.closest("[hidden]:not([data-subissues])")?.closest("section")?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
         requestAnimationFrame(() => row.scrollIntoView({ block: "center", behavior: "smooth" }));
         highlight(url, true);
         // The row may move from under the pointer, which ends the hover.
@@ -531,8 +533,13 @@ function IssueItem({
   cost,
   ordering,
   also,
+  folded,
+  onFold,
 }: {
   row: IssueRow;
+  /** What the user chose for a row with sub-issues; undefined leaves its default: open, and Done folded. */
+  folded?: boolean;
+  onFold?: (folded: boolean) => void;
   act: Act;
   cost: IssueCost | undefined;
   ordering?: Ordering;
@@ -547,9 +554,12 @@ function IssueItem({
   const done = row.stage === "done";
   const split = isSplit(row);
   const single = row.subtasks.length === 1 && (done || !split) ? row.subtasks[0]! : null;
-  const flowing = !done || open;
+  // A row with sub-issues is folded by the user; any other Done row only opens for its graph.
+  const foldable = split;
+  const expanded = foldable ? (folded === undefined ? !done : !folded) : !done || open;
+  const flowing = !done || expanded;
   // A Done row with one sub-issue lists it only once expanded, for its graph.
-  const listed = !single || (open && split);
+  const listed = !single || (expanded && split);
   const counted = progress(row);
   const needs = needsYou([row]);
   // The graph of the issue or of a subtask, with its actions to the right.
@@ -598,13 +608,27 @@ function IssueItem({
     >
       <div className="flex flex-wrap items-center gap-2">
         {done ? (
-          <Toggle open={open} onToggle={() => setOpen(!open)}>
+          <Toggle open={expanded} onToggle={() => (foldable ? onFold?.(expanded) : setOpen(!open))}>
             <span className="text-muted-foreground">#{row.id}</span> {row.title}
           </Toggle>
         ) : (
-          <p className="min-w-0 flex-1 basis-48 font-medium">
-            <IssueTitle url={row.url} id={row.id} title={row.title} draggable={false} />
-          </p>
+          <>
+            {foldable ? (
+              <button
+                type="button"
+                data-fold
+                className="text-muted-foreground"
+                aria-expanded={expanded}
+                aria-label={`${issueLabel(row.id)} sub-issues`}
+                onClick={() => onFold?.(expanded)}
+              >
+                <span aria-hidden>{expanded ? "▾" : "▸"}</span>
+              </button>
+            ) : null}
+            <p className="min-w-0 flex-1 basis-48 font-medium">
+              <IssueTitle url={row.url} id={row.id} title={row.title} draggable={false} />
+            </p>
+          </>
         )}
         {row.blocked ? <BlockedBadge blocked={row.blocked} /> : null}
         {row.drifted ? (
@@ -618,6 +642,7 @@ function IssueItem({
         {/* A split issue has no size of its own, so there is none to find. */}
         {row.stage === "ready" ? sizeOf(row.id) : null}
         {also?.length ? <span className="text-xs text-muted-foreground">also in {also.join(", ")}</span> : null}
+        {!done && !expanded && counted ? <span className="text-xs text-muted-foreground">{counted}</span> : null}
         {done ? (
           <>
             <span className="text-xs text-muted-foreground">
@@ -654,7 +679,7 @@ function IssueItem({
       {row.note ? <p className="text-xs text-muted-foreground">{row.note}</p> : null}
       {flowing ? flow(row.id, rowSteps(row)) : null}
       {listed ? (
-        <ul className="space-y-2">
+        <ul data-subissues hidden={!expanded} className="space-y-2">
           {row.subtasks.map((subtask) => (
             <SubtaskItem
               key={subtask.id}
@@ -665,6 +690,30 @@ function IssueItem({
               flow={flowing ? flow(subtask.id, subtaskSteps(row, subtask)) : null}
             />
           ))}
+        </ul>
+      ) : null}
+      {/* A folded row still shows the sub-issues that are blocked or wait on you. */}
+      {listed && !expanded ? (
+        <ul className="space-y-2">
+          {row.subtasks
+            .filter((subtask) => subtask.blocked || needs.some((need) => need.of === subtask.id))
+            .map((subtask) => {
+              const own = needs.filter((need) => need.of === subtask.id);
+              return (
+                <SubtaskItem
+                  key={subtask.id}
+                  subtask={subtask}
+                  labelled={hasOwnId(row, subtask)}
+                  done={done}
+                  size={null}
+                  flow={
+                    own.length > 0 ? (
+                      <Actions needs={own} steps={subtaskSteps(row, subtask)} row={row} projectId={projectId} repo={repo} act={act} />
+                    ) : null
+                  }
+                />
+              );
+            })}
         </ul>
       ) : null}
     </li>
@@ -795,6 +844,8 @@ function ListPage() {
     inbox: readCollapsed(localStorage, `${BOARD}:inbox`),
     done: readCollapsed(localStorage, `${BOARD}:done`),
   }));
+  // Rows the user folded or unfolded themselves, by `rowKey`.
+  const [folded, setFolded] = useState<Folded>(() => readFolded(localStorage, BOARD));
   const page = useRef<HTMLDivElement>(null);
   // Whether the scroll position has been put back, and where the page is now.
   const restored = useRef(false);
@@ -897,6 +948,20 @@ function ListPage() {
   };
 
   const rows = board?.cards.map(rowOf) ?? [];
+  // Choices about rows that are gone are dropped, once the board is the live one.
+  const rowKeys = rows.map(rowKey).join("\n");
+  useEffect(() => {
+    if (!live) return;
+    const kept = pruneFolded(folded, rowKeys === "" ? [] : rowKeys.split("\n"));
+    if (kept === folded) return;
+    writeFolded(localStorage, BOARD, kept);
+    setFolded(kept);
+  }, [live, rowKeys, folded]);
+  const fold = (row: IssueRow) => (value: boolean) => {
+    const next = new Map(folded).set(rowKey(row), value);
+    writeFolded(localStorage, BOARD, next);
+    setFolded(next);
+  };
   const queue = rows.filter((row) => row.stage !== "done");
   const done = rows.filter((row) => row.stage === "done");
   // The Inbox cards of issues, in the order they are listed. A card that is not placed has no parent.
@@ -968,6 +1033,8 @@ function ListPage() {
           act={act}
           cost={costs.get(rowKey(row))}
           also={group ? otherPlaces(row, group) : undefined}
+          folded={folded.get(rowKey(row))}
+          onFold={fold(row)}
           ordering={{
             group,
             previous: list[index - 1] && rowKey(list[index - 1]!),
@@ -1075,7 +1142,14 @@ function ListPage() {
               {groupsOf("done", doneShown, (list) => (
                 <ul className="space-y-2">
                   {list.map((row) => (
-                    <IssueItem key={rowKey(row)} row={row} act={act} cost={costs.get(rowKey(row))} />
+                    <IssueItem
+                      key={rowKey(row)}
+                      row={row}
+                      act={act}
+                      cost={costs.get(rowKey(row))}
+                      folded={folded.get(rowKey(row))}
+                      onFold={fold(row)}
+                    />
                   ))}
                 </ul>
               ))}

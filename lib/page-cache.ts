@@ -13,6 +13,7 @@ export type Saved<T> = { value: T; savedAt: number };
 const boardKey = (projectId: string) => `thruline:board:${projectId}`;
 const costsKey = (projectId: string) => `thruline:costs:${projectId}`;
 const collapsedKey = (projectId: string) => `thruline:collapsed:${projectId}`;
+const foldedKey = (projectId: string) => `thruline:folded:${projectId}`;
 const scrollKey = (projectId: string) => `thruline:scroll:${projectId}`;
 const RANGE_KEY = "thruline:stats-range";
 const SORT_KEY = "thruline:stats-sort";
@@ -66,6 +67,25 @@ export function readCollapsed(store: Store, projectId: string): Set<string> {
 
 export const writeCollapsed = (store: Store, projectId: string, groups: ReadonlySet<string>) =>
   write(store, collapsedKey(projectId), [...groups]);
+
+/** Rows the user folded (true) or unfolded (false) themselves, by `rowKey`. A row not here keeps its default. */
+export type Folded = ReadonlyMap<string, boolean>;
+
+export function readFolded(store: Store, projectId: string): Folded {
+  const found = read(store, foldedKey(projectId));
+  if (typeof found !== "object" || found === null || Array.isArray(found)) return new Map();
+  return new Map(Object.entries(found).filter((entry): entry is [string, boolean] => typeof entry[1] === "boolean"));
+}
+
+export const writeFolded = (store: Store, projectId: string, folded: Folded) =>
+  write(store, foldedKey(projectId), Object.fromEntries(folded));
+
+/** The choices of rows that still exist; the same map when none went, so there is nothing to save. */
+export function pruneFolded(folded: Folded, live: Iterable<string>): Folded {
+  const keep = new Set(live);
+  const kept = [...folded].filter(([key]) => keep.has(key));
+  return kept.length === folded.size ? folded : new Map(kept);
+}
 
 export function readScroll(store: Store, projectId: string): number {
   const found = read(store, scrollKey(projectId));

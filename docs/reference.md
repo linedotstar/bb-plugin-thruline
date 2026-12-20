@@ -207,7 +207,10 @@ remembers which of its groups are collapsed. Threads in the Inbox that have no i
 its groups. A group's heading counts its issues, those waiting on you and those blocked, and collapses it;
 a collapsed group keeps its rows, and its counts take in the groups inside it. An issue in several projects
 is in each of their groups, marked "also in <project>" in the Queue; the Queue's own counts take it once.
-Subtasks stay under their issue. Priority is one order for the whole Queue: dragging and the arrows move an
+Subtasks stay under their issue. An issue with sub-issues has a toggle (Done rows start folded, the others
+open) that hides its sub-issue list and graphs; its title, stage, progress count, blocked badge and actions
+stay, and so does any sub-issue that is blocked or waiting on you. Each choice is remembered per board, next
+to the collapsed groups, and dropped once its issue is gone. Jumping to an issue unfolds it. Priority is one order for the whole Queue: dragging and the arrows move an
 issue within its group. **GitHub project** shows one project, or the issues in none, across all your
 repositories, in every section. Untick **Group** for plain lists.
 Both choices are remembered. Closed projects are not shown. Projects are read for the open issues and for the
