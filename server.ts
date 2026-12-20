@@ -891,6 +891,11 @@ export function createThruline(
     });
     const cleanup = createCleanup({
       bb, db, trackerFor, current: store.current, serial: flow.serial, changed, runGh: run, runGit,
+      markDone: (repo, id) => {
+        const item = items.byRef({ repo, id });
+        if (item) items.setStage(item.id, "done");
+        store.outdate(repo);
+      },
     });
     // One check at a time. A change seen while one runs starts another after it.
     let checking: Promise<void> | null = null;

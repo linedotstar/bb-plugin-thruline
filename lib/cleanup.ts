@@ -4,7 +4,7 @@
 // worktree archived by itself, and its branch is deleted with the issue's.
 // Nothing on GitHub changes.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { issueLabel } from "./dialect";
+import { isLocal, issueLabel } from "./dialect";
 import { threadState, type Role } from "./board";
 import { repoFromRemote } from "./codehost";
 import type { RunGit } from "./git";
@@ -66,6 +66,8 @@ interface CleanupDeps {
   current(repo: string): Promise<Snapshot>;
   serial<T>(repo: string, id: string, work: () => Promise<T>): Promise<T>;
   changed(): void;
+  /** Sets the item of an issue closed outside Thruline to done. Nothing is written to the tracker. */
+  markDone(repo: string, id: string): void;
   runGh: RunGh;
   runGit: RunGit;
 }
@@ -77,7 +79,7 @@ const UNKNOWN_COMMIT = /HTTP (404|410|422)/;
 export const busy = (thread: Thread) =>
   thread.status === "pending" || ["working", "waiting"].includes(threadState(thread));
 
-export function createCleanup({ bb, db, trackerFor, current, serial, changed, runGh, runGit }: CleanupDeps) {
+export function createCleanup({ bb, db, trackerFor, current, serial, changed, markDone, runGh, runGit }: CleanupDeps) {
   const recordOf = (repo: string, issue: string) =>
     db.prepare("SELECT * FROM cleanups WHERE repo = ? AND issue = ?").get(repo, issue) as CleanupRow | undefined;
   const forget = (repo: string, issue: string) =>
@@ -396,6 +398,12 @@ export function createCleanup({ bb, db, trackerFor, current, serial, changed, ru
       return;
     }
     if (issue.parent !== null) return issue.parent;
+    // Closed outside Thruline as completed: the stage moves to done, as `owned.close()` would
+    // have. Aside and abandoned items show no stage, and a local item is set done when closed.
+    if (issue.closeReason === "completed" && issue.stage !== null && issue.stage !== "done" && !isLocal(repo, id)) {
+      markDone(repo, id);
+      changed();
+    }
     if (!record) {
       // Other closes wait for the button, so there is nothing to do by itself.
       const nothing = issue.closeReason === "completed" ? null : Date.now();
