@@ -238,8 +238,7 @@ Their stored values are ignored. A GitHub issue's repository is its own. A Jira 
 is designed (its Design thread's project), or until you pick one from **choose repo** in the Inbox
 (`bb thruline` also gives an issue the repository of the thread that created it). Which bb project a
 repository belongs to comes from the project's remote; nothing is set. An assigned GitHub issue in a
-repository with no bb project is listed in the Inbox as "No bb project for acme/billing" and cannot be
-built; add the project, then **Refresh**. A source that cannot be read says so while the other still shows.
+repository with no bb project is not listed, as it cannot be built; add the project, then **Refresh**, and it appears. A source that cannot be read says so while the other still shows.
 New items default to a tracker and repository, set here; **New items default to** a repository of "the
 thread's project" uses the project of the thread that files it.
 
