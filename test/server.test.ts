@@ -417,7 +417,7 @@ describe("GitHub projects", () => {
     const { aside, issues } = await board();
     expect(aside).toMatchObject([{ id: "2", ancestry: [[{ id: accounts.id, title: "Accounts", kind: "github-project" }]] }]);
     expect(issues.map((issue: { id: string; ancestry: unknown[] }) => [issue.id, issue.ancestry.length])).toEqual([["3", 1], ["4", 0]]);
-    expect(nestedGroups(issues).map((group) => [group.title, group.rows.map((row) => row.id)])).toEqual([
+    expect(nestedGroups<{ id: string; ancestry: never[][] }>(issues).map((group) => [group.title, group.rows.map((row) => row.id)])).toEqual([
       ["Reporting", ["3"]], ["No parent", ["4"]],
     ]);
   });
