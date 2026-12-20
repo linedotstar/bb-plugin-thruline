@@ -354,3 +354,6 @@ export function costChip({ total, estimated, roles }: {
     split: roles.map((role) => `${ROLE_TITLES[role.role]} ${usd(role.total)}`).join(" · "),
   };
 }
+
+/** Whether a subtask has an id of its own to show. An issue with no sub-issues has one implicit subtask that repeats its row. */
+export const hasOwnId = (row: IssueRow, subtask: Subtask): boolean => subtask.id !== row.id;

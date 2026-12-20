@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "../lib/codehost";
-import { age, needsYou, progress, rowOf, rowStatus, subtaskStatus, type IssueRow, type Subtask } from "../lib/list";
+import { issueLabel } from "../lib/dialect";
+import { age, hasOwnId, needsYou, progress, rowOf, rowStatus, subtaskStatus, type IssueRow, type Subtask } from "../lib/list";
 
 const pr = (patch: Partial<PullRequest> = {}): PullRequest => ({
   number: 9, url: "pr-url", state: "open", checks: "ok", changesRequested: false, head: "a", baseSha: "b", fork: false,
@@ -139,5 +140,24 @@ describe("questions and the Design thread", () => {
 
   it("says a row is waiting on Design, also with a pull request open", () => {
     expect(subtaskStatus(work({ waiting: "Waiting on Design", pr: pr() })).label).toBe("Waiting on Design");
+  });
+});
+
+describe("subtask ids", () => {
+  const split = (parent: string, ids: string[]): IssueRow => ({
+    ...row({ id: parent }),
+    subtasks: ids.map((id) => work({ id, name: `Part ${id}` })),
+  });
+
+  it("shows the label of a GitHub or Jira subtask, and only of one with an id of its own", () => {
+    const github = split("12", ["13", "14"]);
+    const jira = split("PROJ-12", ["PROJ-15"]);
+    const labels = [github, jira].flatMap((r) => r.subtasks.filter((s) => hasOwnId(r, s)).map((s) => issueLabel(s.id)));
+    expect(labels).toEqual(["#13", "#14", "PROJ-15"]);
+  });
+
+  it("leaves the implicit subtask of an issue with no sub-issues alone", () => {
+    const plain = row({ id: "12" });
+    expect(plain.subtasks.map((s) => hasOwnId(plain, s))).toEqual([false]);
   });
 });
